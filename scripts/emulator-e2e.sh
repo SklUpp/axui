@@ -68,16 +68,19 @@ ax find --desc selftest-input --json | jq -e '.[0].text == "hello"' >/dev/null \
 ok "setText"
 
 echo "== click by node text opens Settings"
-if ! ax click "Open accessibility settings" >"$WORK/click.out" 2>"$WORK/click.err"; then
+if ! ax click --json "Open accessibility settings" >"$WORK/click.out" 2>"$WORK/click.err"; then
   echo "--- click stdout" >&2; cat "$WORK/click.out" >&2 || true
   echo "--- click stderr" >&2; cat "$WORK/click.err" >&2 || true
   echo "--- nodes with text/desc" >&2
   ax tree --json 2>/dev/null | jq -r '[.root | recurse(.children[]?)] | .[] | select(.text != "" or .desc != "") | "\(.key)\t\(.cls)\t\(.text)\t\(.desc)"' >&2 || true
   fail "click failed"
 fi
+jq -e '.ok == true and .action == "click"' "$WORK/click.out" >/dev/null || fail "click json: $(cat "$WORK/click.out")"
 sleep 2
 PKG_NOW=$(ax tree --json | jq -r '.pkg')
 [ "$PKG_NOW" = "com.android.settings" ] || fail "click did not open Settings (pkg=$PKG_NOW)"
+ax wait --json --gone --text "Open accessibility settings" --timeout 3000 | jq -e '.found == true' >/dev/null \
+  || fail "wait --gone did not see the old screen leave"
 ok "click -> settings"
 
 ax key back >/dev/null || fail "key back failed"
@@ -118,6 +121,36 @@ ok "watch"
 echo "== apps"
 ax apps --json | jq -e 'map(.pkg) | index("com.android.settings")' >/dev/null || fail "apps missing settings"
 ok "apps"
+
+echo "== screen map"
+ax launch "$PKG" >/dev/null || fail "launch for screen failed"
+SCREEN=$(ax screen --json) || fail "screen failed"
+echo "$SCREEN" | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | length) > 0' >/dev/null \
+  || fail "screen map malformed: $SCREEN"
+echo "$SCREEN" | jq -e '[.nodes[] | select(.label == "Open accessibility settings")] | length == 1' >/dev/null \
+  || fail "screen map misses the settings button"
+ok "screen"
+
+echo "== wait and brief tree"
+ax wait --json --text "Open accessibility settings" --timeout 5000 | jq -e '.found == true' >/dev/null \
+  || fail "wait failed"
+ax tree --json --brief | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | length) > 5' >/dev/null \
+  || fail "tree --brief failed"
+ok "wait/brief"
+
+echo "== schema"
+ax schema | jq -e '.commands | length == 21' >/dev/null || fail "schema catalog"
+ok "schema"
+
+echo "== mcp tools/call"
+cat >"$WORK/mcp-in.jsonl" <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ax_screen","arguments":{}}}
+EOF
+ax mcp <"$WORK/mcp-in.jsonl" >"$WORK/mcp.jsonl" 2>"$WORK/mcp.err" || fail "mcp exited non-zero"
+MCP_PKG=$(sed -n '2p' "$WORK/mcp.jsonl" | jq -r '.result.content[0].text | fromjson | .pkg')
+[ "$MCP_PKG" = "$PKG" ] || fail "mcp ax_screen pkg=$MCP_PKG ($(cat "$WORK/mcp.err"))"
+ok "mcp"
 
 echo "== run script"
 cat >"$WORK/script.js" <<'EOF'
