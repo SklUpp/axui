@@ -59,6 +59,20 @@ interface TreeInfo {
   root: UiNode;
 }
 
+interface WindowInfo {
+  id: number;
+  typeName: string;
+  active: boolean;
+  focused: boolean;
+  pkg: string;
+  title: string;
+}
+
+interface WindowsInfo {
+  activeId: number;
+  windows: WindowInfo[];
+}
+
 interface ScreenInfo {
   pkg: string;
   nodes: Array<{ key: string; label: string; text: string; desc: string }>;
@@ -295,16 +309,52 @@ function describeTree(current: TreeInfo): string {
   return `pkg=${current.pkg}; labels=${JSON.stringify(labels)}`;
 }
 
-/** Best-effort failure snapshot; uses a fresh bounded spawn so an exhausted task budget cannot block it. */
-async function captureDiagnostics(ctx: Ctx): Promise<string | undefined> {
-  try {
-    const result = await spawnAx(ctx.env, ["tree", "--json"], 3000);
-    if (result.timedOut) return "tree timed out";
-    if (result.code !== 0) return `tree exited ${result.code}`;
-    return describeTree(JSON.parse(result.stdout) as TreeInfo);
-  } catch {
-    return undefined;
+function describeWindows(current: WindowsInfo): string {
+  const rows = current.windows.map(
+    (w) => `${w.id}/${w.typeName}/${w.active}/${w.focused}/${w.pkg || "-"}/${w.title || "-"}`,
+  );
+  return `windows activeId=${current.activeId} [${rows.join(", ")}]`;
+}
+
+interface FailureDiagnostics {
+  text: string;
+  bridgeWindow: boolean;
+}
+
+/** Best-effort failure snapshot; fresh bounded spawns so an exhausted task budget cannot block it. */
+async function captureDiagnostics(ctx: Ctx): Promise<FailureDiagnostics | undefined> {
+  const [treeResult, windowsResult] = await Promise.all([
+    spawnAx(ctx.env, ["tree", "--json"], 3000).catch(() => null),
+    spawnAx(ctx.env, ["windows", "--json"], 3000).catch(() => null),
+  ]);
+  const parts: string[] = [];
+  let bridgeWindow = false;
+  if (treeResult) {
+    if (treeResult.timedOut) parts.push("tree timed out");
+    else if (treeResult.code !== 0) parts.push(`tree exited ${treeResult.code}`);
+    else {
+      try {
+        parts.push(describeTree(JSON.parse(treeResult.stdout) as TreeInfo));
+      } catch {
+        // malformed tree is not worth failing diagnostics over
+      }
+    }
   }
+  if (windowsResult) {
+    if (windowsResult.timedOut) parts.push("windows timed out");
+    else if (windowsResult.code !== 0) parts.push(`windows exited ${windowsResult.code}`);
+    else {
+      try {
+        const parsed = JSON.parse(windowsResult.stdout) as WindowsInfo;
+        parts.push(describeWindows(parsed));
+        bridgeWindow = parsed.windows.some((window) => window.pkg === BRIDGE_PKG);
+      } catch {
+        // malformed window list is not worth failing diagnostics over
+      }
+    }
+  }
+  if (parts.length === 0) return undefined;
+  return { text: parts.join("; "), bridgeWindow };
 }
 
 // --- navigation helpers ----------------------------------------------------
@@ -357,11 +407,15 @@ async function launchBridge(ctx: Ctx): Promise<void> {
     result = await ctx.ax(args, { timeoutMs: 9000, ok: [0, 4] });
   }
   if (result.code !== 0) {
-    const info = (await captureDiagnostics(ctx)) ?? "no tree";
-    fail(`ax launch ${BRIDGE_PKG} exited ${result.code} twice (${info})`);
+    const info = await captureDiagnostics(ctx);
+    const present = info?.bridgeWindow ? "yes" : "no";
+    fail(`ax launch ${BRIDGE_PKG} exited ${result.code} twice (bridge window present: ${present}; ${info?.text ?? "no tree/windows"})`);
   }
   const shown = await waitFound(ctx, ["--text", name], 5000);
-  assert(shown, `bridge app did not show ${JSON.stringify(name)}; ${(await captureDiagnostics(ctx)) ?? "no tree"}`);
+  if (!shown) {
+    const info = await captureDiagnostics(ctx);
+    fail(`bridge app did not show ${JSON.stringify(name)}; ${info?.text ?? "no tree/windows"}`);
+  }
 }
 
 // --- tasks ----------------------------------------------------------------
@@ -427,7 +481,10 @@ const TASKS: Task[] = [
         if (seen) break;
         if (attempt < 3) await ctx.swipe("up");
       }
-      assert(seen, `About page shows none of ${ABOUT_PAGE_MARKER}; ${(await captureDiagnostics(ctx)) ?? "no tree"}`);
+      if (!seen) {
+        const info = await captureDiagnostics(ctx);
+        fail(`About page shows none of ${ABOUT_PAGE_MARKER}; ${info?.text ?? "no tree/windows"}`);
+      }
     },
     async verify(ctx) {
       const current = await tree(ctx);
@@ -704,7 +761,7 @@ async function main(): Promise<number> {
         if (failure instanceof CheckError && !error.startsWith("task timed out")) {
           error = `check failed: ${error}`;
         }
-        diagnostics = await captureDiagnostics(ctx);
+        diagnostics = (await captureDiagnostics(ctx))?.text;
       }
       const report: TaskReport = {
         id: task.id,
