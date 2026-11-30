@@ -58,7 +58,7 @@ ok "status"
 echo "== tree of the bridge app"
 TREE=$(ax tree --json)
 echo "$TREE" | jq -e '.pkg == "dev.axui.bridge"' >/dev/null || fail "tree pkg: $(echo "$TREE" | jq -r '.pkg')"
-echo "$TREE" | jq -e '.root.children | length > 3' >/dev/null || fail "tree too small"
+echo "$TREE" | jq -e '[.root | recurse(.children[]?)] | length > 5' >/dev/null || fail "tree too small"
 ok "tree"
 
 echo "== setText on the self-test input"
