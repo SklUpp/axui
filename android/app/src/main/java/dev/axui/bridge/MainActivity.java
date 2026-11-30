@@ -15,6 +15,7 @@ import android.provider.Settings;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -146,6 +147,18 @@ public final class MainActivity extends Activity {
         setup.setTextColor(MUTED);
         setup.setLineSpacing(dp(4), 1f);
         add(setup, 24);
+
+        TextView testLabel = new TextView(this);
+        testLabel.setText("Test input");
+        testLabel.setTextSize(15f);
+        testLabel.setTextColor(MUTED);
+        add(testLabel, 26);
+
+        EditText testInput = new EditText(this);
+        testInput.setContentDescription("selftest-input");
+        testInput.setHint("type here");
+        testInput.setTextSize(16f);
+        add(testInput, 4);
 
         setContentView(scroll);
     }

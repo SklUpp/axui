@@ -54,7 +54,7 @@ keys/text used below.
 | 3 | `ax click "OK"` | node pressed; `clicked.byCoord:false` when the node is clickable |
 | 4 | `ax click --xy 540,1200` | tap at that point; `clicked.byCoord:true` |
 | 5 | `ax click "…" --long` | long-press opens the context menu |
-| 6 | `ax type --text hello` (after focusing an input) | text appears in the focused field |
+| 6 | `ax type --desc selftest-input --text hello` | the app's "Test input" field shows `hello` (`ax find --desc selftest-input --json`) |
 | 7 | `ax swipe 540 1800 540 600 --ms 300` | list scrolls |
 | 8 | `ax key back` / `ax key home` | navigation works |
 | 9 | `ax launch com.android.settings` | settings window becomes active, `ax tree --json` pkg matches |
