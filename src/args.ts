@@ -54,6 +54,7 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   idem: true,
   sid: true,
   quiet: true,
+  since: true,
 };
 
 const SHORT_FLAGS: Readonly<Record<string, true>> = { o: true, h: true };

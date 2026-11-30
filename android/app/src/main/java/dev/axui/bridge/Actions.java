@@ -40,12 +40,31 @@ final class Actions {
     static final String[] OPS = {
             "ping", "tree", "click", "setText", "swipe", "gesture", "key",
             "launch", "currentApp", "screenshot", "clipboard", "apps",
-            "idle", "act", "windows"
+            "idle", "act", "windows", "batch"
     };
 
     private static final long DEFAULT_CMD_TIMEOUT_MS = 10000L;
     private static final long MAX_CMD_TIMEOUT_MS = 60000L;
     private static final int IDEMPOTENCY_CAPACITY = 128;
+    private static final int SNAPSHOT_CAPACITY = 4;
+
+    private static final class Snapshot {
+        final Map<String, String> labels;
+        final String json;
+
+        Snapshot(Map<String, String> labels, String json) {
+            this.labels = labels;
+            this.json = json;
+        }
+    }
+
+    private final Map<String, Snapshot> snapshots = new LinkedHashMap<String, Snapshot>(
+            8, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Snapshot> eldest) {
+            return size() > SNAPSHOT_CAPACITY;
+        }
+    };
 
     private final AxService service;
     private final Map<String, JSONObject> idempotent = new LinkedHashMap<String, JSONObject>(
@@ -161,11 +180,15 @@ final class Actions {
         if ("windows".equals(op)) {
             return windows();
         }
+        if ("batch".equals(op)) {
+            return batch(a);
+        }
         return Result.fail("bad_request", "unknown op " + op, 400);
     }
 
-    JSONObject tree(int maxDepth, boolean visibleOnly, boolean includeActions) {
-        return UiTree.dump(service, maxDepth, visibleOnly, includeActions,
+    JSONObject tree(int maxDepth, boolean visibleOnly, boolean interactiveOnly,
+                    boolean includeActions) {
+        return UiTree.dump(service, maxDepth, visibleOnly, interactiveOnly, includeActions,
                 service.lastPkg(), service.lastEventClass());
     }
 
@@ -190,11 +213,121 @@ final class Actions {
         Boolean visible = Json.optBool(a, "visibleOnly");
         boolean visibleOnly = visible == null || visible.booleanValue();
         boolean includeActions = Boolean.TRUE.equals(Json.optBool(a, "includeActions"));
-        JSONObject tree = tree(depth, visibleOnly, includeActions);
-        if (tree == null) {
+        boolean interactiveOnly = Boolean.TRUE.equals(Json.optBool(a, "interactiveOnly"));
+        String since = Json.optString(a, "since");
+
+        // The hash and sid labels always come from the full, unpruned tree.
+        JSONObject full = tree(-1, false, false, false);
+        if (full == null) {
             return Result.fail("device_error", "no active window");
         }
-        return Result.ok(tree);
+        String currentHash = Json.optString(full, "hash");
+        if (currentHash == null) {
+            currentHash = "";
+        }
+        Map<String, String> labels = new LinkedHashMap<String, String>();
+        collectLabels(full.optJSONObject("root"), labels);
+        String fullJson = full.toString();
+
+        if (since != null && since.equals(currentHash)) {
+            remember(currentHash, labels, fullJson);
+            JSONObject value = Json.obj();
+            Json.put(value, "unchanged", true);
+            Json.put(value, "hash", currentHash);
+            return Result.ok(value);
+        }
+
+        JSONObject display;
+        if (!visibleOnly && !interactiveOnly && depth < 0 && !includeActions) {
+            display = full;
+        } else {
+            display = tree(depth, visibleOnly, interactiveOnly, includeActions);
+            if (display == null) {
+                return Result.fail("device_error", "no active window");
+            }
+        }
+        Json.put(display, "hash", currentHash);
+
+        if (since != null && !since.isEmpty()) {
+            Snapshot previous = snapshots.get(since);
+            if (previous != null) {
+                Json.put(display, "delta", delta(previous.labels, labels, since));
+            }
+        }
+        remember(currentHash, labels, fullJson);
+        return Result.ok(display);
+    }
+
+    private void remember(String hash, Map<String, String> labels, String json) {
+        if (hash.isEmpty()) {
+            return;
+        }
+        snapshots.put(hash, new Snapshot(labels, json));
+    }
+
+    private static void collectLabels(JSONObject node, Map<String, String> out) {
+        if (node == null) {
+            return;
+        }
+        String sid = Json.optString(node, "sid");
+        if (sid != null && !sid.isEmpty()) {
+            out.put(sid, label(node));
+        }
+        JSONArray children = node.optJSONArray("children");
+        if (children == null) {
+            return;
+        }
+        for (int i = 0; i < children.length(); i++) {
+            collectLabels(children.optJSONObject(i), out);
+        }
+    }
+
+    private static String label(JSONObject node) {
+        if (node == null) {
+            return "";
+        }
+        String text = Json.optString(node, "text");
+        if (text != null && !text.isEmpty()) {
+            return text;
+        }
+        String desc = Json.optString(node, "desc");
+        if (desc != null && !desc.isEmpty()) {
+            return desc;
+        }
+        JSONArray children = node.optJSONArray("children");
+        if (children != null) {
+            for (int i = 0; i < children.length(); i++) {
+                String child = label(children.optJSONObject(i));
+                if (!child.isEmpty()) {
+                    return child;
+                }
+            }
+        }
+        return "";
+    }
+
+    private static JSONObject delta(Map<String, String> previous, Map<String, String> current,
+                                    String prevHash) {
+        JSONArray added = Json.arr();
+        for (Map.Entry<String, String> entry : current.entrySet()) {
+            if (!previous.containsKey(entry.getKey())) {
+                JSONObject item = Json.obj();
+                Json.put(item, "sid", entry.getKey());
+                Json.put(item, "label", entry.getValue());
+                Json.add(added, item);
+            }
+        }
+        JSONArray removed = Json.arr();
+        for (String sid : previous.keySet()) {
+            if (!current.containsKey(sid)) {
+                Json.add(removed, sid);
+            }
+        }
+        JSONObject delta = Json.obj();
+        Json.put(delta, "prevHash", prevHash);
+        Json.put(delta, "added", added);
+        Json.put(delta, "removed", removed);
+        return delta;
     }
 
     private Result click(JSONObject a) {
@@ -1117,6 +1250,78 @@ final class Actions {
         Json.put(value, "activeId", activeId);
         Json.put(value, "windows", windows);
         return Result.ok(value);
+    }
+
+    private Result batch(JSONObject a) {
+        long started = System.currentTimeMillis();
+        long budget = clampMillis(a, "timeoutMs", 15000L, 1L, 55000L);
+        boolean continueOnError = Boolean.TRUE.equals(Json.optBool(a, "continueOnError"));
+        JSONArray steps = a.optJSONArray("steps");
+        if (steps == null || steps.length() < 1 || steps.length() > 50) {
+            return Result.fail("bad_request", "steps must contain 1..50 entries", 400);
+        }
+        long deadline = started + budget;
+        JSONArray results = Json.arr();
+        boolean allOk = true;
+        boolean timedOut = false;
+        for (int i = 0; i < steps.length(); i++) {
+            long now = System.currentTimeMillis();
+            if (now >= deadline) {
+                timedOut = true;
+                allOk = false;
+                break;
+            }
+            JSONObject step = steps.optJSONObject(i);
+            String stepOp = step == null ? null : Json.optString(step, "op");
+            JSONObject stepArgs = step == null ? null : step.optJSONObject("args");
+            if (stepArgs == null) {
+                stepArgs = Json.obj();
+            }
+            long stepStarted = System.currentTimeMillis();
+            Result stepResult;
+            if (stepOp == null || stepOp.isEmpty()) {
+                stepResult = Result.fail("bad_request", "step op required", 400);
+            } else if ("batch".equals(stepOp)) {
+                stepResult = Result.fail("bad_request", "nested batch is not allowed", 400);
+            } else if (!isBatchStepOp(stepOp)) {
+                stepResult = Result.fail("bad_request", "unknown step op " + stepOp, 400);
+            } else {
+                stepResult = execute(stepOp, stepArgs);
+            }
+            JSONObject out = Json.obj();
+            Json.put(out, "op", stepOp == null ? "" : stepOp);
+            Json.put(out, "ok", stepResult.ok);
+            Json.put(out, "ms", System.currentTimeMillis() - stepStarted);
+            if (stepResult.value != null) {
+                Json.put(out, "result", stepResult.value);
+            }
+            if (stepResult.code != null) {
+                Json.put(out, "code", stepResult.code);
+            }
+            if (stepResult.error != null) {
+                Json.put(out, "error", stepResult.error);
+            }
+            Json.add(results, out);
+            if (!stepResult.ok) {
+                allOk = false;
+                if (!continueOnError) {
+                    break;
+                }
+            }
+        }
+        JSONObject value = Json.obj();
+        Json.put(value, "results", results);
+        Json.put(value, "ok", allOk);
+        Json.put(value, "ms", System.currentTimeMillis() - started);
+        if (timedOut) {
+            Json.put(value, "timedOut", true);
+        }
+        return Result.ok(value);
+    }
+
+    private static boolean isBatchStepOp(String op) {
+        return "act".equals(op) || "idle".equals(op) || "swipe".equals(op)
+                || "key".equals(op) || "tree".equals(op);
     }
 
     private static String windowTypeName(int type) {

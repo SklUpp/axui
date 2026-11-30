@@ -66,7 +66,9 @@ ax watch                  # stream UI/app events
 ```
 
 Other ways to set the endpoint and token: `AX_URL` and `AX_TOKEN` environment
-variables override the config file.
+variables override the config file. Set `AX_TRACE=/path/calls.jsonl` to append one
+JSON line per device call (`{ts, op, ms, ok, code?, bytes}`); trace I/O failures only
+warn on stderr and never fail the command.
 
 ## Commands
 
@@ -78,7 +80,7 @@ variables override the config file.
 | `ax status` | Print a `/health` summary. |
 | `ax apps` | List launchable packages. |
 | `ax launch <pkg\|label> [--timeout 10000]` | Start an app and wait until its window is active. |
-| `ax tree [--json\|--tree\|--flat\|--brief] [--depth N] [--all]` | Dump the accessibility tree. |
+| `ax tree [--json\|--tree\|--flat\|--brief] [--depth N] [--all] [--interactive] [--since HASH]` | Dump the accessibility tree; `--interactive` prunes to actionable nodes, `--since` adds a sid delta or `unchanged:true`. |
 | `ax find [selector flags] [--all] [--brief] [--json]` | Find nodes without acting. |
 | `ax screen [--json] [--all] [--max N]` | Compact map of interactive nodes. |
 | `ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]` | Wait for a selector to appear or disappear. |
@@ -89,6 +91,7 @@ variables override the config file.
 | `ax idle [--timeout 2000] [--quiet 300] [--json]` | Wait until the screen hash and event stream are quiet. |
 | `ax act [selector flags \| --key K \| --sid S] <action> [verify flags] [--json]` | One verified action (`click`, `scroll`, `check`, …) with built-in post-verification. |
 | `ax windows [--json]` | List accessibility windows and the active window id. |
+| `ax batch <json\|-> [--json]` | Run ordered device-side steps (`act`, `idle`, `swipe`, `key`, `tree`) in one round trip. |
 | `ax shot [-o file.png] [--json]` | Screenshot (best effort). |
 | `ax watch [--interval 400] [--json] [--count N]` | Stream `ui`/`app` events. |
 | `ax run <file.js> [-- args...]` | Run a Bun script with the UI API injected. |

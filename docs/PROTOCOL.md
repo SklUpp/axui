@@ -71,6 +71,13 @@ The bridge emits at most one `ui` event per 250 ms (coalesced) with
   are `true`/`false`; absent strings are empty. Equal hash ⇒ the same structure, text, geometry, enabled
   and focus state.
 - `focused` = `AccessibilityNodeInfo.isFocused()`.
+- `interactiveOnly:true` keeps only nodes with `clickable || longClickable || editable || scrollable`
+  plus the ancestor chain needed to reach them (the root is always kept). `hash` is still computed on
+  the full canonical tree, before filtering/pruning.
+- `since:<hash>` uses an in-memory ring of the last 4 full-tree snapshots (`hash → sid→label`, plus the
+  serialized full tree). Same hash → `{unchanged:true, hash}` with no tree. Known older hash → the full
+  tree plus `delta:{prevHash, added:[{sid,label}], removed:[sid]}` comparing sid maps. Unknown hash → the
+  tree with no `delta`. Labels are the node's first non-empty text/desc, else its first descendant label.
 - With `tree {includeActions:true}` every node also carries `actions: string[]` mapped from
   `getActionList()` (`click, longClick, scrollForward, scrollBackward, scrollLeft, scrollRight,
   setText, select, copy, cut, paste, focus, imeEnter, expand, collapse, check`); unknown actions are omitted.
@@ -110,7 +117,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | op | args | value |
 |---|---|---|
 | `ping` | `{}` | `{ready, sdk, model}` |
-| `tree` | `{depth?, visibleOnly?, includeActions?}` | `TreeInfo` (§2) |
+| `tree` | `{depth?, visibleOnly?, includeActions?, interactiveOnly?, since?}` | `TreeInfo` (§2) or `{unchanged:true, hash}` |
 | `click` | `{key? | x?, y?, long?, expect?}` | `{clicked:{key,text,bounds,byCoord}, ms}` |
 | `setText` | `{key?, text, clear?}` | `{key, text}` |
 | `swipe` | `{x1,y1,x2,y2,ms?}` | `{ms}` |
@@ -124,6 +131,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `idle` | `{timeoutMs?, quietMs?}` | `{stable, hash, waitedMs}` |
 | `act` | see §4.1 | `{acted, verified, deduped?, observed, ms}` |
 | `windows` | `{}` | `{activeId, windows:[WindowInfo]}` |
+| `batch` | `{steps:[{op,args?}], continueOnError?, timeoutMs?}` | `{results:[{op,ok,result?,code?,error?,ms}], ok, ms, timedOut?}` |
 
 `key` names: `back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown`.
 
@@ -187,6 +195,19 @@ not an error. The caller's HTTP deadline must exceed `timeoutMs + 2000`.
 `windows {}` → `{activeId, windows:[{id,type,typeName,active,focused,pkg,title,bounds}]}` from
 `getWindows()`; null windows are skipped, unknown bounds are `[0,0,0,0]`, `activeId` is `-1` when none.
 
+### 4.2 `batch` (v3)
+
+`batch {steps, continueOnError?, timeoutMs?}` executes 1..50 steps strictly in order on the service in one
+round trip. Allowed step ops: `act`, `idle`, `swipe`, `key`, `tree`; nested `batch` is rejected
+(`bad_request`). `timeoutMs` (default 15000, capped 55000) is an overall budget checked between steps; when
+it expires execution stops and the value carries `timedOut:true`. Each result uses the step's normal value
+shape: `{results:[{op, ok, result?, code?, error?, ms}], ok, ms}` where `ok` is true only when every
+executed step succeeded. A failing step stops the sequence unless `continueOnError:true`.
+
+`ax batch <json|-> [--json]` takes a JSON array of steps (or `{steps, continueOnError, timeoutMs}`), or `-`
+for stdin. Exit is 0 when all steps are ok, 4 when the batch timed out, else 1. JSON mode prints exactly
+the result object; human mode prints one line per step on stderr.
+
 Errors: `bad_request, unauthorized, not_found, stale_key, unsupported, permission, device_error, timeout`.
 Protocol v3 additionally uses the `device_error` detail `unsupported_action` (API/action missing) and
 `check_failed` (desired checked state not reached).
@@ -200,7 +221,7 @@ ax doctor                                check app server, token, service state,
 ax status                                /health summary
 ax apps                                  launchable packages
 ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
-ax tree [--json|--tree|--flat] [--depth N] [--all]
+ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
 ax find [selector flags] [--all] [--json]
 ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000]
 ax type [selector flags] --text S [--clear]
@@ -209,6 +230,7 @@ ax key <name>
 ax idle [--timeout 2000] [--quiet 300] [--json]
 ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
 ax windows [--json]
+ax batch <json|-> [--json]
 ax shot [-o file.png]
 ax watch [--interval 400] [--json] [--count N]
 ax run <file.js> [-- args...]

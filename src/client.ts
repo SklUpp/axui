@@ -1,3 +1,4 @@
+import { appendFileSync } from "node:fs";
 import { loadConfig, type Config } from "./config.ts";
 import type { CommandResult, Event, Health, OpArgs, OpName } from "./types.ts";
 
@@ -52,15 +53,37 @@ export class BridgeClient {
     if (body && typeof body === "object") {
       const rec = body as Record<string, unknown>;
       const ms = typeof rec.ms === "number" ? rec.ms : Date.now() - started;
-      return {
+      const result: CommandResult = {
         ok: rec.ok === true,
         value: rec.value,
         error: typeof rec.error === "string" ? rec.error : undefined,
         code: typeof rec.code === "string" ? rec.code : undefined,
         ms,
       };
+      this.trace(op, result);
+      return result;
     }
     throw new BridgeError(`unexpected response (${res.status})`, "bad_response", res.status);
+  }
+
+  /** Appends one JSONL line per device call when AX_TRACE is set; never throws. */
+  private trace(op: OpName, result: CommandResult): void {
+    const path = process.env.AX_TRACE;
+    if (!path) return;
+    try {
+      const line = JSON.stringify({
+        ts: Date.now(),
+        op,
+        ms: result.ms,
+        ok: result.ok,
+        code: result.code,
+        bytes: new TextEncoder().encode(JSON.stringify(result)).length,
+      });
+      appendFileSync(path, line + "\n");
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`ax: cannot write trace to ${path}: ${detail}\n`);
+    }
   }
 
   async health(): Promise<Health> {

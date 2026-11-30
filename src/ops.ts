@@ -7,6 +7,9 @@ import type {
   ActArgs,
   ActResult,
   AppInfo,
+  BatchArgs,
+  BatchResult,
+  BatchStepResult,
   Bounds,
   Clicked,
   Expect,
@@ -14,6 +17,7 @@ import type {
   KeyName,
   ScrollDirection,
   Selector,
+  TreeArgs,
   TreeInfo,
   UiNode,
   WindowInfo,
@@ -93,11 +97,44 @@ export function appsFromValue(value: unknown): AppInfo[] {
 
 export async function dumpTree(
   client: BridgeClient,
-  opts: { depth?: number; visibleOnly?: boolean; includeActions?: boolean } = {},
+  opts: TreeArgs = {},
 ): Promise<TreeInfo> {
   const res = await client.call("tree", opts);
   checkResult(res);
   return treeFromValue(res.value);
+}
+
+export interface TreeQueryResult {
+  unchanged: boolean;
+  hash: string;
+  tree?: TreeInfo;
+}
+
+/** Dump with `since`; returns `{unchanged:true, hash}` when the device reports no change. */
+export async function treeQuery(client: BridgeClient, opts: TreeArgs): Promise<TreeQueryResult> {
+  const res = await client.call("tree", opts);
+  checkResult(res);
+  const value = res.value;
+  if (value && typeof value === "object") {
+    const rec = value as Record<string, unknown>;
+    if (rec.unchanged === true) {
+      return { unchanged: true, hash: typeof rec.hash === "string" ? rec.hash : "" };
+    }
+  }
+  const tree = treeFromValue(value);
+  return { unchanged: false, hash: tree.hash, tree };
+}
+
+/** One round trip executing an ordered sequence of device ops. */
+export async function batch(client: BridgeClient, args: BatchArgs): Promise<BatchResult> {
+  const timeoutMs = Math.min(args.timeoutMs ?? 15000, 55000);
+  const res = await client.call(
+    "batch",
+    { steps: args.steps, continueOnError: args.continueOnError, timeoutMs },
+    Math.min(timeoutMs + 5000, 60000),
+  );
+  checkV3Result(res, "batch");
+  return batchFromValue(res.value);
 }
 
 export interface ClickedResult {
@@ -512,4 +549,34 @@ function windowsFromValue(value: unknown): WindowsResult {
     });
   }
   return { activeId, windows };
+}
+
+function batchFromValue(value: unknown): BatchResult {
+  if (!value || typeof value !== "object") throw new OpError("bad_response", "batch op returned no value");
+  const rec = value as Record<string, unknown>;
+  const rawResults = rec.results;
+  const ok = rec.ok;
+  const ms = rec.ms;
+  if (!Array.isArray(rawResults) || typeof ok !== "boolean" || typeof ms !== "number") {
+    throw new OpError("bad_response", "batch op returned a malformed value");
+  }
+  const results: BatchStepResult[] = [];
+  for (const item of rawResults) {
+    if (!item || typeof item !== "object") throw new OpError("bad_response", "batch step is not an object");
+    const step = item as Record<string, unknown>;
+    const op = step.op;
+    const stepOk = step.ok;
+    const stepMs = step.ms;
+    if (typeof op !== "string" || typeof stepOk !== "boolean" || typeof stepMs !== "number") {
+      throw new OpError("bad_response", "batch step is malformed");
+    }
+    const parsed: BatchStepResult = { op, ok: stepOk, ms: stepMs };
+    if (step.result !== undefined) parsed.result = step.result;
+    if (typeof step.code === "string") parsed.code = step.code;
+    if (typeof step.error === "string") parsed.error = step.error;
+    results.push(parsed);
+  }
+  const result: BatchResult = { results, ok, ms };
+  if (rec.timedOut === true) result.timedOut = true;
+  return result;
 }

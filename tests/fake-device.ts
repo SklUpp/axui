@@ -26,6 +26,7 @@ export interface FakeState {
   lastAction: string | null;
   checks: Record<string, boolean>;
   idempotency: Map<string, Record<string, unknown>>;
+  treeSnapshots: Map<string, Map<string, string>>;
   actionCount: number;
   idleStable: boolean;
 }
@@ -40,6 +41,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     lastAction: null,
     checks: {},
     idempotency: new Map(),
+    treeSnapshots: new Map(),
     actionCount: 0,
     idleStable: true,
     ...overrides,
@@ -234,6 +236,66 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
   };
 }
 
+function isInteractive(n: UiNode): boolean {
+  return n.clickable || n.longClickable || n.scrollable || n.editable;
+}
+
+function filterInteractive(n: UiNode, keepSelf: boolean): UiNode | null {
+  const children: UiNode[] = [];
+  for (const child of n.children) {
+    const kept = filterInteractive(child, false);
+    if (kept) children.push(kept);
+  }
+  if (!keepSelf && !isInteractive(n) && children.length === 0) return null;
+  return { ...n, children };
+}
+
+function labelOf(n: UiNode): string {
+  if (n.text) return n.text;
+  if (n.desc) return n.desc;
+  for (const child of n.children) {
+    const label = labelOf(child);
+    if (label) return label;
+  }
+  return "";
+}
+
+function labelMap(root: UiNode): Map<string, string> {
+  const out = new Map<string, string>();
+  const walk = (n: UiNode): void => {
+    if (n.sid) out.set(n.sid, labelOf(n));
+    n.children.forEach(walk);
+  };
+  walk(root);
+  return out;
+}
+
+function treeDelta(
+  previous: Map<string, string>,
+  current: Map<string, string>,
+  prevHash: string,
+): { prevHash: string; added: { sid: string; label: string }[]; removed: string[] } {
+  const added: { sid: string; label: string }[] = [];
+  for (const [sid, label] of current) {
+    if (!previous.has(sid)) added.push({ sid, label });
+  }
+  const removed: string[] = [];
+  for (const sid of previous.keys()) {
+    if (!current.has(sid)) removed.push(sid);
+  }
+  return { prevHash, added, removed };
+}
+
+function rememberSnapshot(state: FakeState, hash: string, labels: Map<string, string>): void {
+  if (!hash) return;
+  state.treeSnapshots.set(hash, labels);
+  while (state.treeSnapshots.size > 4) {
+    const first = state.treeSnapshots.keys().next().value;
+    if (first === undefined) break;
+    state.treeSnapshots.delete(first);
+  }
+}
+
 export function byKey(root: UiNode, key: string): UiNode | null {
   const parts = key.split(".");
   let cur: UiNode = root;
@@ -356,8 +418,38 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
   switch (op) {
     case "ping":
       return { ok: true, value: { ready: true, sdk: 31, model: "fake-2109119DG", version: "0.2.0" } };
-    case "tree":
-      return { ok: true, value: tree };
+    case "tree": {
+      const visibleOnly = boolOf(args, "visibleOnly") !== false;
+      const interactiveOnly = boolOf(args, "interactiveOnly") === true;
+      const includeActions = boolOf(args, "includeActions") === true;
+      const since = textOf(args, "since");
+      const full = buildTree(state, false, false);
+      if (since !== undefined && since === full.hash) {
+        rememberSnapshot(state, full.hash, labelMap(full.root));
+        return { ok: true, value: { unchanged: true, hash: full.hash } };
+      }
+      let display: TreeInfo;
+      if (!visibleOnly && !interactiveOnly && !includeActions) {
+        display = full;
+      } else {
+        display = buildTree(state, visibleOnly, includeActions);
+      }
+      const hash = full.hash;
+      let delta: { prevHash: string; added: { sid: string; label: string }[]; removed: string[] } | undefined;
+      if (since !== undefined && state.treeSnapshots.has(since)) {
+        const previous = state.treeSnapshots.get(since);
+        if (previous) delta = treeDelta(previous, labelMap(full.root), since);
+      }
+      if (interactiveOnly) {
+        const filtered = filterInteractive(display.root, true);
+        display = { ...display, root: filtered ?? display.root, hash };
+      } else {
+        display = { ...display, hash };
+      }
+      if (delta) display = { ...display, delta };
+      rememberSnapshot(state, hash, labelMap(full.root));
+      return { ok: true, value: display };
+    }
     case "click": {
       const long = boolOf(args, "long") === true;
       const x = numOf(args, "x");
@@ -552,6 +644,61 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       if (idem !== undefined) state.idempotency.set(idem, value);
       return { ok: true, value };
     }
+    case "batch": {
+      const started = Date.now();
+      const rawSteps = args.steps;
+      if (!Array.isArray(rawSteps) || rawSteps.length < 1 || rawSteps.length > 50) {
+        return { ok: false, code: "bad_request", error: "steps must contain 1..50 entries" };
+      }
+      const timeoutMs = Math.min(numOf(args, "timeoutMs") ?? 15000, 55000);
+      const continueOnError = boolOf(args, "continueOnError") === true;
+      const deadline = started + timeoutMs;
+      const results: Record<string, unknown>[] = [];
+      let allOk = true;
+      let timedOut = false;
+      for (const raw of rawSteps) {
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          allOk = false;
+          break;
+        }
+        const step = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+        const stepOp = typeof step.op === "string" ? step.op : "";
+        const stepArgs =
+          step.args && typeof step.args === "object" ? (step.args as Record<string, unknown>) : {};
+        const stepStarted = Date.now();
+        let stepResult: OpResult;
+        if (stepOp === "") {
+          stepResult = { ok: false, code: "bad_request", error: "step op required" };
+        } else if (stepOp === "batch") {
+          stepResult = { ok: false, code: "bad_request", error: "nested batch is not allowed" };
+        } else if (stepOp !== "act" && stepOp !== "idle" && stepOp !== "swipe" && stepOp !== "key" && stepOp !== "tree") {
+          stepResult = { ok: false, code: "bad_request", error: `unknown step op ${stepOp}` };
+        } else {
+          stepResult = handleOp(state, stepOp as OpName, stepArgs);
+        }
+        const entry: Record<string, unknown> = {
+          op: stepOp,
+          ok: stepResult.ok,
+          ms: Date.now() - stepStarted,
+        };
+        if (stepResult.value !== undefined) entry.result = stepResult.value;
+        if (stepResult.code !== undefined) entry.code = stepResult.code;
+        if (stepResult.error !== undefined) entry.error = stepResult.error;
+        results.push(entry);
+        if (!stepResult.ok) {
+          allOk = false;
+          if (!continueOnError) break;
+        }
+      }
+      const value: Record<string, unknown> = {
+        results,
+        ok: allOk,
+        ms: Date.now() - started,
+      };
+      if (timedOut) value.timedOut = true;
+      return { ok: true, value };
+    }
     default:
       return { ok: false, code: "bad_request", error: `unknown op ${String(op)}` };
   }
@@ -585,7 +732,6 @@ export function startFakeBridge(
   const waiters = new Set<() => void>();
   let nextId = 1;
   let lastSig = signature(state);
-  let lastEmit = 0;
 
   const emit = (kind: Event['kind'], data: Record<string, unknown>) => {
     const e: Event = { id: nextId++, kind, ts: Date.now(), data };
@@ -597,10 +743,8 @@ export function startFakeBridge(
 
   const noticeUi = () => {
     const sig = signature(state);
-    const now = Date.now();
-    if (sig === lastSig || now - lastEmit < 50) return;
+    if (sig === lastSig) return;
     lastSig = sig;
-    lastEmit = now;
     emit("ui", { pkg: state.pkg, cls: state.screen, hash: String(sig.length) });
   };
 
@@ -678,7 +822,7 @@ export function startFakeBridge(
         if (!op || !(op in OP_NAMES)) {
           return json({ ok: false, code: "bad_request", error: "unknown op" }, 400);
         }
-        if (legacyOps && (op === "idle" || op === "act" || op === "windows")) {
+        if (legacyOps && (op === "idle" || op === "act" || op === "windows" || op === "batch")) {
           return json({ ok: false, code: "bad_request", error: `unknown op ${op}` }, 400);
         }
         const args =
@@ -724,4 +868,5 @@ const OP_NAMES: Record<OpName, true> = {
   idle: true,
   act: true,
   windows: true,
+  batch: true,
 };

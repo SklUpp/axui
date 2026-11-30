@@ -28,15 +28,36 @@ export interface UiNode {
   children: UiNode[];
 }
 
+export interface TreeDelta {
+  prevHash: string;
+  added: { sid: string; label: string }[];
+  removed: string[];
+}
+
 export interface TreeInfo {
   pkg: string;
   activity: string;
   screen: { width: number; height: number };
   rotation: number;
   ts: number;
-  /** 16-hex hash of a canonical traversal; changes when the screen changes. */
+  /** 16-hex hash of the full canonical traversal; changes when the screen changes. */
   hash: string;
+  /** Present when `tree` was called with `since` and that hash is still cached. */
+  delta?: TreeDelta;
   root: UiNode;
+}
+
+export interface TreeArgs {
+  depth?: number;
+  visibleOnly?: boolean;
+  includeActions?: boolean;
+  interactiveOnly?: boolean;
+  since?: string;
+}
+
+export interface TreeUnchanged {
+  unchanged: true;
+  hash: string;
 }
 
 /** All present fields are ANDed. */
@@ -86,7 +107,7 @@ export interface Expect {
 
 export interface OpArgs {
   ping: Record<string, never>;
-  tree: { depth?: number; visibleOnly?: boolean; includeActions?: boolean };
+  tree: TreeArgs;
   click: { key?: string; x?: number; y?: number; long?: boolean; expect?: Expect };
   setText: { key?: string; text: string; clear?: boolean };
   swipe: { x1: number; y1: number; x2: number; y2: number; ms?: number };
@@ -100,6 +121,36 @@ export interface OpArgs {
   idle: { timeoutMs?: number; quietMs?: number };
   act: ActArgs;
   windows: Record<string, never>;
+  batch: BatchArgs;
+}
+
+export type BatchOp = "act" | "idle" | "swipe" | "key" | "tree";
+
+export interface BatchStep {
+  op: BatchOp;
+  args?: Record<string, unknown>;
+}
+
+export interface BatchArgs {
+  steps: BatchStep[];
+  continueOnError?: boolean;
+  timeoutMs?: number;
+}
+
+export interface BatchStepResult {
+  op: string;
+  ok: boolean;
+  result?: unknown;
+  code?: string;
+  error?: string;
+  ms: number;
+}
+
+export interface BatchResult {
+  results: BatchStepResult[];
+  ok: boolean;
+  ms: number;
+  timedOut?: boolean;
 }
 
 export type ActAction =

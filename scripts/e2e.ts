@@ -152,6 +152,46 @@ check(
   `code=${windows.code}`,
 );
 
+const fullTreeRes = await cli(["tree", "--json"]);
+const fullTree = json<{ hash: string; root: unknown }>(fullTreeRes.out);
+const interactiveRes = await cli(["tree", "--json", "--interactive"]);
+const interactiveTree = json<{ root: unknown }>(interactiveRes.out);
+const countNodes = (value: unknown): number => {
+  if (!value || typeof value !== "object") return 0;
+  const rec = value as Record<string, unknown>;
+  let total = 1;
+  const children = Array.isArray(rec.children) ? rec.children : [];
+  for (const child of children) total += countNodes(child);
+  return total;
+};
+check(
+  "tree interactive",
+  fullTreeRes.code === 0 &&
+    interactiveRes.code === 0 &&
+    countNodes(interactiveTree?.root) < countNodes(fullTree?.root),
+  `code=${interactiveRes.code}`,
+);
+
+const sinceRes = await cli(["tree", "--json", "--since", fullTree?.hash ?? ""]);
+const sinceDoc = json<{ unchanged?: boolean; hash?: string }>(sinceRes.out);
+check(
+  "tree since unchanged",
+  sinceRes.code === 0 && sinceDoc?.unchanged === true && sinceDoc?.hash === fullTree?.hash,
+  `code=${sinceRes.code}`,
+);
+
+const batchRes = await cli([
+  "batch",
+  "--json",
+  JSON.stringify([{ op: "idle", args: { timeoutMs: 200, quietMs: 50 } }]),
+]);
+const batchDoc = json<{ ok?: boolean; results?: unknown[] }>(batchRes.out);
+check(
+  "batch json",
+  batchRes.code === 0 && batchDoc?.ok === true && (batchDoc?.results.length ?? 0) === 1,
+  `code=${batchRes.code}`,
+);
+
 const mcp = Bun.spawn(["bun", "src/cli.ts", "mcp"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 const mcpText = new Response(mcp.stdout).text();
 mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");

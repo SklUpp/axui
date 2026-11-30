@@ -76,6 +76,28 @@ ax launch "$PKG" >/dev/null || fail "relaunch after act failed"
 ax windows --json | jq -e '.activeId' >/dev/null || fail "windows missing activeId"
 ok "idle/act/windows"
 
+echo "== tree filters, delta, batch"
+FULL_N=$(ax tree --json | jq '[.root | recurse(.children[]?)] | length')
+INT_N=$(ax tree --interactive --json | jq '[.root | recurse(.children[]?)] | length')
+[ "$INT_N" -lt "$FULL_N" ] || fail "interactive tree not smaller ($INT_N >= $FULL_N)"
+ok "tree --interactive"
+
+H=$(ax tree --json | jq -r '.hash')
+ax tree --json --since "$H" | jq -e --arg h "$H" '.unchanged == true and .hash == $h' >/dev/null \
+  || fail "tree --since did not report unchanged"
+ok "tree --since"
+
+CLICK_KEY=$(ax tree --json | jq -r '[.root | recurse(.children[]?) | select(.text == "Open accessibility settings")][0].key')
+[ -n "$CLICK_KEY" ] && [ "$CLICK_KEY" != "null" ] || fail "settings button key missing"
+BATCH_JSON=$(jq -nc --arg k "$CLICK_KEY" \
+  '{steps:[{op:"click",args:{key:$k}},{op:"idle",args:{timeoutMs:1000}},{op:"key",args:{name:"back"}}]}')
+ax batch --json "$BATCH_JSON" >"$WORK/batch.out" || fail "batch failed"
+jq -e '.ok == true and (.results | length == 3) and ([.results[].ok] | all)' "$WORK/batch.out" >/dev/null \
+  || fail "batch json: $(cat "$WORK/batch.out")"
+sleep 1
+ax launch "$PKG" >/dev/null || fail "relaunch after batch failed"
+ok "batch"
+
 echo "== setText on the self-test input"
 ax type --desc selftest-input --text hello >/dev/null || fail "type failed"
 ax find --desc selftest-input --json | jq -e '.[0].text == "hello"' >/dev/null \

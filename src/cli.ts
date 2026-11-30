@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // ax — Termux CLI for the axbridge accessibility bridge. Protocol: docs/PROTOCOL.md.
 // Human output goes to stderr; machine output (--json/--flat) goes to stdout.
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import {
   assertFlags,
   flagValue,
@@ -21,6 +21,7 @@ import {
   OpError,
   act,
   appsFromValue,
+  batch,
   checkResult,
   clickKey,
   clickSelector,
@@ -33,6 +34,7 @@ import {
   screenshot,
   sleep,
   swipe,
+  treeQuery,
   typeText,
   waitForSelector,
   windows,
@@ -42,7 +44,19 @@ import { diffTrees, nodeLabel, renderFlat, renderTree } from "./render.ts";
 import { SCHEMA } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
 import { AxSelect, parseSelectorInput, type SelectorEntry } from "./select.ts";
-import type { ActAction, ActArgs, ActResult, ActVerify, Clicked, KeyName, ScrollDirection, Selector, TreeInfo } from "./types.ts";
+import type {
+  ActAction,
+  ActArgs,
+  ActResult,
+  ActVerify,
+  BatchArgs,
+  BatchStep,
+  Clicked,
+  KeyName,
+  ScrollDirection,
+  Selector,
+  TreeInfo,
+} from "./types.ts";
 
 const USAGE = `ax — control an Android app through the axbridge accessibility service
 
@@ -52,7 +66,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax status                                /health summary
   ax apps [--json]                         launchable packages
   ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
-  ax tree [--json|--tree|--flat|--brief] [--depth N] [--all]
+  ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
   ax find [selector flags] [--all] [--brief] [--json]
   ax screen [--json] [--all] [--max N]     compact map of interactive nodes
   ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]
@@ -63,6 +77,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax idle [--timeout 2000] [--quiet 300] [--json]
   ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
   ax windows [--json]
+  ax batch <json|-> [--json]              ordered device-side steps in one RTT
   ax shot [-o file.png] [--json]
   ax watch [--interval 400] [--json] [--count N]
   ax run <file.js> [-- args...]
@@ -202,15 +217,92 @@ async function cmdLaunch(rest: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdBatch(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  if (parsed.positionals.length !== 1) throw new UsageError("batch needs one JSON argument or -");
+  const input = parsed.positionals[0] === "-" ? readFileSync(0, "utf8") : parsed.positionals[0];
+  let body: unknown;
+  try {
+    body = JSON.parse(input);
+  } catch {
+    throw new UsageError("batch input is not valid JSON");
+  }
+  let rawSteps: unknown;
+  let continueOnError = false;
+  let timeoutMs: number | undefined;
+  if (Array.isArray(body)) {
+    rawSteps = body;
+  } else if (body && typeof body === "object") {
+    const rec = body as Record<string, unknown>;
+    rawSteps = rec.steps;
+    continueOnError = rec.continueOnError === true;
+    if (typeof rec.timeoutMs === "number") timeoutMs = rec.timeoutMs;
+  }
+  if (!Array.isArray(rawSteps)) throw new UsageError("batch needs a steps array");
+  if (rawSteps.length < 1 || rawSteps.length > 50) throw new UsageError("batch needs 1..50 steps");
+  const steps: BatchStep[] = rawSteps.map((raw, index) => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new UsageError(`step ${index + 1} must be an object`);
+    }
+    const rec = raw as Record<string, unknown>;
+    if (typeof rec.op !== "string" || rec.op === "") {
+      throw new UsageError(`step ${index + 1} needs an op`);
+    }
+    if (rec.args !== undefined && (!rec.args || typeof rec.args !== "object" || Array.isArray(rec.args))) {
+      throw new UsageError(`step ${index + 1} args must be an object`);
+    }
+    return { op: rec.op as BatchStep["op"], args: rec.args as Record<string, unknown> | undefined };
+  });
+
+  const result = await batch(clientFromEnv(), { steps, continueOnError, timeoutMs });
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify(result) + "\n");
+  } else {
+    result.results.forEach((step, index) => {
+      if (step.ok) {
+        log(`${index + 1} ${step.op} ok (${step.ms}ms)`);
+      } else {
+        log(`${index + 1} ${step.op} fail ${step.code ?? ""} ${step.error ?? ""}`.trimEnd());
+      }
+    });
+    log(`batch ${result.ok ? "ok" : "failed"}${result.timedOut ? " (timed out)" : ""}`);
+  }
+  return result.ok ? 0 : result.timedOut ? 4 : 1;
+}
+
 async function cmdTree(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "tree", "flat", "depth", "all", "brief"]);
+  assertFlags(parsed.flags, ["json", "tree", "flat", "depth", "all", "brief", "interactive", "since"]);
   if (parsed.positionals.length > 0) throw new UsageError("tree takes no positional arguments");
   const depth = intFlag(parsed.flags, "depth");
-  const tree = await dumpTree(clientFromEnv(), { depth, visibleOnly: !hasFlag(parsed.flags, "all") });
-  if (hasFlag(parsed.flags, "brief")) {
+  const visibleOnly = !hasFlag(parsed.flags, "all");
+  const interactiveOnly = hasFlag(parsed.flags, "interactive");
+  const since = flagValue(parsed.flags, "since");
+  const json = hasFlag(parsed.flags, "json");
+  const brief = hasFlag(parsed.flags, "brief");
+  const client = clientFromEnv();
+
+  let tree: TreeInfo | undefined;
+  if (since !== undefined) {
+    const query = await treeQuery(client, { depth, visibleOnly, interactiveOnly, since });
+    if (query.unchanged) {
+      if (json || brief) out(JSON.stringify({ unchanged: true, hash: query.hash }) + "\n");
+      else log(`unchanged (hash ${query.hash})`);
+      return 0;
+    }
+    tree = query.tree;
+  } else {
+    tree = await dumpTree(client, { depth, visibleOnly, interactiveOnly });
+  }
+  if (!tree) throw new OpError("bad_response", "tree op returned no tree");
+
+  if (!json && !brief && tree.delta) {
+    log(`delta since ${tree.delta.prevHash}: +${tree.delta.added.length} -${tree.delta.removed.length}`);
+  }
+  if (brief) {
     out(JSON.stringify(buildScreen(tree, { all: true, max: Number.MAX_SAFE_INTEGER })) + "\n");
-  } else if (hasFlag(parsed.flags, "json")) {
+  } else if (json) {
     out(JSON.stringify(tree, null, 2) + "\n");
   } else if (hasFlag(parsed.flags, "flat")) {
     out(renderFlat(tree));
@@ -862,6 +954,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdAct(rest);
     case "windows":
       return cmdWindows(rest);
+    case "batch":
+      return cmdBatch(rest);
     case "shot":
       return cmdShot(rest);
     case "watch":

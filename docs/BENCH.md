@@ -44,6 +44,13 @@ double failure reports whether any window has package `dev.axui.bridge`.
 `about-phone` matches `^(Android version|Device name|Model)$` and scrolls down up to
 three times before failing. Retries run only on failure.
 
+Before the first task, the runner also probes device state best-effort with adb:
+the raw `SYSTEM_ALERT_WINDOW` appop line and foreground-service markers
+(`isForeground`/`foregroundId`) from `dumpsys activity services`. Both are printed
+to stderr and stored in the summary JSON as
+`device: {overlay, foreground}` (null when adb is unavailable); the probe never
+fails the run.
+
 ## Running locally
 
 With a device or emulator where `scripts/emulator-e2e.sh` has already succeeded:

@@ -12,6 +12,12 @@ ax status        # health summary; exits 3 when the service is not ready
 ```
 
 A token comes from the app or `ax pair <token>`; `AX_URL`/`AX_TOKEN` override config.
+`AX_TRACE=/path/calls.jsonl` appends one JSON line per device call (`ts, op, ms, ok,
+code, bytes`); trace I/O errors are stderr warnings only.
+
+Use `ax tree --interactive --json` for a pruned action map, `ax tree --json --since <hash>`
+for `unchanged:true` or a sid delta, and `ax batch --json '<steps>'` to run ordered
+`act`/`idle`/`swipe`/`key`/`tree` steps in one round trip.
 
 ## 2. Map first, then act
 

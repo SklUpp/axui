@@ -179,6 +179,36 @@ function setupEnv(): EnvSetup {
   return { env, tempDir };
 }
 
+interface DeviceProbe {
+  overlay: string | null;
+  foreground: string | null;
+}
+
+function adbText(args: string[]): string | null {
+  try {
+    const proc = Bun.spawnSync(["adb", ...args], { stdout: "pipe", stderr: "pipe", timeout: 3000 });
+    if (proc.exitCode !== 0) return null;
+    const text = new TextDecoder().decode(proc.stdout).trim();
+    return text || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Best-effort device state for CI artifacts: overlay appop and foreground-service markers. */
+function probeDevice(): DeviceProbe {
+  const overlay = adbText(["shell", "appops", "get", BRIDGE_PKG, "SYSTEM_ALERT_WINDOW"]);
+  const services = adbText(["shell", "dumpsys", "activity", "services", BRIDGE_PKG]);
+  const matches = services
+    ?.split("\n")
+    .map((line) => line.trim())
+    .filter((line) => /isForeground|foregroundId/.test(line));
+  return {
+    overlay,
+    foreground: matches && matches.length > 0 ? matches.join(" | ") : null,
+  };
+}
+
 // --- context and CLI helpers ----------------------------------------------
 
 class Ctx {
@@ -718,6 +748,10 @@ async function main(): Promise<number> {
   const started = Date.now();
 
   try {
+    const device = probeDevice();
+    log(`bench: device overlay: ${device.overlay ?? "n/a"}`);
+    log(`bench: device foreground: ${device.foreground ?? "n/a"}`);
+
     const unreachable = await withTimeout(() => preflight(ctx), 10_000).catch((error: unknown) =>
       error instanceof Error ? error.message : String(error),
     );
@@ -727,6 +761,7 @@ async function main(): Promise<number> {
         ok: false,
         reachable: false,
         url: ctx.env.AX_URL,
+        device,
         startedAt,
         durationMs: Date.now() - started,
         total: 0,
@@ -783,6 +818,7 @@ async function main(): Promise<number> {
       ok: passed === reports.length,
       reachable: true,
       url: ctx.env.AX_URL,
+      device,
       startedAt,
       durationMs,
       total: reports.length,

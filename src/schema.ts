@@ -124,7 +124,7 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "tree",
       summary: "Dump the accessibility tree.",
-      usage: "ax tree [--json|--tree|--flat|--brief] [--depth N] [--all]",
+      usage: "ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]",
       mutates: false,
       flags: [
         JSON_FLAG,
@@ -133,6 +133,8 @@ export const SCHEMA: SchemaDoc = {
         { name: "brief", type: "boolean" },
         { name: "depth", type: "number" },
         { name: "all", type: "boolean" },
+        { name: "interactive", type: "boolean" },
+        { name: "since", type: "string" },
       ],
       output: "both",
     },
@@ -260,6 +262,14 @@ export const SCHEMA: SchemaDoc = {
       summary: "List accessibility windows and the active window id.",
       usage: "ax windows [--json]",
       mutates: false,
+      flags: [JSON_FLAG],
+      output: "both",
+    },
+    {
+      name: "batch",
+      summary: "Execute ordered device-side steps in one round trip.",
+      usage: "ax batch <json|-> [--json]",
+      mutates: true,
       flags: [JSON_FLAG],
       output: "both",
     },

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BridgeClient } from "../src/client.ts";
 import { buildTree, byKey, createFakeState, PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 import { SCHEMA } from "../src/schema.ts";
 import { buildScreen, renderScreen } from "../src/screen.ts";
@@ -54,8 +55,17 @@ function findNode(node: unknown, field: "text" | "id" | "key", value: string): R
   return null;
 }
 
-async function runCli(args: string[], env: Record<string, string | undefined>): Promise<CliResult> {
-  const proc = Bun.spawn([process.execPath, CLI, ...args], { env, stdout: "pipe", stderr: "pipe" });
+async function runCli(
+  args: string[],
+  env: Record<string, string | undefined>,
+  stdin?: string,
+): Promise<CliResult> {
+  const proc = Bun.spawn([process.execPath, CLI, ...args], {
+    env,
+    stdin: stdin === undefined ? undefined : new TextEncoder().encode(stdin),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
   const [stdout, stderr, code] = await Promise.all([
     new Response(proc.stdout).text(),
     new Response(proc.stderr).text(),
@@ -692,5 +702,158 @@ describe("act verify forms", () => {
     const doc = jsonDoc(result.stdout);
     expect(doc.verified).toBe(false);
     expect(obj(doc.acted).text).toBe("Login");
+  });
+});
+
+function countTree(value: unknown): number {
+  if (!value || typeof value !== "object") return 0;
+  const rec = value as Record<string, unknown>;
+  let count = 1;
+  const children = Array.isArray(rec.children) ? rec.children : [];
+  for (const child of children) count += countTree(child);
+  return count;
+}
+
+describe("tree efficiency", () => {
+  test("--interactive prunes to actionable nodes but keeps the full-tree hash", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const full = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    const prunedResult = await runCli(["tree", "--json", "--interactive"], env);
+    expect(prunedResult.code).toBe(0);
+    const pruned = jsonDoc(prunedResult.stdout);
+    expect(countTree(pruned.root)).toBeLessThan(countTree(full.root));
+    expect(findNode(pruned.root, "text", "Login")).not.toBeNull();
+    expect(pruned.hash).toBe(full.hash);
+  });
+
+  test("--since returns unchanged, then a sid delta after a change", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const first = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    const hash = String(first.hash);
+
+    const unchanged = jsonDoc((await runCli(["tree", "--json", "--since", hash], env)).stdout);
+    expect(unchanged.unchanged).toBe(true);
+    expect(unchanged.hash).toBe(hash);
+
+    await runCli(["type", "#username", "--text", "bob"], env);
+    const changedResult = await runCli(["tree", "--json", "--since", hash], env);
+    expect(changedResult.code).toBe(0);
+    const changed = jsonDoc(changedResult.stdout);
+    expect(changed.unchanged).toBeUndefined();
+    expect(changed.hash).not.toBe(hash);
+    const delta = obj(changed.delta);
+    expect(delta.prevHash).toBe(hash);
+    expect(list(delta.added).length).toBeGreaterThan(0);
+    expect(list(delta.removed).length).toBeGreaterThan(0);
+
+    const human = await runCli(["tree", "--since", hash], env);
+    expect(human.stderr).toContain("delta since");
+  });
+
+  test("unknown --since returns the tree without a delta", async () => {
+    const fake = await bridge();
+    const result = await runCli(["tree", "--json", "--since", "deadbeefdeadbeef"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.delta).toBeUndefined();
+    expect(typeof doc.root).toBe("object");
+  });
+});
+
+describe("batch", () => {
+  test("runs ordered steps in one JSON result", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["type", "#username", "--text", "bob"], env);
+    const input = JSON.stringify({
+      steps: [
+        { op: "act", args: { key: "0.3", action: "click" } },
+        { op: "idle", args: { timeoutMs: 500, quietMs: 50 } },
+      ],
+    });
+    const result = await runCli(["batch", "--json", input], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(true);
+    const steps = list(doc.results).map(obj);
+    expect(steps).toHaveLength(2);
+    expect(steps[0]?.op).toBe("act");
+    expect(steps[0]?.ok).toBe(true);
+    expect(steps[1]?.op).toBe("idle");
+  });
+
+  test("stops on failure unless continueOnError is set", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const failing = [
+      { op: "act", args: { key: "9.9", action: "click" } },
+      { op: "idle", args: { timeoutMs: 100 } },
+    ];
+    const stopped = await runCli(["batch", "--json", JSON.stringify(failing)], env);
+    expect(stopped.code).toBe(1);
+    const stoppedDoc = jsonDoc(stopped.stdout);
+    expect(stoppedDoc.ok).toBe(false);
+    expect(list(stoppedDoc.results)).toHaveLength(1);
+
+    const continued = await runCli(
+      ["batch", "--json", JSON.stringify({ continueOnError: true, steps: failing })],
+      env,
+    );
+    expect(continued.code).toBe(1);
+    expect(list(jsonDoc(continued.stdout).results)).toHaveLength(2);
+  });
+
+  test("rejects nested batch and out-of-range step counts", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const nested = await runCli(["batch", "--json", JSON.stringify([{ op: "batch", args: { steps: [] } }])], env);
+    expect(nested.code).toBe(1);
+    const first = obj(list(jsonDoc(nested.stdout).results)[0]);
+    expect(first.ok).toBe(false);
+    expect(first.code).toBe("bad_request");
+
+    const empty = await runCli(["batch", "--json", "[]"], env);
+    expect(empty.code).toBe(2);
+  });
+
+  test("accepts steps from stdin with -", async () => {
+    const fake = await bridge();
+    const input = JSON.stringify([{ op: "idle", args: { timeoutMs: 200 } }]);
+    const result = await runCli(["batch", "--json", "-"], envFor(fake), input);
+    expect(result.code).toBe(0);
+    expect(jsonDoc(result.stdout).ok).toBe(true);
+  });
+});
+
+describe("AX_TRACE", () => {
+  test("appends one JSONL line per device call and never breaks the call", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-trace-"));
+    const tracePath = join(dir, "calls.jsonl");
+    const previous = process.env.AX_TRACE;
+    process.env.AX_TRACE = tracePath;
+    try {
+      const client = new BridgeClient({ url: fake.url, token: fake.token });
+      await client.call("ping");
+      await client.call("idle", { timeoutMs: 500, quietMs: 50 });
+      const lines = readFileSync(tracePath, "utf8").trim().split("\n");
+      expect(lines).toHaveLength(2);
+      const first = JSON.parse(lines[0] ?? "{}") as Record<string, unknown>;
+      expect(first.op).toBe("ping");
+      expect(first.ok).toBe(true);
+      expect(typeof first.ts).toBe("number");
+      expect(typeof first.ms).toBe("number");
+      expect(typeof first.bytes).toBe("number");
+
+      process.env.AX_TRACE = join(dir, "missing", "calls.jsonl");
+      const result = await client.call("ping");
+      expect(result.ok).toBe(true);
+    } finally {
+      if (previous === undefined) delete process.env.AX_TRACE;
+      else process.env.AX_TRACE = previous;
+    }
   });
 });

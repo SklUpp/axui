@@ -33,7 +33,8 @@ final class UiTree {
      * maxDepth < 0 means unlimited; visibleOnly prunes invisible subtrees.
      */
     static JSONObject dump(AccessibilityService service, int maxDepth, boolean visibleOnly,
-                           boolean includeActions, String hintPkg, String hintCls) {
+                           boolean interactiveOnly, boolean includeActions,
+                           String hintPkg, String hintCls) {
         AccessibilityNodeInfo root = activeRoot(service);
         if (root == null) {
             return null;
@@ -73,9 +74,45 @@ final class UiTree {
         if (rootJson == null) {
             rootJson = Json.obj();
         }
+        if (interactiveOnly) {
+            JSONObject filtered = filterInteractive(rootJson, true);
+            if (filtered != null) {
+                rootJson = filtered;
+            }
+        }
         Json.put(tree, "root", rootJson);
         Json.put(tree, "hash", hash(root));
         return tree;
+    }
+
+    /**
+     * Keeps interactive nodes plus the ancestor chain. The root is always kept so
+     * callers still get pkg/screen context even when nothing is interactive.
+     */
+    private static JSONObject filterInteractive(JSONObject node, boolean keepSelf) {
+        JSONArray kept = Json.arr();
+        JSONArray children = node.optJSONArray("children");
+        if (children != null) {
+            for (int i = 0; i < children.length(); i++) {
+                JSONObject child = children.optJSONObject(i);
+                if (child == null) {
+                    continue;
+                }
+                JSONObject filtered = filterInteractive(child, false);
+                if (filtered != null) {
+                    Json.add(kept, filtered);
+                }
+            }
+        }
+        boolean interactive = node.optBoolean("clickable")
+                || node.optBoolean("longClickable")
+                || node.optBoolean("scrollable")
+                || node.optBoolean("editable");
+        if (!keepSelf && !interactive && kept.length() == 0) {
+            return null;
+        }
+        Json.put(node, "children", kept);
+        return node;
     }
 
     static AccessibilityNodeInfo activeRoot(AccessibilityService service) {

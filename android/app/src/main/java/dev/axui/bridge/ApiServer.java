@@ -258,8 +258,10 @@ final class ApiServer {
         boolean visibleOnly = rawVisible == null || !"false".equalsIgnoreCase(rawVisible);
         String rawActions = exchange.query("includeActions");
         boolean includeActions = rawActions != null && "true".equalsIgnoreCase(rawActions);
+        String rawInteractive = exchange.query("interactiveOnly");
+        boolean interactiveOnly = rawInteractive != null && "true".equalsIgnoreCase(rawInteractive);
 
-        JSONObject value = actions.tree(depth, visibleOnly, includeActions);
+        JSONObject value = actions.tree(depth, visibleOnly, interactiveOnly, includeActions);
         JSONObject out = Json.obj();
         if (value == null) {
             Json.put(out, "ok", false);

@@ -40,6 +40,10 @@ export function treeFromValue(value: unknown): TreeInfo {
   // Protocol v2 bridges omit hash/sid/focused; normalize so the rest of the
   // client can treat every tree as v3-shaped.
   if (typeof tree.hash !== "string") tree.hash = "";
+  if (tree.delta && typeof tree.delta === "object") {
+    if (!Array.isArray(tree.delta.added)) tree.delta.added = [];
+    if (!Array.isArray(tree.delta.removed)) tree.delta.removed = [];
+  }
   const normalize = (node: UiNode): void => {
     if (typeof node.sid !== "string") node.sid = "";
     if (typeof node.focused !== "boolean") node.focused = false;
