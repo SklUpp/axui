@@ -1,0 +1,113 @@
+# AGENTS.md — driving Android apps with `ax`
+
+Playbook for an agent or tool controlling an Android app through the `ax` CLI
+(`axbridge` accessibility service). Prerequisites: Termux with Bun 1.2+, the
+`axbridge` APK installed, and its accessibility service enabled.
+
+## 1. Check the link first
+
+```sh
+ax doctor        # server, token, and accessibility service checks
+ax status        # health summary; exits 3 when the service is not ready
+```
+
+A token comes from the app or `ax pair <token>`; `AX_URL`/`AX_TOKEN` override config.
+
+## 2. Map first, then act
+
+```sh
+ax screen --json                       # compact map of interactive nodes
+ax find --text Login --json            # targeted lookup when you know the text
+ax click --key 0.3                     # act on the exact node you just saw
+```
+
+`ax screen --json` returns `{pkg, activity, screen, rotation, ts, nodes, truncated}`.
+Each node has `key`, `cls`, `text`, `desc`, `label`, `bounds`, and state flags. The
+`label` is the first non-empty text/desc among the node and its descendants, so a
+container reports the most useful child label. `truncated` means the map hit the
+`--max` cap (default 80); raise `--max` or narrow with `ax find`.
+
+Prefer `--key` for actions. A key is only valid for the tree it came from, so when the
+screen changes, dump a fresh map. For multi-step work, one `ax run` script or one
+`ax flow` file is more reliable than several process invocations.
+
+## 3. Why blind selector chains fail
+
+Selectors are evaluated against the **live** tree. If the foreground app or activity
+changes — a system dialog, a permission prompt, a splash screen — the same text or id
+may now match a different node or nothing at all. The bridge rejects stale keyed
+actions with `stale_key`, and the CLI retries only briefly. Waits should target the
+new screen explicitly:
+
+```sh
+ax wait --json --text "Welcome" --timeout 10000     # appears
+ax wait --json --text "Sign in" --gone --timeout 5000
+```
+
+A timeout exits 4; with `--json` stdout is `{"found":false,"ms":…}`.
+
+## 4. Output and exit codes
+
+Human output goes to stderr. `--json`, `--brief`, and `ax schema` write exactly one
+JSON document to stdout; `--flat` writes TSV; `ax watch --json` streams one JSON
+object per line (JSONL). Never parse stderr, and never expect extra stdout lines in
+JSON modes.
+
+| Exit | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | device/op error |
+| 2 | usage error |
+| 3 | bridge unreachable, service off, or unauthorized |
+| 4 | timeout |
+| 5 | assertion failed (flows) |
+
+Mutating commands emit `{"ok":true,"action":…,…}` on stdout:
+`click`, `type`, `swipe`, `key`, `launch`, `screenshot`.
+
+One human-mode exception writes to stdout: `ax shot` prints the PNG filename there
+(`--json` switches it to the screenshot document).
+
+On failure, JSON modes still write exactly one document to stdout —
+`{"ok":false,"code":…,"error":…}` — and keep the usual exit code; the human
+diagnostic goes to stderr.
+
+## 5. Machine-readable catalog
+
+```sh
+ax schema | jq '.commands[] | {name, usage, mutates, output}'
+```
+
+Use it instead of scraping `ax help`; it lists flags, defaults, and whether a command
+changes device state.
+
+## 6. MCP
+
+`ax mcp` speaks MCP over stdio: JSON-RPC 2.0, one JSON object per line, responses on
+stdout, diagnostics on stderr, EOF exits 0. It reads `AX_URL`/`AX_TOKEN` like the CLI.
+
+1. `initialize` → protocol version, `tools` capability, server name `axui`.
+2. `notifications/initialized` → no response.
+3. `tools/list` → `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`,
+   `ax_key`, `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`.
+4. `tools/call` with `{name, arguments}`; the result content text is JSON. Tool failures
+   set `isError: true` and carry `{ok:false, code, error}`.
+
+Start from `ax_screen`, then call `ax_click` with a `key` (or a selector/`xy`).
+
+## 7. Safety
+
+- Do not tap destructive controls (uninstall, factory reset, payment, delete) unless the
+  task explicitly requires it.
+- Do not dismiss system dialogs, grant permissions, or change device settings without
+  explicit permission; those are outside the app under test.
+- Screenshots may contain secrets (tokens, messages, personal data). Keep them out of
+  logs and reports unless asked.
+- Don't retry a failed tap blindly: re-map the screen and decide again.
+
+## 8. Verify your work
+
+```sh
+bun test              # unit + fake-bridge integration tests
+bun scripts/e2e.ts    # closed-loop CLI/runner/flow/MCP checks; prints E2E PASS
+```

@@ -120,6 +120,46 @@ check("doctor", doctor.code === 0, `code=${doctor.code}`);
 const bad = await cli(["status"], { AX_TOKEN: "nope" });
 check("unauthorized exit 3", bad.code === 3, `code=${bad.code}`);
 
+const screenMap = await cli(["screen", "--json"]);
+const screenDoc = json<{ pkg: string; nodes: unknown[]; truncated: boolean }>(screenMap.out);
+check(
+  "screen json",
+  screenMap.code === 0 && screenDoc?.pkg === "com.example.app" && (screenDoc?.nodes.length ?? 0) > 0,
+  `code=${screenMap.code}`,
+);
+
+const waited = await cli(["wait", "--json", "--text", "Login", "--timeout", "2000"]);
+const waitDoc = json<{ found: boolean }>(waited.out);
+check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.code}`);
+
+const schema = await cli(["schema"]);
+const schemaDoc = json<{ commands: unknown[] }>(schema.out);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 21, `code=${schema.code}`);
+
+const mcp = Bun.spawn(["bun", "src/cli.ts", "mcp"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+const mcpText = new Response(mcp.stdout).text();
+mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+mcp.stdin.write(
+  JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ax_screen", arguments: {} } }) +
+    "\n",
+);
+await mcp.stdin.flush();
+mcp.stdin.end();
+const [mcpCode, mcpRaw] = await Promise.all([mcp.exited, mcpText]);
+const mcpLines = mcpRaw
+  .trim()
+  .split("\n")
+  .map((line) => json<Record<string, unknown>>(line));
+const callMsg = mcpLines[1];
+const callResult = callMsg?.result as { content?: { text?: string }[] } | undefined;
+const callText = callResult?.content?.[0]?.text;
+const callValue = typeof callText === "string" ? json<{ pkg?: string }>(callText) : null;
+check(
+  "mcp tools/call round trip",
+  mcpCode === 0 && mcpLines.length === 2 && mcpLines[0]?.result !== undefined && callValue?.pkg === "com.example.app",
+  `code=${mcpCode}`,
+);
+
 bridge.stop();
 rmSync(dir, { recursive: true, force: true });
 console.log(failures === 0 ? "E2E PASS" : `E2E FAIL (${failures})`);

@@ -345,8 +345,9 @@ export interface FakeBridge {
 }
 
 /** Starts an HTTP server that behaves like the axbridge app. */
-export function startFakeBridge(opts: { token?: string } = {}): FakeBridge {
+export function startFakeBridge(opts: { token?: string; malformedClick?: boolean } = {}): FakeBridge {
   const token = opts.token ?? TOKEN;
+  const malformedClick = opts.malformedClick === true;
   const state = createFakeState();
   const events: Event[] = [];
   const waiters = new Set<() => void>();
@@ -452,6 +453,9 @@ export function startFakeBridge(opts: { token?: string } = {}): FakeBridge {
         }
         const result = handleOp(state, op, args);
         noticeUi();
+        if (op === "click" && malformedClick && result.ok) {
+          return json({ ...result, value: {}, ms: Date.now() - started });
+        }
         return json({ ...result, ms: Date.now() - started });
       }
       return json({ ok: false, code: "bad_request", error: "not found" }, 404);

@@ -78,17 +78,21 @@ variables override the config file.
 | `ax status` | Print a `/health` summary. |
 | `ax apps` | List launchable packages. |
 | `ax launch <pkg\|label> [--timeout 10000]` | Start an app and wait until its window is active. |
-| `ax tree [--json\|--tree\|--flat] [--depth N] [--all]` | Dump the accessibility tree. |
-| `ax find [selector flags] [--all] [--json]` | Find nodes without acting. |
-| `ax click [selector flags \| --key K \| --xy X,Y] [--long] [--timeout 5000]` | Click a node, a key, or a screen point. |
-| `ax type [selector flags] --text S [--clear]` | Set text on an editable node. |
-| `ax swipe X1 Y1 X2 Y2 [--ms 300]` | Swipe. |
-| `ax key <name>` | Press a key (`back`, `home`, `recents`, …). |
-| `ax shot [-o file.png]` | Screenshot (best effort). |
+| `ax tree [--json\|--tree\|--flat\|--brief] [--depth N] [--all]` | Dump the accessibility tree. |
+| `ax find [selector flags] [--all] [--brief] [--json]` | Find nodes without acting. |
+| `ax screen [--json] [--all] [--max N]` | Compact map of interactive nodes. |
+| `ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]` | Wait for a selector to appear or disappear. |
+| `ax click [selector flags \| --key K \| --xy X,Y] [--long] [--timeout 5000] [--json]` | Click a node, a key, or a screen point. |
+| `ax type [selector flags] --text S [--clear] [--json]` | Set text on an editable node. |
+| `ax swipe X1 Y1 X2 Y2 [--ms 300] [--json]` | Swipe. |
+| `ax key <name> [--json]` | Press a key (`back`, `home`, `recents`, …). |
+| `ax shot [-o file.png] [--json]` | Screenshot (best effort). |
 | `ax watch [--interval 400] [--json] [--count N]` | Stream `ui`/`app` events. |
 | `ax run <file.js> [-- args...]` | Run a Bun script with the UI API injected. |
 | `ax flow run <flow.json> [--json] [--var k=v ...]` | Run a JSON flow. |
 | `ax shell` | Interactive shell. |
+| `ax schema` | Print the machine-readable command catalog (JSON on stdout). |
+| `ax mcp` | Run the MCP stdio server (JSON-RPC 2.0, one object per line). |
 
 Selector flags build one AND-group; `--or` starts another. Shorthand when no flags are
 given: `#id`, `~desc`, `.cls`, `*substring`, `==exact`, otherwise exact text. Full flag
@@ -120,6 +124,27 @@ ax find --text Login --all --json | jq 'length'
 | 3 | bridge unreachable / service off / unauthorized |
 | 4 | timeout |
 | 5 | assertion failed |
+
+## Agents and tools
+
+`ax` is designed to be driven by an agent or another program:
+
+- `ax screen --json` — compact screen map: package/activity plus a capped list of
+  interactive nodes. Each node has a stable `key`, a single `label` (first non-empty
+  text/desc among the node and its children), bounds, and state flags. `--all` includes
+  non-interactive nodes, `--max N` changes the cap (default 80).
+- `ax wait --json --text Login --timeout 10000` — poll until a selector appears
+  (`--gone` waits for it to disappear). Timeout exits 4 and prints `{"found":false,"ms"}`.
+- `ax schema` — one JSON document describing every command, its flags, whether it
+  mutates the device, and where its output goes.
+- `ax mcp` — an MCP stdio server (`initialize`, `tools/list`, `tools/call`) with tools
+  `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`, `ax_key`,
+  `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`.
+
+Mutating commands `click`, `type`, `swipe`, `key`, `launch`, and `shot` accept
+`--json` and print exactly one JSON object to stdout (`{"ok":true,"action":…,…}`);
+human output stays on stderr. The recommended workflow — map the screen, pick a
+`key`, act on it — is described in [AGENTS.md](AGENTS.md).
 
 ## Documentation
 

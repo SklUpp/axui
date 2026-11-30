@@ -1,0 +1,281 @@
+// Machine-readable catalog of the ax CLI. `ax schema` prints it verbatim, and
+// tests assert every dispatched command appears here, so keep this in sync with
+// src/cli.ts.
+
+export type FlagType = "string" | "boolean" | "number";
+export type OutputKind = "stdout-json" | "stderr-human" | "both";
+
+export interface SchemaFlag {
+  name: string;
+  type: FlagType;
+  required?: boolean;
+  default?: string | number | boolean;
+  values?: string[];
+}
+
+export interface SchemaCommand {
+  name: string;
+  summary: string;
+  usage: string;
+  mutates: boolean;
+  flags: SchemaFlag[];
+  output: OutputKind;
+}
+
+export interface SchemaDoc {
+  name: string;
+  version: string;
+  exitCodes: Record<string, string>;
+  commands: SchemaCommand[];
+}
+
+const SELECTOR_FLAGS: SchemaFlag[] = [
+  { name: "text", type: "string" },
+  { name: "text-contains", type: "string" },
+  { name: "text-regex", type: "string" },
+  { name: "id", type: "string" },
+  { name: "id-contains", type: "string" },
+  { name: "desc", type: "string" },
+  { name: "desc-contains", type: "string" },
+  { name: "cls", type: "string" },
+  { name: "pkg", type: "string" },
+  { name: "clickable", type: "boolean" },
+  { name: "scrollable", type: "boolean" },
+  { name: "editable", type: "boolean" },
+  { name: "checked", type: "boolean" },
+  { name: "enabled", type: "boolean" },
+  { name: "bounds", type: "string" },
+  { name: "inside", type: "string" },
+  { name: "area-min", type: "number" },
+  { name: "area-max", type: "number" },
+  { name: "depth", type: "number" },
+  { name: "or", type: "boolean" },
+];
+
+const JSON_FLAG: SchemaFlag = { name: "json", type: "boolean" };
+
+// `type` consumes --text as the text to type, so it must not appear twice.
+const TYPE_SELECTOR_FLAGS = SELECTOR_FLAGS.filter((flag) => flag.name !== "text");
+
+export const SCHEMA: SchemaDoc = {
+  name: "ax",
+  version: "0.1.0",
+  exitCodes: {
+    "0": "ok",
+    "1": "device or operation error",
+    "2": "usage error",
+    "3": "bridge unreachable or unauthorized",
+    "4": "timeout",
+    "5": "assertion failed",
+  },
+  commands: [
+    {
+      name: "pair",
+      summary: "Store the bridge token in the config file.",
+      usage: "ax pair <token>",
+      mutates: true,
+      flags: [],
+      output: "stderr-human",
+    },
+    {
+      name: "init",
+      summary: "Create an empty config file.",
+      usage: "ax init",
+      mutates: true,
+      flags: [],
+      output: "stderr-human",
+    },
+    {
+      name: "doctor",
+      summary: "Check app server, token, and accessibility service state.",
+      usage: "ax doctor",
+      mutates: false,
+      flags: [],
+      output: "stderr-human",
+    },
+    {
+      name: "status",
+      summary: "Print the /health summary.",
+      usage: "ax status",
+      mutates: false,
+      flags: [],
+      output: "stderr-human",
+    },
+    {
+      name: "apps",
+      summary: "List launchable packages.",
+      usage: "ax apps [--json]",
+      mutates: false,
+      flags: [JSON_FLAG],
+      output: "both",
+    },
+    {
+      name: "launch",
+      summary: "Start an app by package or label and wait for its window.",
+      usage: "ax launch <pkg|label> [--timeout 10000] [--json]",
+      mutates: true,
+      flags: [
+        { name: "timeout", type: "number", default: 10000 },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "tree",
+      summary: "Dump the accessibility tree.",
+      usage: "ax tree [--json|--tree|--flat|--brief] [--depth N] [--all]",
+      mutates: false,
+      flags: [
+        JSON_FLAG,
+        { name: "tree", type: "boolean" },
+        { name: "flat", type: "boolean" },
+        { name: "brief", type: "boolean" },
+        { name: "depth", type: "number" },
+        { name: "all", type: "boolean" },
+      ],
+      output: "both",
+    },
+    {
+      name: "find",
+      summary: "Find nodes matching a selector.",
+      usage: "ax find [selector flags] [--all] [--brief] [--json]",
+      mutates: false,
+      flags: [...SELECTOR_FLAGS, { name: "all", type: "boolean" }, { name: "brief", type: "boolean" }, JSON_FLAG],
+      output: "both",
+    },
+    {
+      name: "screen",
+      summary: "Print a compact map of interactive nodes.",
+      usage: "ax screen [--json] [--all] [--max N]",
+      mutates: false,
+      flags: [JSON_FLAG, { name: "all", type: "boolean" }, { name: "max", type: "number", default: 80 }],
+      output: "both",
+    },
+    {
+      name: "wait",
+      summary: "Wait until a selector appears (or disappears with --gone).",
+      usage: "ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]",
+      mutates: false,
+      flags: [
+        ...SELECTOR_FLAGS,
+        { name: "gone", type: "boolean" },
+        { name: "timeout", type: "number", default: 10000 },
+        { name: "interval", type: "number", default: 250 },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "click",
+      summary: "Click a selector match, a keyed node, or coordinates.",
+      usage: "ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000] [--json]",
+      mutates: true,
+      flags: [
+        ...SELECTOR_FLAGS,
+        { name: "key", type: "string" },
+        { name: "xy", type: "string" },
+        { name: "long", type: "boolean" },
+        { name: "timeout", type: "number", default: 5000 },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "type",
+      summary: "Type text into a matched editor, a keyed editor, or the focused editor.",
+      usage: "ax type [selector flags] [--key K] --text S [--clear] [--json]",
+      mutates: true,
+      flags: [
+        ...TYPE_SELECTOR_FLAGS,
+        { name: "key", type: "string" },
+        { name: "text", type: "string", required: true },
+        { name: "clear", type: "boolean" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "swipe",
+      summary: "Swipe between two points.",
+      usage: "ax swipe X1 Y1 X2 Y2 [--ms 300] [--json]",
+      mutates: true,
+      flags: [
+        { name: "ms", type: "number", default: 300 },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "key",
+      summary: "Press a system key.",
+      usage: "ax key <name> [--json]",
+      mutates: true,
+      flags: [JSON_FLAG],
+      output: "both",
+    },
+    {
+      name: "shot",
+      summary: "Capture a screenshot to a PNG file.",
+      usage: "ax shot [-o file.png] [--json]",
+      mutates: false,
+      flags: [
+        { name: "o", type: "string" },
+        { name: "output", type: "string" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "watch",
+      summary: "Stream UI/app change events.",
+      usage: "ax watch [--interval 400] [--count N] [--json]",
+      mutates: false,
+      flags: [
+        { name: "interval", type: "number", default: 400 },
+        { name: "count", type: "number" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "run",
+      summary: "Run a JavaScript automation script.",
+      usage: "ax run <file.js> [-- args...]",
+      mutates: true,
+      flags: [],
+      output: "both",
+    },
+    {
+      name: "flow",
+      summary: "Run a JSON flow file.",
+      usage: "ax flow run <flow.json> [--var k=v ...] [--json]",
+      mutates: true,
+      flags: [{ name: "var", type: "string" }, JSON_FLAG],
+      output: "both",
+    },
+    {
+      name: "shell",
+      summary: "Start an interactive REPL.",
+      usage: "ax shell",
+      mutates: true,
+      flags: [],
+      output: "stderr-human",
+    },
+    {
+      name: "schema",
+      summary: "Print this machine-readable command catalog.",
+      usage: "ax schema [--json]",
+      mutates: false,
+      flags: [JSON_FLAG],
+      output: "stdout-json",
+    },
+    {
+      name: "mcp",
+      summary: "Run the MCP stdio server (JSON-RPC 2.0, newline-delimited).",
+      usage: "ax mcp",
+      mutates: true,
+      flags: [],
+      output: "both",
+    },
+  ],
+};

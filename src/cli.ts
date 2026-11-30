@@ -17,9 +17,28 @@ import {
 import { BridgeClient, BridgeError, clientFromEnv } from "./client.ts";
 import { DEFAULT_URL, configPath, loadConfig, saveConfig } from "./config.ts";
 import { runDoctor } from "./doctor.ts";
+import {
+  OpError,
+  appsFromValue,
+  checkResult,
+  clickKey,
+  clickSelector,
+  clickXY,
+  dumpTree,
+  launchApp,
+  pressKey,
+  screenshot,
+  sleep,
+  swipe,
+  typeText,
+  waitForSelector,
+  type ClickedResult,
+} from "./ops.ts";
 import { diffTrees, nodeLabel, renderFlat, renderTree } from "./render.ts";
-import { AxSelect, parseSelectorInput, treeFromValue, type SelectorEntry } from "./select.ts";
-import type { AppInfo, Bounds, Clicked, Expect, KeyName, Selector, TreeInfo, UiNode } from "./types.ts";
+import { SCHEMA } from "./schema.ts";
+import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
+import { AxSelect, parseSelectorInput, type SelectorEntry } from "./select.ts";
+import type { Clicked, KeyName, Selector } from "./types.ts";
 
 const USAGE = `ax — control an Android app through the axbridge accessibility service
 
@@ -29,17 +48,21 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax status                                /health summary
   ax apps [--json]                         launchable packages
   ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
-  ax tree [--json|--tree|--flat] [--depth N] [--all]
-  ax find [selector flags] [--all] [--json]
-  ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000]
-  ax type [selector flags] [--key K] --text S [--clear]
-  ax swipe X1 Y1 X2 Y2 [--ms 300]
-  ax key <name>
-  ax shot [-o file.png]
+  ax tree [--json|--tree|--flat|--brief] [--depth N] [--all]
+  ax find [selector flags] [--all] [--brief] [--json]
+  ax screen [--json] [--all] [--max N]     compact map of interactive nodes
+  ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]
+  ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000] [--json]
+  ax type [selector flags] [--key K] --text S [--clear] [--json]
+  ax swipe X1 Y1 X2 Y2 [--ms 300] [--json]
+  ax key <name> [--json]
+  ax shot [-o file.png] [--json]
   ax watch [--interval 400] [--json] [--count N]
   ax run <file.js> [-- args...]
   ax flow run <flow.json> [--json] [--var k=v ...]
   ax shell
+  ax schema                                machine-readable command catalog (JSON)
+  ax mcp                                   MCP stdio server (JSON-RPC, one object per line)
 
 Selector flags (one AND-group; --or starts a new group):
   --text S --text-contains S --text-regex S --id S --id-contains S
@@ -65,16 +88,6 @@ const KEY_NAMES: Readonly<Record<string, KeyName>> = {
   volumeDown: "volumeDown",
 };
 
-class OpError extends Error {
-  constructor(
-    readonly code: string,
-    message: string,
-  ) {
-    super(message);
-    this.name = "OpError";
-  }
-}
-
 function out(text: string): void {
   process.stdout.write(text);
 }
@@ -83,73 +96,25 @@ function log(message = ""): void {
   process.stderr.write(message + "\n");
 }
 
-function sleep(ms: number): Promise<void> {
-  const { promise, resolve } = Promise.withResolvers<void>();
-  setTimeout(resolve, ms);
-  return promise;
-}
+// Set from raw argv so fatal() can emit a JSON error document. Tokens after
+// `--` belong to `ax run`'s script, not to the CLI.
+let jsonOutput = false;
 
-function checkResult(res: { ok: boolean; code?: string; error?: string }): void {
-  if (!res.ok) throw new OpError(res.code ?? "device_error", res.error ?? "operation failed");
-}
-
-function expectOf(node: UiNode): Expect {
-  return { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
-}
-
-function boundsFromValue(value: unknown): Bounds | null {
-  if (!Array.isArray(value) || value.length !== 4) return null;
-  const [l, t, r, b] = value;
-  if (typeof l !== "number" || typeof t !== "number" || typeof r !== "number" || typeof b !== "number") {
-    return null;
+/** True when a JSON-capable command actually parsed `--json` or `--brief`. */
+function wantsJsonOutput(argv: string[]): boolean {
+  const command = argv[0];
+  const entry = SCHEMA.commands.find((candidate) => candidate.name === command);
+  if (!entry || !entry.flags.some((flag) => flag.name === "json" || flag.name === "brief")) return false;
+  try {
+    const { flags } = splitArgv(argv.slice(1));
+    return flags.some((flag) => flag.name === "json" || flag.name === "brief");
+  } catch {
+    return false;
   }
-  return [l, t, r, b];
 }
 
-function clickedFromValue(value: unknown): Clicked | null {
-  if (!value || typeof value !== "object") return null;
-  const clicked = (value as Record<string, unknown>).clicked;
-  if (!clicked || typeof clicked !== "object") return null;
-  const rec = clicked as Record<string, unknown>;
-  const bounds = boundsFromValue(rec.bounds);
-  if (typeof rec.key !== "string" || typeof rec.text !== "string" || !bounds) return null;
-  return { key: rec.key, text: rec.text, bounds, byCoord: rec.byCoord === true };
-}
-
-function reportClick(value: unknown): void {
-  const clicked = clickedFromValue(value);
-  if (!clicked) {
-    log("clicked");
-    return;
-  }
+function reportClick(clicked: Clicked): void {
   log(`clicked ${clicked.key} ${JSON.stringify(clicked.text)} at [${clicked.bounds.join(",")}]${clicked.byCoord ? " (coordinate)" : ""}`);
-}
-
-function appsFromValue(value: unknown): AppInfo[] {
-  if (!value || typeof value !== "object") throw new OpError("bad_response", "apps op returned malformed value");
-  const raw = (value as Record<string, unknown>).apps;
-  if (!Array.isArray(raw)) throw new OpError("bad_response", "apps op returned no app list");
-  const apps: AppInfo[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const rec = item as Record<string, unknown>;
-    if (typeof rec.pkg !== "string") continue;
-    apps.push({ pkg: rec.pkg, label: typeof rec.label === "string" ? rec.label : rec.pkg });
-  }
-  return apps;
-}
-
-function pngFromValue(value: unknown): string {
-  if (!value || typeof value !== "object") throw new OpError("bad_response", "screenshot op returned no value");
-  const png = (value as Record<string, unknown>).png;
-  if (typeof png !== "string" || png === "") throw new OpError("bad_response", "screenshot op returned no png");
-  return png;
-}
-
-async function dumpTree(client: BridgeClient, opts: { depth?: number; visibleOnly?: boolean } = {}): Promise<TreeInfo> {
-  const res = await client.call("tree", opts);
-  checkResult(res);
-  return treeFromValue(res.value);
 }
 
 function noExtra(parsed: ParsedArgv): void {
@@ -214,42 +179,28 @@ async function cmdApps(rest: string[]): Promise<number> {
 
 async function cmdLaunch(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["timeout"]);
+  assertFlags(parsed.flags, ["timeout", "json"]);
   if (parsed.positionals.length !== 1) throw new UsageError("launch needs exactly one package or label");
-  const timeoutMs = numberFlag(parsed.flags, "timeout", 10000);
+  const timeoutMs = numberFlag(parsed.flags, "timeout", 10000) ?? 10000;
   if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
-  const target = parsed.positionals[0];
-  const client = clientFromEnv();
-
-  let pkg = target;
-  if (!target.includes(".")) {
-    const appsRes = await client.call("apps");
-    checkResult(appsRes);
-    const apps = appsFromValue(appsRes.value);
-    const lowered = target.toLowerCase();
-    const exact = apps.find((app) => app.label.toLowerCase() === lowered);
-    const partial = apps.find((app) => app.label.toLowerCase().includes(lowered));
-    const match = exact ?? partial;
-    if (!match) throw new OpError("not_found", `no app label matches ${JSON.stringify(target)}`);
-    pkg = match.pkg;
+  const result = await launchApp(clientFromEnv(), parsed.positionals[0], { timeoutMs });
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ ok: true, action: "launch", pkg: result.pkg, ms: result.ms }) + "\n");
+  } else {
+    log(`launched ${result.pkg} in ${result.ms}ms`);
   }
-
-  // The bridge enforces timeoutMs device-side; the HTTP deadline must outlast it.
-  const res = await client.call("launch", { pkg, timeoutMs }, Math.max(15000, timeoutMs + 2000));
-  checkResult(res);
-  const value = res.value && typeof res.value === "object" ? (res.value as Record<string, unknown>) : {};
-  const ms = typeof value.ms === "number" ? value.ms : res.ms;
-  log(`launched ${pkg} in ${ms}ms`);
   return 0;
 }
 
 async function cmdTree(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "tree", "flat", "depth", "all"]);
+  assertFlags(parsed.flags, ["json", "tree", "flat", "depth", "all", "brief"]);
   if (parsed.positionals.length > 0) throw new UsageError("tree takes no positional arguments");
   const depth = intFlag(parsed.flags, "depth");
   const tree = await dumpTree(clientFromEnv(), { depth, visibleOnly: !hasFlag(parsed.flags, "all") });
-  if (hasFlag(parsed.flags, "json")) {
+  if (hasFlag(parsed.flags, "brief")) {
+    out(JSON.stringify(buildScreen(tree, { all: true, max: Number.MAX_SAFE_INTEGER })) + "\n");
+  } else if (hasFlag(parsed.flags, "json")) {
     out(JSON.stringify(tree, null, 2) + "\n");
   } else if (hasFlag(parsed.flags, "flat")) {
     out(renderFlat(tree));
@@ -259,19 +210,80 @@ async function cmdTree(rest: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdScreen(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json", "all", "max"]);
+  if (parsed.positionals.length > 0) throw new UsageError("screen takes no positional arguments");
+  const max = intFlag(parsed.flags, "max", 80) ?? 80;
+  if (max < 0) throw new UsageError("--max must be a non-negative integer");
+  const tree = await dumpTree(clientFromEnv());
+  const screen = buildScreen(tree, { all: hasFlag(parsed.flags, "all"), max });
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify(screen) + "\n");
+  } else {
+    log(renderScreen(screen).trimEnd());
+  }
+  return 0;
+}
+
+async function cmdWait(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  const { selector, flags } = resolveSelector(parsed, ["gone", "timeout", "interval", "json"]);
+  if (selector.length === 0) throw new UsageError("wait needs a selector");
+  const timeoutMs = numberFlag(flags, "timeout", 10000) ?? 10000;
+  if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
+  const intervalMs = numberFlag(flags, "interval", 250) ?? 250;
+  if (intervalMs < 0) throw new UsageError("--interval must be non-negative");
+  const json = hasFlag(flags, "json");
+  const result = await waitForSelector(clientFromEnv(), selector, {
+    gone: hasFlag(flags, "gone"),
+    timeoutMs,
+    intervalMs,
+  });
+  if (!result.found) {
+    if (json) {
+      out(JSON.stringify({ found: false, ms: result.ms }) + "\n");
+    } else {
+      log(`timeout: no match after ${result.ms}ms`);
+    }
+    return 4;
+  }
+  if (json) {
+    const payload: Record<string, unknown> = { found: true, ms: result.ms };
+    if (result.node) payload.node = toBriefNode(result.node);
+    out(JSON.stringify(payload) + "\n");
+  } else if (result.node) {
+    log(`found ${result.node.key} ${JSON.stringify(result.node.text || result.node.desc)}`);
+  } else {
+    log(`gone after ${result.ms}ms`);
+  }
+  return 0;
+}
+
+async function cmdSchema(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("schema takes no arguments");
+  out(JSON.stringify(SCHEMA, null, 2) + "\n");
+  return 0;
+}
+
 async function cmdFind(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  const { selector, flags } = resolveSelector(parsed, ["all", "json"]);
+  const { selector, flags } = resolveSelector(parsed, ["all", "json", "brief"]);
   if (selector.length === 0) throw new UsageError("find needs a selector");
   const tree = await dumpTree(clientFromEnv());
   const entries = hasFlag(flags, "all") ? AxSelect.find(tree.root, selector) : AxSelect.find(tree.root, selector, { limit: 1 });
-  if (hasFlag(flags, "json")) {
+  const brief = hasFlag(flags, "brief");
+  if (brief) {
+    out(JSON.stringify(entries.map((entry) => toBriefNode(entry.node))) + "\n");
+  } else if (hasFlag(flags, "json")) {
     out(JSON.stringify(entries.map((entry) => entry.node), null, 2) + "\n");
   } else {
     for (const entry of entries) log(renderNodeLine(entry));
   }
   if (entries.length === 0) {
-    if (!hasFlag(flags, "json")) log("no match");
+    if (!brief && !hasFlag(flags, "json")) log("no match");
     return 1;
   }
   return 0;
@@ -283,9 +295,32 @@ function renderNodeLine(entry: SelectorEntry): string {
   return `${node.key}\t${node.cls}${node.id ? `#${node.id}` : ""}${label ? ` ${label}` : ""}\t[${node.bounds.join(",")}]`;
 }
 
+function emitClick(result: ClickedResult, json: boolean): void {
+  if (json) {
+    if (!result.clicked) throw new OpError("bad_response", "click op returned a malformed value");
+    const clicked = result.clicked;
+    out(
+      JSON.stringify({
+        ok: true,
+        action: "click",
+        key: clicked.key,
+        text: clicked.text,
+        bounds: clicked.bounds,
+        byCoord: clicked.byCoord,
+        ms: result.ms,
+      }) + "\n",
+    );
+  } else if (result.clicked) {
+    reportClick(result.clicked);
+  } else {
+    log("clicked");
+  }
+}
+
 async function cmdClick(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  const { selector, flags } = resolveSelector(parsed, ["long", "timeout", "key", "xy"]);
+  const { selector, flags } = resolveSelector(parsed, ["long", "timeout", "key", "xy", "json"]);
+  const json = hasFlag(flags, "json");
   const long = hasFlag(flags, "long");
   const key = flagValue(flags, "key");
   const xy = flagValue(flags, "xy");
@@ -297,119 +332,17 @@ async function cmdClick(rest: string[]): Promise<number> {
   if (key !== undefined || xy !== undefined) {
     if (selector.length > 0) throw new UsageError("use either a selector or --key/--xy");
     if (key !== undefined) {
-      const res = await client.call("click", { key, long });
-      checkResult(res);
-      reportClick(res.value);
+      emitClick(await clickKey(client, key, { long }), json);
       return 0;
     }
     const [x, y] = numberList(xy, "xy", 2);
-    const res = await client.call("click", { x, y, long });
-    checkResult(res);
-    reportClick(res.value);
+    emitClick(await clickXY(client, x, y, { long }), json);
     return 0;
   }
   if (selector.length === 0) throw new UsageError("click needs a selector, --key or --xy");
 
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const tree = await dumpTree(client);
-    const entry = AxSelect.first(tree.root, selector);
-    if (!entry) {
-      if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
-      await sleep(120);
-      continue;
-    }
-    const target = AxSelect.clickTarget(entry);
-    if (!target) throw new OpError("not_found", "match has no clickable target");
-    if (target.byCoord && !target.point) throw new OpError("not_found", "match has no tappable bounds");
-    const point = target.point;
-    const res = target.byCoord
-      ? await client.call("click", { x: point?.[0] ?? 0, y: point?.[1] ?? 0, long })
-      : await client.call("click", { key: target.node.key, long, expect: expectOf(target.node) });
-    if (res.ok) {
-      reportClick(res.value);
-      return 0;
-    }
-    if ((res.code === "stale_key" || res.code === "not_found") && Date.now() < deadline) {
-      await sleep(120);
-      continue;
-    }
-    checkResult(res);
-  }
-}
-
-interface TypeOptions {
-  selector: Selector;
-  key?: string;
-  text: string;
-  clear: boolean;
-}
-
-async function typeInto(client: BridgeClient, opts: TypeOptions): Promise<number> {
-  const deadline = Date.now() + 5000;
-  if (opts.key !== undefined) {
-    for (;;) {
-      const res = await client.call("setText", { key: opts.key, text: opts.text, clear: opts.clear });
-      if (res.ok) {
-        log(`typed into ${opts.key}`);
-        return 0;
-      }
-      if ((res.code === "stale_key" || res.code === "not_found") && Date.now() < deadline) {
-        await sleep(120);
-        continue;
-      }
-      checkResult(res);
-    }
-  }
-
-  for (;;) {
-    const tree = await dumpTree(client);
-    const entry = AxSelect.first(tree.root, opts.selector);
-    if (!entry) {
-      if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
-      await sleep(120);
-      continue;
-    }
-    const editable = AxSelect.editableTarget(entry);
-    if (editable) {
-      const res = await client.call("setText", { key: editable.key, text: opts.text, clear: opts.clear });
-      if (res.ok) {
-        log(`typed into ${editable.key}`);
-        return 0;
-      }
-      if ((res.code === "stale_key" || res.code === "not_found") && Date.now() < deadline) {
-        await sleep(120);
-        continue;
-      }
-      checkResult(res);
-    }
-
-    const target = AxSelect.clickTarget(entry);
-    if (!target) throw new OpError("not_found", "match has no clickable target");
-    if (target.byCoord && !target.point) throw new OpError("not_found", "match has no tappable bounds");
-    const point = target.point;
-    const clickArgs = target.byCoord
-      ? { x: point?.[0] ?? 0, y: point?.[1] ?? 0 }
-      : { key: target.node.key, expect: expectOf(target.node) };
-    const clickRes = await client.call("click", clickArgs);
-    if (!clickRes.ok) {
-      if ((clickRes.code === "stale_key" || clickRes.code === "not_found") && Date.now() < deadline) {
-        await sleep(120);
-        continue;
-      }
-      checkResult(clickRes);
-    }
-    const res = await client.call("setText", { text: opts.text, clear: opts.clear });
-    if (res.ok) {
-      log("typed into focused input");
-      return 0;
-    }
-    if (res.code === "stale_key" && Date.now() < deadline) {
-      await sleep(120);
-      continue;
-    }
-    checkResult(res);
-  }
+  emitClick(await clickSelector(client, selector, { long, timeoutMs }), json);
+  return 0;
 }
 
 async function cmdType(rest: string[]): Promise<number> {
@@ -421,24 +354,27 @@ async function cmdType(rest: string[]): Promise<number> {
   if (textFlag.value === true) throw new UsageError("--text needs a value");
   const text = textFlag.value;
   const remaining = parsed.flags.filter((flag) => flag.name !== "text");
-  const { selector, flags } = resolveSelector({ ...parsed, flags: remaining }, ["key", "clear"]);
+  const { selector, flags } = resolveSelector({ ...parsed, flags: remaining }, ["key", "clear", "json"]);
   const key = flagValue(flags, "key");
   const clear = hasFlag(flags, "clear");
   if (key !== undefined && selector.length > 0) throw new UsageError("use either a selector or --key");
-  const client = clientFromEnv();
-  if (key === undefined && selector.length === 0) {
-    // No target: setText without a key applies to the focused editable.
-    const res = await client.call("setText", { text, clear });
-    checkResult(res);
-    log("typed into focused input");
-    return 0;
+  const result = await typeText(clientFromEnv(), {
+    selector: selector.length > 0 ? selector : undefined,
+    key,
+    text,
+    clear,
+  });
+  if (hasFlag(flags, "json")) {
+    out(JSON.stringify({ ok: true, action: "type", key: result.key, text, ms: result.ms }) + "\n");
+  } else {
+    log(result.target === "focused" || result.key === null ? "typed into focused input" : `typed into ${result.key}`);
   }
-  return typeInto(client, { selector, key, text, clear });
+  return 0;
 }
 
 async function cmdSwipe(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["ms"]);
+  assertFlags(parsed.flags, ["ms", "json"]);
   if (parsed.positionals.length !== 4) throw new UsageError("swipe needs X1 Y1 X2 Y2");
   const coords = parsed.positionals.map((part) => {
     const value = Number(part);
@@ -449,35 +385,44 @@ async function cmdSwipe(rest: string[]): Promise<number> {
   if (x1 === undefined || y1 === undefined || x2 === undefined || y2 === undefined) {
     throw new UsageError("swipe needs X1 Y1 X2 Y2");
   }
-  const ms = numberFlag(parsed.flags, "ms", 300);
-  const res = await clientFromEnv().call("swipe", { x1, y1, x2, y2, ms });
-  checkResult(res);
-  log(`swiped ${x1},${y1} -> ${x2},${y2} in ${ms}ms`);
+  const ms = numberFlag(parsed.flags, "ms", 300) ?? 300;
+  const result = await swipe(clientFromEnv(), x1, y1, x2, y2, ms);
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ ok: true, action: "swipe", x1, y1, x2, y2, ms: result.ms }) + "\n");
+  } else {
+    log(`swiped ${x1},${y1} -> ${x2},${y2} in ${ms}ms`);
+  }
   return 0;
 }
 
 async function cmdKey(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, []);
+  assertFlags(parsed.flags, ["json"]);
   if (parsed.positionals.length !== 1) throw new UsageError("key needs exactly one key name");
   const name = KEY_NAMES[parsed.positionals[0]];
   if (!name) throw new UsageError(`unknown key ${JSON.stringify(parsed.positionals[0])}`);
-  const res = await clientFromEnv().call("key", { name });
-  checkResult(res);
-  log(`pressed ${name}`);
+  const result = await pressKey(clientFromEnv(), name);
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ ok: true, action: "key", name: result.name }) + "\n");
+  } else {
+    log(`pressed ${name}`);
+  }
   return 0;
 }
 
 async function cmdShot(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["o", "output"]);
+  assertFlags(parsed.flags, ["o", "output", "json"]);
   if (parsed.positionals.length > 0) throw new UsageError("shot takes no positional arguments");
   const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o") ?? `axshot-${Date.now()}.png`;
-  const res = await clientFromEnv().call("screenshot");
-  checkResult(res);
-  const png = pngFromValue(res.value);
-  writeFileSync(file, Buffer.from(png, "base64"));
-  out(file + "\n");
+  const png = await screenshot(clientFromEnv());
+  const bytes = Buffer.from(png.png, "base64");
+  writeFileSync(file, bytes);
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ ok: true, action: "screenshot", path: file, bytes: bytes.length }) + "\n");
+  } else {
+    out(file + "\n");
+  }
   return 0;
 }
 
@@ -561,6 +506,10 @@ interface ReplModule {
   startRepl(client: BridgeClient): Promise<void>;
 }
 
+interface McpModule {
+  runMcp(): Promise<void>;
+}
+
 function moduleError(label: string, err: unknown): OpError {
   return new OpError("unsupported", `${label} is unavailable: ${err instanceof Error ? err.message : String(err)}`);
 }
@@ -620,9 +569,24 @@ async function cmdShell(rest: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdMcp(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  noExtra(parsed);
+  let mod: McpModule;
+  try {
+    mod = (await import("./mcp.ts")) as unknown as McpModule;
+  } catch (err) {
+    throw moduleError("ax mcp", err);
+  }
+  if (typeof mod.runMcp !== "function") throw new OpError("unsupported", "mcp.ts does not export runMcp");
+  await mod.runMcp();
+  return 0;
+}
+
 // --- dispatch and exit mapping -------------------------------------------
 
 async function main(argv: string[]): Promise<number> {
+  jsonOutput = wantsJsonOutput(argv);
   const [command, ...rest] = argv;
   if (!command || command === "help" || command === "--help" || command === "-h") {
     out(USAGE + "\n");
@@ -645,6 +609,10 @@ async function main(argv: string[]): Promise<number> {
       return cmdTree(rest);
     case "find":
       return cmdFind(rest);
+    case "screen":
+      return cmdScreen(rest);
+    case "wait":
+      return cmdWait(rest);
     case "click":
       return cmdClick(rest);
     case "type":
@@ -663,6 +631,10 @@ async function main(argv: string[]): Promise<number> {
       return cmdFlow(rest);
     case "shell":
       return cmdShell(rest);
+    case "schema":
+      return cmdSchema(rest);
+    case "mcp":
+      return cmdMcp(rest);
     default:
       throw new UsageError(`unknown command ${JSON.stringify(command)}`);
   }
@@ -687,19 +659,31 @@ function bridgeExit(err: BridgeError): number {
 }
 
 function fatal(err: unknown): number {
+  let code: string;
+  let exit: number;
   if (err instanceof UsageError) {
     log(`ax: ${err.message}`);
     log();
     log(USAGE);
-    return 2;
-  }
-  if (err instanceof OpError) {
+    code = "usage";
+    exit = 2;
+  } else if (err instanceof OpError) {
     log(`ax: ${err.code}: ${err.message}`);
-    return err.code === "timeout" ? 4 : 1;
+    code = err.code;
+    exit = err.code === "timeout" ? 4 : 1;
+  } else if (err instanceof BridgeError) {
+    exit = bridgeExit(err);
+    code = err.code;
+  } else {
+    log(`ax: ${err instanceof Error ? err.message : String(err)}`);
+    code = "internal";
+    exit = 1;
   }
-  if (err instanceof BridgeError) return bridgeExit(err);
-  log(`ax: ${err instanceof Error ? err.message : String(err)}`);
-  return 1;
+  if (jsonOutput) {
+    const message = err instanceof Error ? err.message : String(err);
+    out(JSON.stringify({ ok: false, code, error: message }) + "\n");
+  }
+  return exit;
 }
 
 main(process.argv.slice(2))

@@ -45,6 +45,7 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   output: true,
   interval: true,
   count: true,
+  max: true,
   var: true,
   scale: true,
 };
