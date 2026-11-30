@@ -1,13 +1,13 @@
 // MCP stdio server: JSON-RPC 2.0, one JSON object per line on stdin/stdout.
 // stdout carries protocol responses only; diagnostics go to stderr.
+// Protocol revision: MCP 2025-06-18 (tools + structuredContent + cancellation).
 import { writeFileSync } from "node:fs";
 import { once } from "node:events";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { BridgeError, clientFromEnv, type BridgeClient } from "./client.ts";
 import {
   OpError,
+  act,
   appsFromValue,
   checkResult,
   clickKey,
@@ -20,15 +20,32 @@ import {
   swipe,
   typeText,
   waitForSelector,
+  windows,
   type ClickedResult,
 } from "./ops.ts";
 import { AxSelect } from "./select.ts";
 import { buildScreen, toBriefNode } from "./screen.ts";
-import type { Condition, KeyName, Selector } from "./types.ts";
+import type {
+  ActAction,
+  ActArgs,
+  ActVerify,
+  Condition,
+  Expect,
+  KeyName,
+  ScrollDirection,
+  Selector,
+} from "./types.ts";
 
-const PROTOCOL_VERSION = "2024-11-05";
+const PROTOCOL_VERSION = "2025-06-18";
 const SERVER_NAME = "axui";
 const SERVER_VERSION = "0.1.0";
+
+const INSTRUCTIONS =
+  "axui drives a real Android device. Start with ax_screen for a compact keyed map of the " +
+  "screen, then act with ax_act (key or selector) and check `verified`. Call ax_idle before " +
+  "acting on a settling screen and after navigation. Every result is JSON: success payloads " +
+  "or {ok:false,code,error} on failure. Actions change real device state; ask the user before " +
+  "destructive or irreversible steps (purchases, deletion, sending messages).";
 
 const KEY_NAMES: KeyName[] = [
   "back",
@@ -42,15 +59,53 @@ const KEY_NAMES: KeyName[] = [
   "volumeDown",
 ];
 
+const ACT_ACTIONS: ActAction[] = [
+  "click",
+  "longClick",
+  "scroll",
+  "check",
+  "imeEnter",
+  "paste",
+  "copy",
+  "cut",
+  "focus",
+];
+
+const DIRECTIONS: ScrollDirection[] = ["forward", "backward", "left", "right"];
+
+interface Annotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
 interface ToolDef {
   name: string;
+  title: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  outputSchema: Record<string, unknown>;
+  annotations: Annotations;
+}
+
+interface ContentItem {
+  type: "text" | "image";
+  text?: string;
+  data?: string;
+  mimeType?: string;
 }
 
 const STRING = { type: "string" } as const;
 const BOOLEAN = { type: "boolean" } as const;
 const INTEGER = { type: "integer" } as const;
+const NUMBER = { type: "number" } as const;
+const BOUNDS_SCHEMA = {
+  type: "array",
+  items: NUMBER,
+  minItems: 4,
+  maxItems: 4,
+} as const;
 const XY = { type: "array", items: { type: "number" }, minItems: 2, maxItems: 2 } as const;
 
 function objectSchema(
@@ -74,16 +129,19 @@ const SELECTOR_REQUIRED = {
 const TOOLS: ToolDef[] = [
   {
     name: "ax_screen",
+    title: "Screen map",
     description: "Compact map of interactive nodes: key, class, label, bounds, state.",
     inputSchema: objectSchema({ all: BOOLEAN, max: INTEGER }),
   },
   {
     name: "ax_tree",
+    title: "Accessibility tree",
     description: "Dump the accessibility tree; brief=true returns flat BriefNode entries.",
     inputSchema: objectSchema({ depth: INTEGER, all: BOOLEAN, brief: BOOLEAN }),
   },
   {
     name: "ax_find",
+    title: "Find nodes",
     description: "Find tree nodes matching a selector.",
     inputSchema: {
       ...objectSchema({
@@ -99,6 +157,7 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "ax_click",
+    title: "Click",
     description: "Click a keyed node, coordinates, or the first selector match.",
     inputSchema: objectSchema({
       ...SELECTOR_PROPERTIES,
@@ -110,6 +169,7 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "ax_type",
+    title: "Type text",
     description: "Type text into a keyed, matched, or focused editor.",
     inputSchema: objectSchema(
       { ...SELECTOR_PROPERTIES, key: STRING, text: STRING, clear: BOOLEAN },
@@ -118,6 +178,7 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "ax_swipe",
+    title: "Swipe",
     description: "Swipe between two points.",
     inputSchema: objectSchema(
       { x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" }, ms: INTEGER },
@@ -126,16 +187,19 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "ax_key",
+    title: "Press system key",
     description: "Press a system key.",
     inputSchema: objectSchema({ name: { type: "string", enum: KEY_NAMES } }, ["name"]),
   },
   {
     name: "ax_launch",
+    title: "Launch app",
     description: "Launch an app by package or label and wait for its window.",
     inputSchema: objectSchema({ app: STRING, timeoutMs: INTEGER }, ["app"]),
   },
   {
     name: "ax_wait",
+    title: "Wait for selector",
     description: "Wait for a selector to appear, or to disappear with gone=true.",
     inputSchema: objectSchema({
       ...SELECTOR_PROPERTIES,
@@ -153,11 +217,13 @@ const TOOLS: ToolDef[] = [
   },
   {
     name: "ax_apps",
+    title: "List apps",
     description: "List launchable packages.",
     inputSchema: objectSchema({}),
   },
   {
     name: "ax_status",
+    title: "Bridge status",
     description: "Report bridge and accessibility service health.",
     inputSchema: objectSchema({}),
   },
@@ -210,7 +276,22 @@ function selectorFromArgs(args: Record<string, unknown>): Selector {
   return Object.keys(cond).length > 0 ? [cond] : [];
 }
 
-async function callTool(client: BridgeClient, name: string, args: Record<string, unknown>): Promise<unknown> {
+interface ToolOutcome {
+  value: unknown;
+  /** Overrides the default text-only content, e.g. screenshots. */
+  content?: ContentItem[];
+}
+
+function outcome(value: unknown): ToolOutcome {
+  return { value };
+}
+
+async function callTool(
+  client: BridgeClient,
+  name: string,
+  args: Record<string, unknown>,
+  signal?: AbortSignal,
+): Promise<ToolOutcome> {
   switch (name) {
     case "ax_screen": {
       const tree = await dumpTree(client);
@@ -226,7 +307,11 @@ async function callTool(client: BridgeClient, name: string, args: Record<string,
       if (selector.length === 0) throw new OpError("bad_request", "ax_find needs a selector field");
       const tree = await dumpTree(client);
       const entries = AxSelect.find(tree.root, selector, boolArg(args, "all") === true ? {} : { limit: 1 });
-      return boolArg(args, "brief") === true ? entries.map((entry) => toBriefNode(entry.node)) : entries.map((entry) => entry.node);
+      return outcome(
+        boolArg(args, "brief") === true
+          ? entries.map((entry) => toBriefNode(entry.node))
+          : entries.map((entry) => entry.node),
+      );
     }
     case "ax_click": {
       const long = boolArg(args, "long") === true;
@@ -259,7 +344,7 @@ async function callTool(client: BridgeClient, name: string, args: Record<string,
       }
       const clicked = result.clicked;
       if (!clicked) throw new OpError("bad_response", "click op returned a malformed value");
-      return {
+      return outcome({
         ok: true,
         action: "click",
         key: clicked.key,
@@ -267,7 +352,7 @@ async function callTool(client: BridgeClient, name: string, args: Record<string,
         bounds: clicked.bounds,
         byCoord: clicked.byCoord,
         ms: result.ms,
-      };
+      });
     }
     case "ax_type": {
       const text = strArg(args, "text");
@@ -294,20 +379,20 @@ async function callTool(client: BridgeClient, name: string, args: Record<string,
         numArg(args, "y2"),
         intArg(args, "ms") ?? 300,
       );
-      return { ok: true, action: "swipe", ...result };
+      return outcome({ ok: true, action: "swipe", ...result });
     }
     case "ax_key": {
       const raw = strArg(args, "name");
       const keyName = KEY_NAMES.find((candidate) => candidate === raw);
       if (!keyName) throw new OpError("bad_request", `name must be one of ${KEY_NAMES.join(", ")}`);
       const result = await pressKey(client, keyName);
-      return { ok: true, action: "key", name: result.name };
+      return outcome({ ok: true, action: "key", name: result.name });
     }
     case "ax_launch": {
       const app = strArg(args, "app");
       if (app === undefined) throw new OpError("bad_request", "app is required");
       const result = await launchApp(client, app, { timeoutMs: intArg(args, "timeoutMs") });
-      return { ok: true, action: "launch", pkg: result.pkg, ms: result.ms };
+      return outcome({ ok: true, action: "launch", pkg: result.pkg, ms: result.ms });
     }
     case "ax_wait": {
       const selector = selectorFromArgs(args);
@@ -319,30 +404,38 @@ async function callTool(client: BridgeClient, name: string, args: Record<string,
       });
       const payload: Record<string, unknown> = { found: result.found, ms: result.ms };
       if (result.node) payload.node = toBriefNode(result.node);
-      return payload;
+      return outcome(payload);
     }
     case "ax_screenshot": {
-      const path = strArg(args, "path") ?? join(tmpdir(), `ax-mcp-${Date.now()}.png`);
       const png = await screenshot(client);
       const bytes = Buffer.from(png.png, "base64");
-      writeFileSync(path, bytes);
-      return { path, bytes: bytes.length };
+      const path = strArg(args, "path");
+      if (path !== undefined) writeFileSync(path, bytes);
+      const value: Record<string, unknown> = { bytes: bytes.length };
+      if (path !== undefined) value.path = path;
+      return {
+        value,
+        content: [
+          { type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
+          { type: "text", text: JSON.stringify(value) },
+        ],
+      };
     }
     case "ax_apps": {
-      const res = await client.call("apps");
+      const res = await client.call("apps", {}, 15000, { signal });
       checkResult(res);
-      return appsFromValue(res.value);
+      return outcome(appsFromValue(res.value));
     }
     case "ax_status": {
       const health = await client.health();
-      return {
+      return outcome({
         ok: health.ok,
         version: health.version,
         uptimeMs: health.uptimeMs,
         service: { connected: health.agent.connected, ready: health.agent.ready },
         package: health.agent.pkg,
         device: { sdk: health.agent.sdk, model: health.agent.model },
-      };
+      });
     }
     default:
       throw new OpError("unknown_tool", `unknown tool ${JSON.stringify(name)}`);
@@ -358,11 +451,19 @@ function errorResponse(id: unknown, error: JsonRpcError): Record<string, unknown
   return { jsonrpc: "2.0", id: id ?? null, error };
 }
 
+/** structuredContent must be a JSON object; arrays are wrapped as {items}. */
+function structuredOf(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  if (Array.isArray(value)) return { items: value };
+  return value as Record<string, unknown>;
+}
+
 async function handleRequest(
   client: BridgeClient,
   id: unknown,
   method: string,
   params: unknown,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   if (method === "initialize") {
     return {
@@ -370,8 +471,9 @@ async function handleRequest(
       id,
       result: {
         protocolVersion: PROTOCOL_VERSION,
-        capabilities: { tools: {} },
+        capabilities: { tools: { listChanged: false } },
         serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
+        instructions: INSTRUCTIONS,
       },
     };
   }
@@ -396,49 +498,85 @@ async function handleRequest(
     }
     const args = rawArgs === undefined ? {} : (rawArgs as Record<string, unknown>);
     try {
-      const value = await callTool(client, name, args);
-      return {
-        jsonrpc: "2.0",
-        id,
-        result: { content: [{ type: "text", text: JSON.stringify(value) }], isError: false },
+      const result = await callTool(client, name, args, signal);
+      const content: ContentItem[] =
+        result.content ?? [{ type: "text", text: JSON.stringify(result.value) }];
+      const response: Record<string, unknown> = {
+        content,
+        isError: false,
       };
+      const structured = structuredOf(result.value);
+      if (structured) response.structuredContent = structured;
+      return { jsonrpc: "2.0", id, result: response };
     } catch (err) {
       const code = err instanceof OpError || err instanceof BridgeError ? err.code : "internal";
       const message = err instanceof Error ? err.message : String(err);
       process.stderr.write(`ax mcp: ${name} failed: ${code}: ${message}\n`);
+      const errorValue = { ok: false, code, error: message };
       return {
         jsonrpc: "2.0",
         id,
-        result: { content: [{ type: "text", text: JSON.stringify({ ok: false, code, error: message }) }], isError: true },
+        result: {
+          content: [{ type: "text", text: JSON.stringify(errorValue) }],
+          isError: true,
+        },
       };
     }
   }
   return errorResponse(id, { code: -32601, message: `method not found: ${JSON.stringify(method)}` });
 }
 
-async function handleLine(client: BridgeClient, line: string): Promise<Record<string, unknown> | null> {
-  let message: unknown;
-  try {
-    message = JSON.parse(line);
-  } catch {
-    process.stderr.write("ax mcp: invalid JSON line\n");
-    return errorResponse(null, { code: -32700, message: "parse error" });
-  }
+function hasId(rec: Record<string, unknown>): boolean {
+  return Object.prototype.hasOwnProperty.call(rec, "id");
+}
+
+async function handleMessage(
+  client: BridgeClient,
+  message: unknown,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown> | null> {
   if (!message || typeof message !== "object" || Array.isArray(message)) {
     return errorResponse(null, { code: -32600, message: "invalid request" });
   }
   const request = message as Record<string, unknown>;
   const method = strArg(request, "method");
-  const hasId = Object.prototype.hasOwnProperty.call(request, "id");
   if (method === undefined) {
-    if (hasId) return errorResponse(request.id, { code: -32600, message: "invalid request" });
+    if (hasId(request)) return errorResponse(request.id, { code: -32600, message: "invalid request" });
     return null;
   }
-  if (!hasId) {
-    // Notifications (notifications/initialized) are acknowledged by doing nothing.
+  if (!hasId(request)) {
+    // Notifications (notifications/initialized, notifications/cancelled) are acked by silence.
     return null;
   }
-  return handleRequest(client, request.id, method, request.params);
+  return handleRequest(client, request.id, method, request.params, signal);
+}
+
+interface Inflight {
+  controller: AbortController;
+  cancelled: boolean;
+}
+
+function isCancelNotification(message: unknown): boolean {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+  const rec = message as Record<string, unknown>;
+  return rec.method === "notifications/cancelled" && !hasId(rec);
+}
+
+function isToolCall(message: unknown): boolean {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return false;
+  const rec = message as Record<string, unknown>;
+  return rec.method === "tools/call" && hasId(rec);
+}
+
+function cancelId(message: unknown): unknown {
+  const rec = message as Record<string, unknown>;
+  const params = rec.params;
+  if (!params || typeof params !== "object") return undefined;
+  return (params as Record<string, unknown>).requestId;
+}
+
+function requestKey(id: unknown): unknown {
+  return id !== null && typeof id === "object" ? JSON.stringify(id) : id;
 }
 
 /** Serves JSON-RPC until stdin closes, then resolves. */
@@ -446,6 +584,7 @@ export function runMcp(): Promise<void> {
   const client = clientFromEnv();
   const { promise, resolve } = Promise.withResolvers<void>();
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  const inflight = new Map<unknown, Inflight>();
   let chain: Promise<void> = Promise.resolve();
   rl.on("line", (line) => {
     const trimmed = line.trim();
@@ -458,6 +597,7 @@ export function runMcp(): Promise<void> {
       }
     });
   });
+
   rl.on("close", () => {
     chain.then(resolve, resolve);
   });

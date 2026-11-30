@@ -74,7 +74,7 @@ afterEach(() => {
 });
 
 describe("ax mcp server", () => {
-  test("handshake, tools/list, tools/call, and unknown tool", async () => {
+  test("handshake, tools, structured results, images, cancellation, and errors", async () => {
     const fake = await bridge();
     const proc = Bun.spawn([process.execPath, CLI, "mcp"], {
       env: envFor(fake),
@@ -101,23 +101,27 @@ describe("ax mcp server", () => {
       expect(response.id).toBe(id);
       return response;
     };
-    const callTool = async (id: number, name: string, args: Record<string, unknown>): Promise<unknown> => {
+    const callToolResult = async (
+      id: number,
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
       const response = await request(id, "tools/call", { name, arguments: args });
       const result = obj(response.result);
       expect(result.isError).toBe(false);
-      const content = list(result.content);
-      const text = obj(content[0]).text;
-      if (typeof text !== "string") throw new Error("tool content is not text");
-      return JSON.parse(text) as unknown;
+      return result;
     };
 
     const init = await request(1, "initialize", {
-      protocolVersion: "2024-11-05",
+      protocolVersion: "2025-06-18",
       capabilities: {},
       clientInfo: { name: "test", version: "0" },
     });
     const initResult = obj(init.result);
-    expect(initResult.protocolVersion).toBe("2024-11-05");
+    expect(initResult.protocolVersion).toBe("2025-06-18");
+    expect(initResult.capabilities).toEqual({ tools: { listChanged: false } });
+    expect(typeof initResult.instructions).toBe("string");
+    expect((initResult.instructions as string).length).toBeGreaterThan(0);
     const serverInfo = obj(initResult.serverInfo);
     expect(serverInfo.name).toBe("axui");
     expect(serverInfo.version).toBe("0.1.0");
@@ -128,70 +132,144 @@ describe("ax mcp server", () => {
     expect(ping.result).toEqual({});
 
     const tools = await request(3, "tools/list");
-    const names = list(obj(tools.result).tools).map((tool) => String(obj(tool).name));
-    expect(names).toHaveLength(12);
-    for (const name of ["ax_screen", "ax_tree", "ax_find", "ax_click", "ax_type", "ax_wait", "ax_screenshot"]) {
+    const toolDefs = list(obj(tools.result).tools).map(obj);
+    const names = toolDefs.map((tool) => String(tool.name));
+    expect(names).toHaveLength(15);
+    for (const name of [
+      "ax_screen",
+      "ax_tree",
+      "ax_find",
+      "ax_click",
+      "ax_type",
+      "ax_wait",
+      "ax_screenshot",
+      "ax_idle",
+      "ax_act",
+      "ax_windows",
+    ]) {
       expect(names).toContain(name);
     }
 
-    const screen = obj(await callTool(4, "ax_screen", {}));
+    const screenResult = await callToolResult(4, "ax_screen", {});
+    const screen = obj(JSON.parse(String(obj(list(screenResult.content)[0]).text)));
     expect(screen.pkg).toBe(PKG);
+    expect(obj(screenResult.structuredContent)).toEqual(screen);
     const nodes = list(screen.nodes).map(obj);
     expect(nodes.length).toBeGreaterThan(0);
     expect(nodes.some((node) => node.key === "0.3" && node.label === "Login")).toBe(true);
 
-    const found = list(await callTool(5, "ax_find", { text: "Sign in" })).map(obj);
+    const findResult = await callToolResult(5, "ax_find", { text: "Sign in" });
+    const found = list(JSON.parse(String(obj(list(findResult.content)[0]).text))).map(obj);
     expect(found).toHaveLength(1);
     expect(found[0]?.key).toBe("0.0");
+    // Array payloads stay arrays in text content and are wrapped in structuredContent.
+    expect(list(obj(findResult.structuredContent).items)).toHaveLength(1);
 
     const clicked = obj(await callTool(6, "ax_click", { text: "Login" }));
     expect(clicked).toMatchObject({ ok: true, action: "click", key: "0.3", text: "Login" });
 
-    const unknown = await request(7, "tools/call", { name: "nope", arguments: {} });
+    const idle = obj(await callTool(7, "ax_idle", { timeoutMs: 500, quietMs: 100 }));
+    expect(idle.stable).toBe(true);
+    expect(String(idle.hash)).toHaveLength(16);
+
+    const winResult = await callToolResult(8, "ax_windows", {});
+    const win = obj(winResult.structuredContent);
+    expect(win.activeId).toBe(1);
+    expect(list(win.windows).length).toBeGreaterThan(0);
+
+    const acted = obj(await callTool(9, "ax_act", { action: "click", key: "0.3" }));
+    expect(obj(acted.acted).key).toBe("0.3");
+    expect(acted.verified).toBe(true);
+
+    const actedBySelector = obj(
+      await callTool(10, "ax_act", { action: "click", text: "Login", verifyPkg: PKG }),
+    );
+    expect(obj(actedBySelector.acted).key).toBe("0.3");
+    expect(actedBySelector.verified).toBe(true);
+
+    const actConflict = await toolError(11, "ax_act", { action: "click", key: "0.3", text: "Login" });
+    expect(actConflict.code).toBe("bad_request");
+    const actMissingTarget = await toolError(12, "ax_act", { action: "click" });
+    expect(actMissingTarget.code).toBe("bad_request");
+    const actBadAction = await toolError(13, "ax_act", { action: "explode", key: "0.3" });
+    expect(actBadAction.code).toBe("bad_request");
+
+    const shot = await callToolResult(14, "ax_screenshot", {});
+    const shotContent = list(shot.content).map(obj);
+    expect(shotContent[0]?.type).toBe("image");
+    expect(shotContent[0]?.mimeType).toBe("image/png");
+    expect(String(shotContent[0]?.data)).toStartWith("iVBORw0KGgo");
+    expect(shotContent[1]?.type).toBe("text");
+    const shotMeta = obj(shot.structuredContent);
+    expect(typeof shotMeta.bytes).toBe("number");
+    expect(shotMeta.path).toBeUndefined();
+    expect(JSON.parse(String(shotContent[1]?.text))).toEqual(shotMeta);
+
+    const shotPath = join(mkdtempSync(join(tmpdir(), "axui-mcp-shot-")), "shot.png");
+    const shotSaved = await callToolResult(15, "ax_screenshot", { path: shotPath });
+    const savedMeta = obj(shotSaved.structuredContent);
+    expect(savedMeta.path).toBe(shotPath);
+    const png = new Uint8Array(await Bun.file(shotPath).arrayBuffer());
+    expect(png[0]).toBe(0x89);
+    expect(png.length).toBe(savedMeta.bytes as number);
+
+    const unknown = await request(16, "tools/call", { name: "nope", arguments: {} });
     expect(obj(unknown.error).code).toBe(-32602);
 
-    const badMethod = await request(8, "does/not/exist");
+    const badMethod = await request(17, "does/not/exist");
     expect(obj(badMethod.error).code).toBe(-32601);
 
-    const toolError = async (id: number, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      const response = await request(id, "tools/call", { name, arguments: args });
-      const result = obj(response.result);
-      expect(result.isError).toBe(true);
-      const text = obj(list(result.content)[0]).text;
-      if (typeof text !== "string") throw new Error("tool error content is not text");
-      const body = obj(JSON.parse(text));
-      expect(body.ok).toBe(false);
-      return body;
-    };
-
-    const emptyFind = await toolError(9, "ax_find", {});
+    const emptyFind = await toolError(18, "ax_find", {});
     expect(emptyFind.code).toBe("bad_request");
 
-    const mixedClick = await toolError(10, "ax_click", { key: "0.3", xy: [10, 20] });
+    const mixedClick = await toolError(19, "ax_click", { key: "0.3", xy: [10, 20] });
     expect(mixedClick.code).toBe("bad_request");
 
-    const selectorClick = await toolError(11, "ax_click", { key: "0.3", text: "Login" });
+    const selectorClick = await toolError(20, "ax_click", { key: "0.3", text: "Login" });
     expect(selectorClick.code).toBe("bad_request");
 
-    const badMax = await toolError(12, "ax_screen", { max: -1 });
+    const badMax = await toolError(21, "ax_screen", { max: -1 });
     expect(badMax.code).toBe("bad_request");
 
-    const missingText = await toolError(13, "ax_type", {});
+    const missingText = await toolError(22, "ax_type", {});
     expect(missingText.code).toBe("bad_request");
+
+    // Cancelling an unknown requestId is ignored: the server keeps answering.
+    await send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 999 } });
+    const pingAfterUnknownCancel = await request(23, "ping");
+    expect(pingAfterUnknownCancel.result).toEqual({});
+
+    // Cancellation suppresses the JSON-RPC response for the in-flight id and the
+    // serial queue continues with the next request.
+    await send({
+      jsonrpc: "2.0",
+      id: 30,
+      method: "tools/call",
+      params: {
+        name: "ax_wait",
+        arguments: { text: "definitely-not-on-screen", timeoutMs: 1200, intervalMs: 100 },
+      },
+    });
+    await Bun.sleep(150); // let the server start the call
+    await send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 30 } });
+    await send({ jsonrpc: "2.0", id: 31, method: "ping" });
+    const afterCancel = obj(JSON.parse(await nextLine()));
+    expect(afterCancel.id).toBe(31);
+    expect(afterCancel.result).toEqual({});
 
     await sendRaw("not json\n");
     const parseFailure = obj(JSON.parse(await nextLine()));
     expect(obj(parseFailure.error).code).toBe(-32700);
 
-    await send({ jsonrpc: "2.0", id: 14 });
+    await send({ jsonrpc: "2.0", id: 32 });
     const invalid = obj(JSON.parse(await nextLine()));
     expect(obj(invalid.error).code).toBe(-32600);
 
-    const badArgs = await request(15, "tools/call", { name: "ax_screen", arguments: [] });
+    const badArgs = await request(33, "tools/call", { name: "ax_screen", arguments: [] });
     expect(obj(badArgs.error).code).toBe(-32602);
 
     proc.stdin.end();
     const code = await proc.exited;
     expect(code).toBe(0);
-  }, 20000);
+  }, 30000);
 });
