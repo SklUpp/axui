@@ -75,11 +75,20 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Emulator end-to-end (install APK, enable service, drive via ax)
+      - name: Emulator end-to-end + device benchmark (install APK, enable service, drive via ax)
         uses: ReactiveCircus/android-emulator-runner@v2
         with:
           api-level: 30
           target: google_apis
           arch: x86_64
           disable-animations: true
-          script: bash scripts/emulator-e2e.sh android/app/build/outputs/apk/debug/app-debug.apk
+          script: |
+            bash scripts/emulator-e2e.sh android/app/build/outputs/apk/debug/app-debug.apk
+            bash scripts/bench-emulator.sh
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: axui-bench-results
+          path: bench/results.json
+          if-no-files-found: warn
