@@ -73,6 +73,88 @@ afterEach(() => {
   for (const fake of bridges.splice(0)) fake.stop();
 });
 
+function jsonTypeOf(value: unknown): string {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "number";
+  return typeof value;
+}
+
+function resolveSchemaRef(ref: string, root: Record<string, unknown>): Record<string, unknown> | null {
+  const prefix = "#/$defs/";
+  if (!ref.startsWith(prefix)) return null;
+  const defs = root.$defs;
+  if (!defs || typeof defs !== "object" || Array.isArray(defs)) return null;
+  const def = (defs as Record<string, unknown>)[ref.slice(prefix.length)];
+  if (!def || typeof def !== "object" || Array.isArray(def)) return null;
+  return def as Record<string, unknown>;
+}
+
+/** Hand-rolled validator for the JSON Schema subset used by outputSchema. */
+function validateAgainst(
+  value: unknown,
+  rawSchema: unknown,
+  root: Record<string, unknown>,
+): string | null {
+  const schema = obj(rawSchema);
+  const ref = schema.$ref;
+  if (typeof ref === "string") {
+    const target = resolveSchemaRef(ref, root);
+    return target ? validateAgainst(value, target, root) : `unresolved ref ${ref}`;
+  }
+  const branches = schema.anyOf;
+  if (Array.isArray(branches)) {
+    let matched = false;
+    const errors: string[] = [];
+    for (const branch of branches) {
+      const error = validateAgainst(value, branch, root);
+      if (error === null) {
+        matched = true;
+        break;
+      }
+      errors.push(error);
+    }
+    if (!matched) return `anyOf: ${errors.join(" | ")}`;
+  }
+  const type = schema.type;
+  if (typeof type === "string") {
+    const actual = jsonTypeOf(value);
+    const matches = type === "number" ? actual === "number" || actual === "integer" : actual === type;
+    if (!matches) return `expected ${type}, got ${actual}`;
+  }
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec);
+    const required = schema.required;
+    if (Array.isArray(required)) {
+      for (const name of required) if (!(name in rec)) return `missing ${String(name)}`;
+    }
+    if (typeof schema.maxProperties === "number" && keys.length > schema.maxProperties) {
+      return "too many properties";
+    }
+    const props = schema.properties;
+    if (props && typeof props === "object" && !Array.isArray(props)) {
+      const map = props as Record<string, unknown>;
+      for (const key of keys) {
+        const prop = map[key];
+        if (prop !== undefined) {
+          const error = validateAgainst(rec[key], prop, root);
+          if (error !== null) return `${key}: ${error}`;
+        } else if (schema.additionalProperties === false) {
+          return `unexpected ${key}`;
+        }
+      }
+    }
+  }
+  if (Array.isArray(value) && schema.items !== undefined) {
+    for (let i = 0; i < value.length; i++) {
+      const error = validateAgainst(value[i], schema.items, root);
+      if (error !== null) return `[${i}]: ${error}`;
+    }
+  }
+  return null;
+}
+
 describe("ax mcp server", () => {
   test("handshake, tools, structured results, images, cancellation, and errors", async () => {
     const fake = await bridge();
@@ -83,7 +165,15 @@ describe("ax mcp server", () => {
       stderr: "pipe",
     });
     procs.push(proc);
-    const nextLine = lineReader(proc.stdout);
+    const rawNextLine = lineReader(proc.stdout);
+    const seenStdout: Record<string, unknown>[] = [];
+    const schemas = new Map<string, Record<string, unknown>>();
+    const nextLine = async (): Promise<string> => {
+      const line = await rawNextLine();
+      const parsed = obj(JSON.parse(line)); // every stdout line must be valid JSON
+      seenStdout.push(parsed);
+      return line;
+    };
 
     const send = async (message: unknown): Promise<void> => {
       proc.stdin.write(JSON.stringify(message) + "\n");
@@ -108,8 +198,36 @@ describe("ax mcp server", () => {
     ): Promise<Record<string, unknown>> => {
       const response = await request(id, "tools/call", { name, arguments: args });
       const result = obj(response.result);
+      if (result.isError === true) throw new Error(String(obj(list(result.content)[0]).text));
       expect(result.isError).toBe(false);
+      const schema = schemas.get(name);
+      expect(schema).toBeDefined();
+      expect(result.structuredContent).toBeDefined();
+      if (schema && result.structuredContent !== undefined) {
+        expect(validateAgainst(result.structuredContent, schema, schema)).toBeNull();
+      }
       return result;
+    };
+    const callTool = async (id: number, name: string, args: Record<string, unknown>): Promise<unknown> => {
+      const result = await callToolResult(id, name, args);
+      const first = obj(list(result.content)[0]);
+      if (typeof first.text !== "string") throw new Error("tool content is not text");
+      return JSON.parse(first.text) as unknown;
+    };
+    const toolError = async (
+      id: number,
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const response = await request(id, "tools/call", { name, arguments: args });
+      const result = obj(response.result);
+      expect(result.isError).toBe(true);
+      const text = obj(list(result.content)[0]).text;
+      if (typeof text !== "string") throw new Error("tool error content is not text");
+      const body = obj(JSON.parse(text));
+      expect(body.ok).toBe(false);
+      expect(result.structuredContent).toBeUndefined();
+      return body;
     };
 
     const init = await request(1, "initialize", {
@@ -149,6 +267,29 @@ describe("ax mcp server", () => {
     ]) {
       expect(names).toContain(name);
     }
+    for (const tool of toolDefs) {
+      expect(typeof tool.title).toBe("string");
+      expect((tool.title as string).length).toBeGreaterThan(0);
+      const ann = obj(tool.annotations);
+      expect(typeof ann.readOnlyHint).toBe("boolean");
+      expect(typeof ann.destructiveHint).toBe("boolean");
+      expect(typeof ann.idempotentHint).toBe("boolean");
+      expect(typeof ann.openWorldHint).toBe("boolean");
+      expect(obj(tool.outputSchema).type).toBe("object");
+    }
+    const byName = new Map(toolDefs.map((tool) => [String(tool.name), tool]));
+    for (const tool of toolDefs) schemas.set(String(tool.name), obj(tool.outputSchema));
+    expect(obj(byName.get("ax_screen")?.annotations).readOnlyHint).toBe(true);
+    expect(obj(byName.get("ax_act")?.annotations).destructiveHint).toBe(true);
+    expect(obj(byName.get("ax_act")?.annotations).idempotentHint).toBe(false);
+    expect(obj(byName.get("ax_launch")?.annotations).destructiveHint).toBe(false);
+    expect(obj(byName.get("ax_launch")?.annotations).idempotentHint).toBe(false);
+    expect(obj(byName.get("ax_screenshot")?.annotations).readOnlyHint).toBe(false);
+    expect(obj(byName.get("ax_screenshot")?.annotations).destructiveHint).toBe(true);
+    for (const name of ["ax_status", "ax_windows", "ax_idle"]) {
+      expect(obj(byName.get(name)?.annotations).openWorldHint).toBe(false);
+    }
+    expect(obj(byName.get("ax_screen")?.annotations).openWorldHint).toBe(true);
 
     const screenResult = await callToolResult(4, "ax_screen", {});
     const screen = obj(JSON.parse(String(obj(list(screenResult.content)[0]).text)));
@@ -234,6 +375,107 @@ describe("ax mcp server", () => {
     const missingText = await toolError(22, "ax_type", {});
     expect(missingText.code).toBe("bad_request");
 
+    const treeFullResult = await callToolResult(40, "ax_tree", {});
+    const treeFull = obj(treeFullResult.structuredContent);
+    expect(treeFull.pkg).toBe(PKG);
+    expect(typeof obj(treeFull.root).sid).toBe("string");
+    expect(JSON.parse(String(obj(list(treeFullResult.content)[0]).text))).toEqual(treeFull);
+
+    const treeBriefResult = await callToolResult(41, "ax_tree", { brief: true });
+    const treeBriefText = list(JSON.parse(String(obj(list(treeBriefResult.content)[0]).text)));
+    const treeBriefItems = list(obj(treeBriefResult.structuredContent).items);
+    expect(treeBriefItems.length).toBeGreaterThan(0);
+    expect(treeBriefItems.length).toBe(treeBriefText.length);
+    expect(typeof obj(treeBriefItems[0]).label).toBe("string");
+
+    const findBriefResult = await callToolResult(42, "ax_find", { text: "Login", brief: true });
+    const findBrief = list(obj(findBriefResult.structuredContent).items).map(obj);
+    expect(findBrief).toHaveLength(1);
+    expect(findBrief[0]?.label).toBe("Login");
+
+    const appsResult = await callToolResult(43, "ax_apps", {});
+    const appsText = list(JSON.parse(String(obj(list(appsResult.content)[0]).text))).map(obj);
+    const appsStructured = list(obj(appsResult.structuredContent).items).map(obj);
+    expect(appsStructured).toHaveLength(2);
+    expect(appsStructured.map((app) => app.pkg)).toEqual(appsText.map((app) => app.pkg));
+    expect(appsStructured.some((app) => app.label === "Settings")).toBe(true);
+
+    const statusResult = await callToolResult(44, "ax_status", {});
+    const status = obj(statusResult.structuredContent);
+    expect(status.ok).toBe(true);
+    expect(obj(status.service).connected).toBe(true);
+    expect(JSON.parse(String(obj(list(statusResult.content)[0]).text))).toEqual(status);
+
+    const keyed = obj(await callTool(45, "ax_key", { name: "home" }));
+    expect(keyed).toEqual({ ok: true, action: "key", name: "home" });
+
+    const swiped = obj(await callTool(46, "ax_swipe", { x1: 1, y1: 2, x2: 3, y2: 4, ms: 50 }));
+    expect(swiped).toMatchObject({ ok: true, action: "swipe" });
+    expect(typeof swiped.ms).toBe("number");
+
+    const unverified = obj(
+      await callTool(47, "ax_act", { action: "click", key: "0.3", verifyText: "definitely-absent" }),
+    );
+    expect(unverified.verified).toBe(false);
+
+    const firstIdem = obj(await callTool(48, "ax_act", { action: "click", key: "0.3", idem: "idem-x" }));
+    expect(firstIdem.deduped).toBeUndefined();
+    const secondIdem = obj(await callTool(49, "ax_act", { action: "click", key: "0.3", idem: "idem-x" }));
+    expect(secondIdem.deduped).toBe(true);
+
+    const typed = obj(await callTool(50, "ax_type", { id: "username", text: "bob" }));
+    expect(typed).toMatchObject({ ok: true, action: "type", text: "bob" });
+
+    await callToolResult(55, "ax_click", { key: "0.1" });
+    const focusedTypedResult = await callToolResult(56, "ax_type", { text: "focused text" });
+    const focusedTyped = obj(focusedTypedResult.structuredContent);
+    expect(focusedTyped).toMatchObject({ ok: true, action: "type", text: "focused text" });
+    expect(focusedTyped.key === undefined || typeof focusedTyped.key === "string").toBe(true);
+
+    const treeSchema = obj(byName.get("ax_tree")?.outputSchema);
+    const normalTree = {
+      pkg: PKG,
+      activity: "com.example.app/.Main",
+      screen: { width: 1080, height: 2400 },
+      rotation: 0,
+      ts: 1,
+      hash: "0123456789abcdef",
+      root: { key: "", sid: "", cls: "android.widget.FrameLayout", text: "", desc: "", bounds: [0, 0, 0, 0], children: [] },
+    };
+    expect(validateAgainst(normalTree, treeSchema, treeSchema)).toBeNull();
+    expect(validateAgainst({ ...normalTree, root: {} }, treeSchema, treeSchema)).toBeNull();
+    expect(validateAgainst({ pkg: PKG }, treeSchema, treeSchema)).not.toBeNull();
+    expect(validateAgainst({ ...normalTree, root: { junk: 1 } }, treeSchema, treeSchema)).not.toBeNull();
+    const findSchema = obj(byName.get("ax_find")?.outputSchema);
+    expect(validateAgainst({ items: [{}] }, findSchema, findSchema)).not.toBeNull();
+
+    // ax_type.key is optional but must be a string: the old `key: null` shape fails.
+    const typeSchema = obj(byName.get("ax_type")?.outputSchema);
+    const typeBase = { ok: true, action: "type", text: "x", ms: 1 };
+    expect(validateAgainst(typeBase, typeSchema, typeSchema)).toBeNull();
+    expect(validateAgainst({ ...typeBase, key: "0.1" }, typeSchema, typeSchema)).toBeNull();
+    expect(validateAgainst({ ...typeBase, key: null }, typeSchema, typeSchema)).not.toBeNull();
+
+    const hugeMax = await toolError(57, "ax_screen", { max: 1000001 });
+    expect(hugeMax.code).toBe("bad_request");
+    const deepTree = await toolError(58, "ax_tree", { depth: 1001 });
+    expect(deepTree.code).toBe("bad_request");
+
+    const waitedOk = await callToolResult(59, "ax_wait", { text: "Login", timeoutMs: 2000, intervalMs: 50 });
+    expect(obj(waitedOk.structuredContent)).toMatchObject({ found: true });
+    expect(obj(obj(waitedOk.structuredContent).node).label).toBe("Login");
+
+    const launched = obj(await callTool(51, "ax_launch", { app: "com.android.settings" }));
+    expect(launched).toMatchObject({ ok: true, action: "launch", pkg: "com.android.settings" });
+
+    const scaled = await callToolResult(52, "ax_screenshot", { scale: 0.5 });
+    expect(obj(list(scaled.content)[0]).type).toBe("image");
+    const badScale = await toolError(53, "ax_screenshot", { scale: 1.5 });
+    expect(badScale.code).toBe("bad_request");
+
+    const longTimeout = await toolError(54, "ax_wait", { text: "Login", timeoutMs: 600001 });
+    expect(longTimeout.code).toBe("bad_request");
+
     // Cancelling an unknown requestId is ignored: the server keeps answering.
     await send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 999 } });
     const pingAfterUnknownCancel = await request(23, "ping");
@@ -268,8 +510,23 @@ describe("ax mcp server", () => {
     const badArgs = await request(33, "tools/call", { name: "ax_screen", arguments: [] });
     expect(obj(badArgs.error).code).toBe(-32602);
 
+    expect(seenStdout.length).toBeGreaterThan(0);
+    for (const entry of seenStdout) {
+      expect(entry.jsonrpc).toBe("2.0");
+      expect(Object.prototype.hasOwnProperty.call(entry, "id")).toBe(true);
+      expect(entry.result !== undefined || entry.error !== undefined).toBe(true);
+    }
+
     proc.stdin.end();
     const code = await proc.exited;
     expect(code).toBe(0);
+
+    let trailing = "";
+    try {
+      trailing = await rawNextLine();
+    } catch {
+      // clean EOF, no trailing line
+    }
+    expect(trailing).toBe("");
   }, 30000);
 });
