@@ -408,6 +408,41 @@ describe("ax CLI", () => {
     }
   }, 20000);
 
+  test("record ignores system UI and IME app switches", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const file = join(String(env.AX_CONFIG_DIR), "rec-systemui.json");
+    const proc = Bun.spawn(
+      [process.execPath, CLI, "record", "--duration", "1500", "-o", file],
+      { env, stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      await readUntil(proc.stderr, "recording for");
+      const sys = await runCli(["launch", "com.android.systemui"], env);
+      expect(sys.code).toBe(0);
+      const ime = await runCli(["launch", "com.google.android.inputmethod.latin"], env);
+      expect(ime.code).toBe(0);
+      const code = await Promise.race([
+        proc.exited,
+        new Promise<number>((_, reject) => {
+          setTimeout(() => {
+            proc.kill();
+            reject(new Error("record did not exit"));
+          }, 8000);
+        }),
+      ]);
+      expect(code).toBe(0);
+      const flow = obj(JSON.parse(readFileSync(file, "utf8")));
+      const apps = list(flow.steps)
+        .map(obj)
+        .filter((step) => step.launch !== undefined)
+        .map((step) => obj(step.launch).app);
+      expect(apps).toEqual([PKG]);
+    } finally {
+      proc.kill();
+    }
+  }, 20000);
+
   test("recorded click on an editable node uses id, not its value", async () => {
     const fake = await bridge();
     const env = envFor(fake);

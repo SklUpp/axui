@@ -709,6 +709,13 @@ function eventText(data: Record<string, unknown>): string {
   return typeof data.text === "string" ? data.text : "";
 }
 
+/** System windows that steal focus briefly but are not the recorded app. */
+function transientApp(pkg: string, cls: string): boolean {
+  if (pkg === "com.android.systemui") return true;
+  if (/inputmethod|\.ime$/i.test(pkg)) return true;
+  return /InputMethodService/i.test(cls);
+}
+
 function eventSignature(data: Record<string, unknown>): string {
   const id = typeof data.id === "string" ? data.id : "";
   const bounds = eventBounds(data.bounds);
@@ -762,7 +769,8 @@ async function cmdRecord(rest: string[]): Promise<number> {
   const handle = (event: Event): void => {
     if (event.kind === "app") {
       const pkg = event.data.pkg;
-      if (typeof pkg === "string" && pkg !== "" && pkg !== currentPkg) {
+      const cls = typeof event.data.cls === "string" ? event.data.cls : "";
+      if (typeof pkg === "string" && pkg !== "" && pkg !== currentPkg && !transientApp(pkg, cls)) {
         flushText();
         push({ launch: { app: pkg } });
         currentPkg = pkg;

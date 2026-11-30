@@ -12,6 +12,7 @@ import android.os.Build;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONObject;
 
@@ -95,8 +96,12 @@ public final class AxService extends AccessibilityService {
         lastSeen = System.currentTimeMillis();
         lastAccessibilityEventMs = lastSeen;
 
-        String pkg = UiTree.text(event.getPackageName());
-        String cls = UiTree.text(event.getClassName());
+        // IMEs, the notification shade and other system windows must not become
+        // the "current app": they only briefly steal focus. Track package and
+        // class exclusively from application windows.
+        boolean appWindow = isApplicationWindow(event);
+        String pkg = appWindow ? UiTree.text(event.getPackageName()) : "";
+        String cls = appWindow ? UiTree.text(event.getClassName()) : "";
         boolean pkgChanged = !pkg.isEmpty() && !pkg.equals(lastPkg);
         if (!pkg.isEmpty()) {
             lastPkg = pkg;
@@ -127,7 +132,7 @@ public final class AxService extends AccessibilityService {
         }
 
         long now = System.currentTimeMillis();
-        if (now - lastUiAt >= UI_COALESCE_MS) {
+        if (appWindow && now - lastUiAt >= UI_COALESCE_MS) {
             lastUiAt = now;
             AccessibilityNodeInfo root = UiTree.activeRoot(this);
             String hash = root == null ? "" : UiTree.visibleTextHash(root);
@@ -141,6 +146,24 @@ public final class AxService extends AccessibilityService {
                 ring.add("ui", ui);
             }
         }
+    }
+
+    /** True when the event belongs to an application window (not IME/system UI). */
+    private boolean isApplicationWindow(AccessibilityEvent event) {
+        int windowId = event.getWindowId();
+        if (windowId < 0) {
+            return true;
+        }
+        try {
+            for (AccessibilityWindowInfo window : getWindows()) {
+                if (window != null && window.getId() == windowId) {
+                    return window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall through: unknown windows keep the previous behaviour.
+        }
+        return true;
     }
 
     /**
