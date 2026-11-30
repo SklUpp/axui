@@ -49,7 +49,6 @@ import type {
   ActArgs,
   ActResult,
   ActVerify,
-  BatchArgs,
   BatchStep,
   Clicked,
   KeyName,

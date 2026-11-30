@@ -127,7 +127,7 @@ export async function treeQuery(client: BridgeClient, opts: TreeArgs): Promise<T
 
 /** One round trip executing an ordered sequence of device ops. */
 export async function batch(client: BridgeClient, args: BatchArgs): Promise<BatchResult> {
-  const timeoutMs = Math.min(args.timeoutMs ?? 15000, 55000);
+  const timeoutMs = Math.min(Math.max(args.timeoutMs ?? 15000, 1), 55000);
   const res = await client.call(
     "batch",
     { steps: args.steps, continueOnError: args.continueOnError, timeoutMs },

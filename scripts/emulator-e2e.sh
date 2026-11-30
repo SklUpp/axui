@@ -176,7 +176,7 @@ ax tree --json --brief | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | leng
 ok "wait/brief"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 24' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 25' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
