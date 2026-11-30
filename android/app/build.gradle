@@ -1,0 +1,30 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'dev.axui.bridge'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId 'dev.axui.bridge'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// No dependencies: the bridge uses only the Android platform (including its
+// bundled org.json) so the APK stays self-contained and reproducible.

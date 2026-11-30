@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.log
+artifacts/
+axshot-*.png
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+*.apk

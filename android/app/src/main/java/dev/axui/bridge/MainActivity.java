@@ -1,0 +1,191 @@
+package dev.axui.bridge;
+
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+/** Plain programmatic UI: service status, token, endpoint, and setup steps. */
+public final class MainActivity extends Activity {
+    private static final int CONNECTED = Color.rgb(27, 94, 32);
+    private static final int DISCONNECTED = Color.rgb(183, 28, 28);
+    private static final int MUTED = Color.rgb(97, 97, 97);
+
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable refresh = new Runnable() {
+        @Override
+        public void run() {
+            updateStatus();
+            handler.postDelayed(this, 1000L);
+        }
+    };
+
+    private TokenStore tokens;
+    private LinearLayout root;
+    private TextView statusView;
+    private TextView tokenView;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        tokens = new TokenStore(this);
+        buildUi();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        updateStatus();
+        handler.removeCallbacks(refresh);
+        handler.postDelayed(refresh, 1000L);
+    }
+
+    @Override
+    protected void onPause() {
+        handler.removeCallbacks(refresh);
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        handler.removeCallbacks(refresh);
+        super.onDestroy();
+    }
+
+    private void buildUi() {
+        ScrollView scroll = new ScrollView(this);
+        root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(24), dp(28), dp(24), dp(28));
+        root.setBackgroundColor(Color.WHITE);
+        scroll.addView(root, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView title = new TextView(this);
+        title.setText(R.string.app_name);
+        title.setTextSize(28f);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(Color.BLACK);
+        add(title, 0);
+
+        statusView = new TextView(this);
+        statusView.setTextSize(17f);
+        add(statusView, 20);
+
+        TextView hint = new TextView(this);
+        hint.setText(R.string.status_hint);
+        hint.setTextSize(14f);
+        hint.setTextColor(MUTED);
+        add(hint, 6);
+
+        TextView tokenLabel = new TextView(this);
+        tokenLabel.setText(R.string.token_label);
+        tokenLabel.setTextSize(15f);
+        tokenLabel.setTextColor(MUTED);
+        add(tokenLabel, 26);
+
+        tokenView = new TextView(this);
+        tokenView.setTextSize(22f);
+        tokenView.setTypeface(Typeface.MONOSPACE);
+        tokenView.setTextColor(Color.BLACK);
+        tokenView.setTextIsSelectable(true);
+        tokenView.setText(tokens.get());
+        add(tokenView, 4);
+
+        Button copy = new Button(this);
+        copy.setText(R.string.copy);
+        copy.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                copyToken();
+            }
+        });
+        add(copy, 10);
+
+        TextView endpointLabel = new TextView(this);
+        endpointLabel.setText(R.string.endpoint_label);
+        endpointLabel.setTextSize(15f);
+        endpointLabel.setTextColor(MUTED);
+        add(endpointLabel, 26);
+
+        TextView endpoint = new TextView(this);
+        endpoint.setText("http://127.0.0.1:9318");
+        endpoint.setTextSize(16f);
+        endpoint.setTypeface(Typeface.MONOSPACE);
+        endpoint.setTextColor(Color.BLACK);
+        add(endpoint, 4);
+
+        Button settings = new Button(this);
+        settings.setText(R.string.open_settings);
+        settings.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                openAccessibilitySettings();
+            }
+        });
+        add(settings, 26);
+
+        TextView setup = new TextView(this);
+        setup.setText(R.string.setup_text);
+        setup.setTextSize(15f);
+        setup.setTextColor(MUTED);
+        setup.setLineSpacing(dp(4), 1f);
+        add(setup, 24);
+
+        setContentView(scroll);
+    }
+
+    private void updateStatus() {
+        boolean connected = AxService.get() != null;
+        statusView.setText(connected ? R.string.status_on : R.string.status_off);
+        statusView.setTextColor(connected ? CONNECTED : DISCONNECTED);
+        String token = tokens.get();
+        if (!token.contentEquals(tokenView.getText())) {
+            tokenView.setText(token);
+        }
+    }
+
+    private void copyToken() {
+        ClipboardManager clipboard =
+                (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (clipboard == null) {
+            return;
+        }
+        clipboard.setPrimaryClip(ClipData.newPlainText("axbridge token", tokens.get()));
+        Toast.makeText(this, R.string.copied, Toast.LENGTH_SHORT).show();
+    }
+
+    private void openAccessibilitySettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, R.string.status_hint, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void add(View view, int topMarginDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(topMarginDp);
+        root.addView(view, params);
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+}

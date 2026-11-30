@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">axbridge</string>
+    <string name="service_label">axbridge accessibility</string>
+    <string name="accessibility_description">Exposes the accessibility tree and gestures to the ax CLI on 127.0.0.1:9318.</string>
+    <string name="setup_text">1. Tap “Open accessibility settings” and enable axbridge under Installed services (or Downloaded apps).\n2. In Termux run: ax pair &lt;token&gt;\n3. The bridge only listens on 127.0.0.1 while the accessibility service is enabled.</string>
+    <string name="token_label">Token</string>
+    <string name="endpoint_label">Endpoint</string>
+    <string name="copy">Copy token</string>
+    <string name="copied">Token copied</string>
+    <string name="open_settings">Open accessibility settings</string>
+    <string name="status_on">Accessibility service: connected</string>
+    <string name="status_off">Accessibility service: off</string>
+    <string name="status_hint">Enable the service below to start the loopback API.</string>
+</resources>

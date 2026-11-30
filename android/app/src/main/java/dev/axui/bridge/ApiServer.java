@@ -1,0 +1,371 @@
+package dev.axui.bridge;
+
+import android.os.Build;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.SocketException;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+
+/** Loopback HTTP/1.1 server bound strictly to 127.0.0.1:9318. */
+final class ApiServer {
+    private static final long DEFAULT_TIMEOUT_MS = 10000L;
+    private static final long MAX_TIMEOUT_MS = 60000L;
+    private static final int MAX_CONNECTIONS = 32;
+    private static final int HANDLER_SO_TIMEOUT_MS = 35000;
+
+    private final AxService service;
+    private final String token;
+    private final Events events;
+    private final Actions actions;
+    private final ThreadPoolExecutor io = new ThreadPoolExecutor(
+            4, MAX_CONNECTIONS, 60L, TimeUnit.SECONDS,
+            new SynchronousQueue<Runnable>(),
+            Executors.defaultThreadFactory(),
+            new ThreadPoolExecutor.AbortPolicy());
+    private final ExecutorService ops = Executors.newSingleThreadExecutor();
+
+    private volatile ServerSocket socket;
+    private volatile boolean running;
+
+    ApiServer(AxService service, String token, Events events) {
+        this.service = service;
+        this.token = token;
+        this.events = events;
+        this.actions = new Actions(service);
+    }
+
+    void start() throws IOException {
+        if (running) {
+            return;
+        }
+        ServerSocket server = new ServerSocket();
+        server.setReuseAddress(true);
+        server.bind(new InetSocketAddress(InetAddress.getByName(AxService.HOST), AxService.PORT), 8);
+        socket = server;
+        running = true;
+        io.execute(new Runnable() {
+            @Override
+            public void run() {
+                acceptLoop();
+            }
+        });
+    }
+
+    void stop() {
+        running = false;
+        ServerSocket current = socket;
+        socket = null;
+        if (current != null) {
+            try {
+                current.close();
+            } catch (IOException ignored) {
+                // Already closed.
+            }
+        }
+        io.shutdownNow();
+        ops.shutdownNow();
+    }
+
+    private void acceptLoop() {
+        while (running) {
+            ServerSocket current = socket;
+            if (current == null) {
+                return;
+            }
+            final Socket client;
+            try {
+                client = current.accept();
+            } catch (SocketException e) {
+                return;
+            } catch (IOException e) {
+                if (!running) {
+                    return;
+                }
+                continue;
+            }
+            try {
+                // Request reads are bounded by both this socket timeout and the
+                // wall-clock deadline inside HttpExchange.
+                client.setSoTimeout((int) HttpExchange.REQUEST_DEADLINE_MS);
+                io.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        handle(client);
+                    }
+                });
+            } catch (RejectedExecutionException e) {
+                closeQuietly(client);
+            } catch (IOException e) {
+                closeQuietly(client);
+            }
+        }
+    }
+
+    private static void closeQuietly(Socket socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+            // Already closed.
+        }
+    }
+
+    private void handle(Socket client) {
+        OutputStream out = null;
+        try {
+            InputStream in = new BufferedInputStream(client.getInputStream());
+            out = client.getOutputStream();
+            HttpExchange exchange;
+            try {
+                exchange = HttpExchange.read(in, out);
+            } catch (IOException e) {
+                HttpExchange.sendError(out, 400, "bad_request", "malformed request");
+                return;
+            }
+            // Reads are done; restore the normal socket timeout for the handler.
+            client.setSoTimeout(HANDLER_SO_TIMEOUT_MS);
+            try {
+                route(exchange);
+            } catch (RuntimeException e) {
+                try {
+                    exchange.sendJson(500, error("device_error", "internal error"));
+                } catch (IOException ignored) {
+                    // Peer disconnected.
+                }
+            }
+        } catch (Exception ignored) {
+            // Peer disconnected or the exchange failed.
+        } finally {
+            try {
+                client.close();
+            } catch (IOException ignored) {
+                // Already closed.
+            }
+        }
+    }
+
+    private void route(HttpExchange exchange) throws IOException {
+        if (!tokenMatches(token, exchange.header("x-ax-token"))) {
+            exchange.sendJson(401, error("unauthorized", "bad token"));
+            return;
+        }
+        String method = exchange.method();
+        String path = exchange.path();
+        if ("GET".equals(method) && "/".equals(path)) {
+            info(exchange);
+            return;
+        }
+        if ("GET".equals(method) && "/health".equals(path)) {
+            health(exchange);
+            return;
+        }
+        if ("GET".equals(method) && "/tree".equals(path)) {
+            tree(exchange);
+            return;
+        }
+        if ("GET".equals(method) && "/events".equals(path)) {
+            eventPage(exchange);
+            return;
+        }
+        if ("POST".equals(method) && "/cmd".equals(path)) {
+            command(exchange);
+            return;
+        }
+        exchange.sendJson(404, error("not_found", "unknown path"));
+    }
+
+    private static JSONObject error(String code, String message) {
+        JSONObject out = Json.obj();
+        Json.put(out, "ok", false);
+        Json.put(out, "code", code);
+        Json.put(out, "error", message);
+        return out;
+    }
+
+    private void info(HttpExchange exchange) throws IOException {
+        JSONObject out = Json.obj();
+        Json.put(out, "name", "axbridge");
+        Json.put(out, "version", AxService.VERSION);
+        JSONArray ops = Json.arr();
+        for (String op : Actions.OPS) {
+            Json.add(ops, op);
+        }
+        Json.put(out, "ops", ops);
+        exchange.sendJson(200, out);
+    }
+
+    private void health(HttpExchange exchange) throws IOException {
+        AxService current = AxService.get();
+        boolean connected = current != null;
+        long now = System.currentTimeMillis();
+
+        JSONObject agent = Json.obj();
+        Json.put(agent, "connected", connected);
+        Json.put(agent, "ready", connected);
+        Json.put(agent, "pkg", connected ? current.lastPkg() : "");
+        Json.put(agent, "sdk", Build.VERSION.SDK_INT);
+        Json.put(agent, "model", Build.MODEL == null ? "" : Build.MODEL);
+        Json.put(agent, "lastSeen", connected ? current.lastSeen() : 0L);
+
+        JSONObject out = Json.obj();
+        Json.put(out, "ok", true);
+        Json.put(out, "version", AxService.VERSION);
+        Json.put(out, "uptimeMs", connected ? Math.max(0L, now - current.startedAt()) : 0L);
+        Json.put(out, "agent", agent);
+        exchange.sendJson(200, out);
+    }
+
+    private void tree(HttpExchange exchange) throws IOException {
+        long started = System.currentTimeMillis();
+        int depth = -1;
+        String rawDepth = exchange.query("depth");
+        if (rawDepth != null && !rawDepth.isEmpty()) {
+            try {
+                depth = Integer.parseInt(rawDepth);
+            } catch (NumberFormatException e) {
+                exchange.sendJson(400, error("bad_request", "depth must be an integer"));
+                return;
+            }
+            if (depth < 0) {
+                exchange.sendJson(400, error("bad_request", "depth must be >= 0"));
+                return;
+            }
+        }
+        String rawVisible = exchange.query("visibleOnly");
+        boolean visibleOnly = rawVisible == null || !"false".equalsIgnoreCase(rawVisible);
+
+        JSONObject value = actions.tree(depth, visibleOnly);
+        JSONObject out = Json.obj();
+        if (value == null) {
+            Json.put(out, "ok", false);
+            Json.put(out, "code", "device_error");
+            Json.put(out, "error", "no active window");
+        } else {
+            Json.put(out, "ok", true);
+            Json.put(out, "value", value);
+        }
+        Json.put(out, "ms", System.currentTimeMillis() - started);
+        exchange.sendJson(200, out);
+    }
+
+    private void eventPage(HttpExchange exchange) throws IOException {
+        long since = parseLong(exchange.query("since"), 0L);
+        long wait = parseLong(exchange.query("wait"), 0L);
+        exchange.sendJson(200, events.page(since, wait));
+    }
+
+    private void command(HttpExchange exchange) throws IOException {
+        long started = System.currentTimeMillis();
+        JSONObject body;
+        try {
+            body = new JSONObject(exchange.bodyText());
+        } catch (Exception e) {
+            JSONObject out = error("bad_request", "invalid json");
+            Json.put(out, "ms", 0L);
+            exchange.sendJson(400, out);
+            return;
+        }
+        String op = Json.optString(body, "op");
+        if (op == null || op.isEmpty()) {
+            JSONObject out = error("bad_request", "missing op");
+            Json.put(out, "ms", 0L);
+            exchange.sendJson(400, out);
+            return;
+        }
+        if (!Actions.isOp(op)) {
+            JSONObject out = error("bad_request", "unknown op " + op);
+            Json.put(out, "ms", 0L);
+            exchange.sendJson(400, out);
+            return;
+        }
+        JSONObject args = Json.optObj(body, "args");
+        final JSONObject finalArgs = args != null ? args : Json.obj();
+
+        Integer requested = Json.optInt(body, "timeoutMs");
+        long timeout = requested == null ? DEFAULT_TIMEOUT_MS : requested.longValue();
+        if (timeout < 1L) {
+            timeout = 1L;
+        }
+        if (timeout > MAX_TIMEOUT_MS) {
+            timeout = MAX_TIMEOUT_MS;
+        }
+
+        Future<Actions.Result> future = ops.submit(new Callable<Actions.Result>() {
+            @Override
+            public Actions.Result call() {
+                return actions.execute(op, finalArgs);
+            }
+        });
+
+        Actions.Result result;
+        try {
+            result = future.get(timeout, TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            future.cancel(true);
+            JSONObject out = error("timeout", "command timed out");
+            Json.put(out, "ms", System.currentTimeMillis() - started);
+            exchange.sendJson(504, out);
+            return;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            JSONObject out = error("device_error", "interrupted");
+            Json.put(out, "ms", System.currentTimeMillis() - started);
+            exchange.sendJson(500, out);
+            return;
+        } catch (ExecutionException e) {
+            future.cancel(true);
+            JSONObject out = error("device_error", "internal error");
+            Json.put(out, "ms", System.currentTimeMillis() - started);
+            exchange.sendJson(500, out);
+            return;
+        }
+
+        long ms = System.currentTimeMillis() - started;
+        exchange.sendJson(result.status, Actions.toJson(result, ms));
+    }
+
+    private static long parseLong(String value, long fallback) {
+        if (value == null || value.isEmpty()) {
+            return fallback;
+        }
+        try {
+            return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+            return fallback;
+        }
+    }
+
+    /** Length-independent comparison that avoids early exit on content mismatch. */
+    private static boolean tokenMatches(String expected, String actual) {
+        if (expected == null || actual == null || actual.isEmpty()) {
+            return false;
+        }
+        byte[] want = expected.getBytes(StandardCharsets.UTF_8);
+        byte[] got = actual.getBytes(StandardCharsets.UTF_8);
+        int diff = want.length ^ got.length;
+        for (int i = 0; i < want.length; i++) {
+            diff |= want[i] ^ got[i % got.length];
+        }
+        return diff == 0;
+    }
+}

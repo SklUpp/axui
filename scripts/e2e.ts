@@ -1,0 +1,126 @@
+#!/usr/bin/env bun
+/* Closed-loop integration check: real CLI + real runner + real flow engine against the
+ * protocol-level fake bridge. Runs in CI and locally without a phone.
+ * Exit 0 = every documented command behaved as documented.
+ */
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startFakeBridge } from "../tests/fake-device.ts";
+
+const dir = mkdtempSync(join(tmpdir(), "axui-e2e-"));
+const bridge = startFakeBridge();
+const env = { ...process.env, AX_URL: bridge.url, AX_TOKEN: bridge.token, AX_CONFIG_DIR: join(dir, "cfg") };
+let failures = 0;
+
+const script = `const PKG = "com.example.app";
+await launch(PKG);
+await text("Sign in").waitFor(5000);
+await id("username").setText("bob");
+await text("Login").click();
+await textContains("Welcome, bob").waitFor(5000);
+await sleep(50);
+log("login ok");
+exit(0);
+`;
+writeFileSync(join(dir, "login.js"), script);
+writeFileSync(
+  join(dir, "login.json"),
+  JSON.stringify({
+    name: "login",
+    steps: [
+      { launch: { app: "com.example.app" } },
+      { waitFor: { sel: [{ text: "Sign in" }], timeoutMs: 5000 } },
+      { type: { sel: [{ id: "username" }], text: "flowuser" } },
+      { click: { sel: [{ text: "Login" }] } },
+      { assert: { sel: [{ textContains: "Welcome" }], exists: true, timeoutMs: 5000 } },
+      { screenshot: { path: join(dir, "shot.png") } },
+      { log: "done" },
+    ],
+  }),
+);
+
+async function cli(args: string[], extra: Record<string, string> = {}) {
+  const p = Bun.spawn(["bun", "src/cli.ts", ...args], {
+    env: { ...env, ...extra },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, err, code] = await Promise.all([
+    new Response(p.stdout).text(),
+    new Response(p.stderr).text(),
+    p.exited,
+  ]);
+  return { out: out.trim(), err: err.trim(), code };
+}
+
+function check(name: string, ok: boolean, detail = ""): void {
+  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? " :: " + detail : ""}`);
+  if (!ok) failures++;
+}
+
+function json<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+const help = await cli(["--help"]);
+check("help exits 0", help.code === 0 && help.out.includes("ax pair"), `code=${help.code}`);
+
+const status = await cli(["status"]);
+check("status ok", status.code === 0 && `${status.out}${status.err}`.includes("service"), `code=${status.code}`);
+
+const tree = await cli(["tree", "--json"]);
+check("tree json", tree.code === 0 && json<{ pkg: string }>(tree.out)?.pkg === "com.example.app");
+
+const find = await cli(["find", "*Item", "--all", "--json"]);
+check("find textContains --all", find.code === 0 && (json<unknown[]>(find.out)?.length ?? -1) === 3);
+
+const run = await cli(["run", join(dir, "login.js")]);
+check("run script", run.code === 0 && `${run.out}${run.err}`.includes("login ok"), `code=${run.code}`);
+const welcome = await cli(["find", "Welcome, bob", "--json"]);
+check("run reached welcome", welcome.code === 0 && (json<unknown[]>(welcome.out)?.length ?? -1) === 1);
+
+const flow = await cli(["flow", "run", join(dir, "login.json"), "--json"]);
+check("flow run", flow.code === 0 && flow.out.includes('"ok":true'), `code=${flow.code}`);
+const shot = Bun.file(join(dir, "shot.png"));
+check("flow screenshot file", (await shot.exists()) && (await shot.bytes())[0] === 0x89);
+
+const launch = await cli(["launch", "Settings"]);
+const settings = await cli(["tree", "--json"]);
+check(
+  "launch by label",
+  launch.code === 0 && json<{ pkg: string }>(settings.out)?.pkg === "com.android.settings",
+);
+
+const watch = Bun.spawn(["bun", "src/cli.ts", "watch", "--json", "--count", "1"], {
+  env,
+  stdout: "pipe",
+  stderr: "pipe",
+});
+await Bun.sleep(500);
+await cli(["launch", "com.example.app"]);
+await Bun.sleep(200);
+await cli(["key", "home"]);
+const watchOut = (await new Response(watch.stdout).text()).trim();
+check(
+  "watch jsonl",
+  (await watch.exited) === 0 && watchOut.split("\n").some((line) => line.includes('"kind":"ui"')),
+);
+
+const cliShot = await cli(["shot", "-o", join(dir, "cli-shot.png")]);
+check("shot", cliShot.code === 0 && (await Bun.file(join(dir, "cli-shot.png")).exists()));
+
+const doctor = await cli(["doctor"]);
+check("doctor", doctor.code === 0, `code=${doctor.code}`);
+
+const bad = await cli(["status"], { AX_TOKEN: "nope" });
+check("unauthorized exit 3", bad.code === 3, `code=${bad.code}`);
+
+bridge.stop();
+rmSync(dir, { recursive: true, force: true });
+console.log(failures === 0 ? "E2E PASS" : `E2E FAIL (${failures})`);
+process.exit(failures === 0 ? 0 : 1);

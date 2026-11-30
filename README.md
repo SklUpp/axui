@@ -1,0 +1,125 @@
+# axui
+
+`axui` drives any Android app's UI from Termux. It is a small Bun CLI (`ax`) plus a
+self-contained Android app (`axbridge`, Java, zero third-party dependencies). The CLI
+talks to the app **directly over loopback HTTP**; there is no root, no adb, and no
+second automation app.
+
+- CLI: `ax` — inspect the current screen, select nodes, click, type, swipe, run scripts and flows.
+- Bridge: `axbridge` — an `AccessibilityService` that exposes the UI over `http://127.0.0.1:9318`.
+
+## Architecture
+
+```
+ax (Bun, Termux) ──HTTP 127.0.0.1:9318──▶ axbridge (AccessibilityService)
+  fetch tree, match selectors                perform clicks / gestures / text
+  send key or x,y (or a resolved node)       on the live UI
+```
+
+The CLI dumps the accessibility tree, evaluates selectors **locally** in Termux
+(`shared/selector.js`, ES5), and sends the resulting key or coordinates to the bridge.
+The bridge resolves the key against the live tree, verifies an optional `expect` guard,
+and performs the action. Selector logic is therefore testable and never runs inside the
+Android app; the wire contract is in [docs/PROTOCOL.md](docs/PROTOCOL.md).
+
+## Requirements
+
+- Android 8.0+ (API 26). Screenshots require Android 11+ (API 30) and service capability.
+- Termux with Bun 1.2+.
+- The `axbridge` APK installed and its accessibility service enabled.
+
+## Install / build
+
+### Prebuilt APK (GitHub Actions)
+
+Every push builds a debug APK. Download the `axbridge-debug-apk` artifact from the
+latest run of the **ci** workflow and install it on the device (see
+[docs/SETUP.md](docs/SETUP.md#installing-the-apk)).
+
+### Build locally
+
+Requires JDK 17, Android SDK 34, Gradle 8.9 and Android Gradle Plugin 8.5.2:
+
+```sh
+cd android
+gradle assembleDebug
+# → app/build/outputs/apk/debug/app-debug.apk
+```
+
+The same versions are pinned in `.github/workflows/ci.yml`.
+
+## Quickstart (2 minutes)
+
+```sh
+# 1. Install the APK, then enable "axbridge" in Settings → Accessibility.
+# 2. Open the app and copy the 16-hex-character token it shows.
+ax pair 0123456789abcdef
+ax status                 # bridge + accessibility service are live
+ax tree                   # dump the current screen
+ax click "OK"             # click the first matching node
+ax watch                  # stream UI/app events
+```
+
+Other ways to set the endpoint and token: `AX_URL` and `AX_TOKEN` environment
+variables override the config file.
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `ax pair <token>` | Store the token in `~/.config/axui/config.json` (mode 0600). |
+| `ax init` | Create an empty config file. |
+| `ax doctor` | Check the bridge server, token, service state and Termux prerequisites. |
+| `ax status` | Print a `/health` summary. |
+| `ax apps` | List launchable packages. |
+| `ax launch <pkg\|label> [--timeout 10000]` | Start an app and wait until its window is active. |
+| `ax tree [--json\|--tree\|--flat] [--depth N] [--all]` | Dump the accessibility tree. |
+| `ax find [selector flags] [--all] [--json]` | Find nodes without acting. |
+| `ax click [selector flags \| --key K \| --xy X,Y] [--long] [--timeout 5000]` | Click a node, a key, or a screen point. |
+| `ax type [selector flags] --text S [--clear]` | Set text on an editable node. |
+| `ax swipe X1 Y1 X2 Y2 [--ms 300]` | Swipe. |
+| `ax key <name>` | Press a key (`back`, `home`, `recents`, …). |
+| `ax shot [-o file.png]` | Screenshot (best effort). |
+| `ax watch [--interval 400] [--json] [--count N]` | Stream `ui`/`app` events. |
+| `ax run <file.js> [-- args...]` | Run a Bun script with the UI API injected. |
+| `ax flow run <flow.json> [--json] [--var k=v ...]` | Run a JSON flow. |
+| `ax shell` | Interactive shell. |
+
+Selector flags build one AND-group; `--or` starts another. Shorthand when no flags are
+given: `#id`, `~desc`, `.cls`, `*substring`, `==exact`, otherwise exact text. Full flag
+list and exit codes: [docs/PROTOCOL.md §5](docs/PROTOCOL.md#5-cli).
+
+## Output streams and exit codes
+
+Human-readable output goes to **stderr**; machine output (`--json`, `--flat`) goes to
+**stdout**. `ax status` is human output and writes to stderr. This makes piping safe:
+
+```sh
+ax tree --json | jq '.pkg'
+ax find --text Login --all --json | jq 'length'
+```
+
+- `ax find` prints only the first match unless `--all` is given; `--json` always prints a
+  JSON array of node objects.
+- `ax tree` prints an indented tree by default; `--json` prints the whole `TreeInfo`
+  (`pkg`, `activity`, `screen`, `rotation`, `ts`, `root`).
+- `ax shot` writes the file and prints its path to stdout.
+- `ax run` scripts send `log(...)` to stdout.
+- Flow screenshot paths resolve relative to the current working directory.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | ok |
+| 1 | device/op error |
+| 2 | usage / invalid flow |
+| 3 | bridge unreachable / service off / unauthorized |
+| 4 | timeout |
+| 5 | assertion failed |
+
+## Documentation
+
+- [docs/SETUP.md](docs/SETUP.md) — device setup, MIUI, service lifecycle, security, build/install.
+- [docs/SCRIPTING.md](docs/SCRIPTING.md) — `ax run` scripts and the async UI API.
+- [docs/FLOW.md](docs/FLOW.md) — JSON flow files.
+- [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — common failures and checks.
+- [docs/PROTOCOL.md](docs/PROTOCOL.md) — HTTP wire contract and CLI reference.

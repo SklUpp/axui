@@ -1,0 +1,187 @@
+// axui wire types. Source of truth: docs/PROTOCOL.md — keep in sync with the Java bridge.
+
+export type Bounds = [number, number, number, number]; // [left, top, right, bottom]
+
+export interface UiNode {
+  key: string; // dot-joined child indexes from root, e.g. "0.2.1"
+  idx: number; // indexInParent
+  depth: number;
+  cls: string;
+  id: string;
+  text: string;
+  desc: string;
+  pkg: string;
+  bounds: Bounds;
+  clickable: boolean;
+  longClickable: boolean;
+  scrollable: boolean;
+  editable: boolean;
+  checkable: boolean;
+  checked: boolean;
+  selected: boolean;
+  enabled: boolean;
+  visible: boolean;
+  children: UiNode[];
+}
+
+export interface TreeInfo {
+  pkg: string;
+  activity: string;
+  screen: { width: number; height: number };
+  rotation: number;
+  ts: number;
+  root: UiNode;
+}
+
+/** All present fields are ANDed. */
+export interface Condition {
+  text?: string;
+  textContains?: string;
+  textStartsWith?: string;
+  textMatches?: string; // regex source, applied to `text`
+  desc?: string;
+  descContains?: string;
+  descMatches?: string;
+  id?: string;
+  idContains?: string;
+  cls?: string;
+  clsContains?: string;
+  pkg?: string;
+  clickable?: boolean;
+  longClickable?: boolean;
+  scrollable?: boolean;
+  editable?: boolean;
+  checkable?: boolean;
+  checked?: boolean;
+  selected?: boolean;
+  enabled?: boolean;
+  visible?: boolean;
+  depth?: number;
+  idx?: number;
+  boundsInside?: Bounds;
+  boundsContains?: Bounds;
+  areaMin?: number;
+  areaMax?: number;
+  point?: [number, number];
+  hasChild?: Condition;
+  not?: Condition;
+}
+
+/** Groups are ORed, conditions inside a group are ANDed. Empty selector matches every node. */
+export type Selector = Condition[];
+
+/** Device-side staleness guard for a keyed action. */
+export interface Expect {
+  text?: string;
+  id?: string;
+  cls?: string;
+  bounds?: Bounds;
+}
+
+export interface OpArgs {
+  ping: Record<string, never>;
+  tree: { depth?: number; visibleOnly?: boolean };
+  click: { key?: string; x?: number; y?: number; long?: boolean; expect?: Expect };
+  setText: { key?: string; text: string; clear?: boolean };
+  swipe: { x1: number; y1: number; x2: number; y2: number; ms?: number };
+  gesture: { points: [number, number][]; ms?: number };
+  key: { name: KeyName };
+  launch: { pkg: string; timeoutMs?: number };
+  currentApp: Record<string, never>;
+  screenshot: { scale?: number };
+  clipboard: { get?: boolean; set?: string };
+  apps: Record<string, never>;
+}
+
+export type OpName = keyof OpArgs;
+
+export type KeyName =
+  | 'back'
+  | 'home'
+  | 'recents'
+  | 'notifications'
+  | 'quickSettings'
+  | 'powerDialog'
+  | 'splitScreen'
+  | 'volumeUp'
+  | 'volumeDown';
+
+export interface Command<O extends OpName = OpName> {
+  op: O;
+  args?: OpArgs[O];
+  timeoutMs?: number;
+}
+
+export interface OpResult {
+  ok: boolean;
+  value?: unknown;
+  error?: string;
+  code?: string;
+}
+
+export interface CommandResult extends OpResult {
+  ms: number;
+}
+
+export interface Clicked {
+  key: string;
+  text: string;
+  bounds: Bounds;
+  byCoord: boolean;
+}
+
+export interface AppInfo {
+  pkg: string;
+  label: string;
+}
+
+export interface Event {
+  id: number;
+  kind: 'ui' | 'app' | 'log' | 'hello';
+  ts: number;
+  data: Record<string, unknown>;
+}
+
+export interface Health {
+  ok: boolean;
+  version: string;
+  uptimeMs: number;
+  agent: {
+    connected: boolean;
+    ready: boolean;
+    pkg: string;
+    sdk: number;
+    model: string;
+    lastSeen: number;
+  };
+}
+
+export interface PingValue {
+  ready: boolean;
+  sdk: number;
+  model: string;
+  version?: string;
+}
+
+export interface FlowStep {
+  launch?: { app: string; timeoutMs?: number };
+  waitFor?: { sel: Selector; timeoutMs?: number };
+  click?: { sel: Selector; long?: boolean };
+  type?: { sel?: Selector; key?: string; text: string; clear?: boolean };
+  swipe?: { x1: number; y1: number; x2: number; y2: number; ms?: number };
+  key?: { name: KeyName };
+  assert?: { sel: Selector; exists?: boolean; timeoutMs?: number };
+  screenshot?: { path: string };
+  sleep?: number;
+  toast?: string;
+  log?: string;
+  id?: string;
+  onFail?: 'abort' | 'continue';
+}
+
+export interface Flow {
+  name: string;
+  app?: string;
+  vars?: Record<string, string>;
+  steps: FlowStep[];
+}
