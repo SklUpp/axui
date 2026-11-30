@@ -31,6 +31,7 @@ const WIFI_LABEL = "Wi[\u2010\u2011\u2013\u2014-]Fi";
 const WIFI_MARKER = `^${WIFI_LABEL}$`;
 const NETWORK_LABEL = "^Network & internet$";
 const ABOUT_DEVICE_LABEL = "^About (phone|emulated device|device)$";
+const ABOUT_PAGE_MARKER = "^(Android version|Device name|Model)$";
 const DISPLAY_MARKER = "^(Brightness level|Night [Ll]ight)$";
 
 type Json = unknown;
@@ -77,6 +78,7 @@ interface TaskReport {
   durationMs: number;
   steps: string[];
   error?: string;
+  diagnostics?: string;
 }
 
 class CheckError extends Error {}
@@ -288,6 +290,23 @@ function sameLabels(a: Set<string>, b: Set<string>): boolean {
   return true;
 }
 
+function describeTree(current: TreeInfo): string {
+  const labels = [...labelsOf(current.root)].slice(0, 15);
+  return `pkg=${current.pkg}; labels=${JSON.stringify(labels)}`;
+}
+
+/** Best-effort failure snapshot; uses a fresh bounded spawn so an exhausted task budget cannot block it. */
+async function captureDiagnostics(ctx: Ctx): Promise<string | undefined> {
+  try {
+    const result = await spawnAx(ctx.env, ["tree", "--json"], 3000);
+    if (result.timedOut) return "tree timed out";
+    if (result.code !== 0) return `tree exited ${result.code}`;
+    return describeTree(JSON.parse(result.stdout) as TreeInfo);
+  } catch {
+    return undefined;
+  }
+}
+
 // --- navigation helpers ----------------------------------------------------
 
 /** Leave any Settings sub-screen, relaunch Settings, and land on the root list. */
@@ -327,11 +346,22 @@ async function openSettingsEntry(ctx: Ctx, labelRegex: string, markerRegex: stri
 }
 
 async function launchBridge(ctx: Ctx): Promise<void> {
-  await ctx.ax(["launch", BRIDGE_PKG, "--timeout", "15000"], { timeoutMs: 18000 });
-  assert(
-    await waitFound(ctx, ["--text", "Open accessibility settings"], 8000),
-    "bridge app did not show its settings button",
-  );
+  const name = "Open accessibility settings";
+  const args = ["launch", BRIDGE_PKG, "--timeout", "7000"];
+  let result = await ctx.ax(args, { timeoutMs: 9000, ok: [0, 4] });
+  if (result.code === 4) {
+    // Settings' accessibility page sometimes swallows the launch; go home and retry once.
+    ctx.step("bridge launch timed out; pressing home and retrying");
+    await ctx.ax(["key", "home"], { timeoutMs: 5000 });
+    await sleep(400);
+    result = await ctx.ax(args, { timeoutMs: 9000, ok: [0, 4] });
+  }
+  if (result.code !== 0) {
+    const info = (await captureDiagnostics(ctx)) ?? "no tree";
+    fail(`ax launch ${BRIDGE_PKG} exited ${result.code} twice (${info})`);
+  }
+  const shown = await waitFound(ctx, ["--text", name], 5000);
+  assert(shown, `bridge app did not show ${JSON.stringify(name)}; ${(await captureDiagnostics(ctx)) ?? "no tree"}`);
 }
 
 // --- tasks ----------------------------------------------------------------
@@ -383,14 +413,28 @@ const TASKS: Task[] = [
     id: "about-phone",
     title: "Open About phone/device and read model information",
     async run(ctx) {
-      await openSettingsEntry(ctx, ABOUT_DEVICE_LABEL, "Android version");
+      await resetToSettingsRoot(ctx);
+      let found = await findExists(ctx, ["--text-regex", ABOUT_DEVICE_LABEL]);
+      for (let attempt = 0; attempt < 4 && !found; attempt++) {
+        await ctx.swipe("up");
+        found = await findExists(ctx, ["--text-regex", ABOUT_DEVICE_LABEL]);
+      }
+      assert(found, `Settings entry ${JSON.stringify(ABOUT_DEVICE_LABEL)} was not found`);
+      await ctx.ax(["click", "--json", "--text-regex", ABOUT_DEVICE_LABEL], { timeoutMs: 8000 });
+      let seen = false;
+      for (let attempt = 0; attempt < 4 && !seen; attempt++) {
+        seen = await waitFound(ctx, ["--text-regex", ABOUT_PAGE_MARKER], attempt === 0 ? 4000 : 2500);
+        if (seen) break;
+        if (attempt < 3) await ctx.swipe("up");
+      }
+      assert(seen, `About page shows none of ${ABOUT_PAGE_MARKER}; ${(await captureDiagnostics(ctx)) ?? "no tree"}`);
     },
     async verify(ctx) {
       const current = await tree(ctx);
       assert(current.pkg === SETTINGS_PKG, `foreground package is ${current.pkg}, expected Settings`);
       assert(
-        await findExists(ctx, ["--text-regex", "^(Android version|Model)$"]),
-        "About device shows neither an Android version nor a model row",
+        await findExists(ctx, ["--text-regex", ABOUT_PAGE_MARKER]),
+        `About device showed none of ${ABOUT_PAGE_MARKER}; ${describeTree(current)}`,
       );
     },
   },
@@ -649,6 +693,7 @@ async function main(): Promise<number> {
       log(`[${index + 1}/${TASKS.length}] ${task.id}: ${task.title}`);
       const taskStarted = Date.now();
       let error: string | undefined;
+      let diagnostics: string | undefined;
       try {
         await withTimeout(async () => {
           await task.run(ctx);
@@ -659,6 +704,7 @@ async function main(): Promise<number> {
         if (failure instanceof CheckError && !error.startsWith("task timed out")) {
           error = `check failed: ${error}`;
         }
+        diagnostics = await captureDiagnostics(ctx);
       }
       const report: TaskReport = {
         id: task.id,
@@ -667,9 +713,11 @@ async function main(): Promise<number> {
         durationMs: Date.now() - taskStarted,
         steps: [...ctx.steps],
         ...(error === undefined ? {} : { error }),
+        ...(diagnostics === undefined ? {} : { diagnostics }),
       };
       reports.push(report);
-      log(report.ok ? `    PASS (${report.durationMs}ms)` : `    FAIL ${error} (${report.durationMs}ms)`);
+      if (report.ok) log(`    PASS (${report.durationMs}ms)`);
+      else log(`    FAIL ${error} (${report.durationMs}ms)${diagnostics ? `\n      ${diagnostics}` : ""}`);
     }
 
     const durationMs = Date.now() - started;

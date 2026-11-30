@@ -14,9 +14,25 @@ android {
         versionName '0.1.0'
     }
 
+    // Stable, NON-SECRET debug key (android/keystore/axui-debug.jks). A fixed
+    // key keeps the certificate stable across CI runs so APK updates install
+    // over previous builds. Never use it for distributed releases.
+    signingConfigs {
+        stable {
+            storeFile file('../keystore/axui-debug.jks')
+            storePassword 'axui-debug'
+            keyAlias 'axui-debug'
+            keyPassword 'axui-debug'
+        }
+    }
+
     buildTypes {
+        debug {
+            signingConfig signingConfigs.stable
+        }
         release {
             minifyEnabled false
+            signingConfig signingConfigs.stable
         }
     }
 

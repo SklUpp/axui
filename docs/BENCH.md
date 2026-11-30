@@ -36,6 +36,12 @@ matched by the anchored regex `^About (phone|emulated device|device)$`. Swipe
 coordinates come from the tree's reported screen size (`x = w/2`, upward is
 `0.75h -> 0.35h`, downward is the reverse) rather than a fixed resolution.
 
+Failures are self-describing: each failed task records `error` plus `diagnostics`
+with the foreground `pkg` and up to 15 visible text/desc labels. `launchBridge`
+retries once after pressing home when `ax launch` times out, and `about-phone`
+matches `^(Android version|Device name|Model)$` and scrolls down up to three times
+before failing. Retries run only on failure.
+
 ## Running locally
 
 With a device or emulator where `scripts/emulator-e2e.sh` has already succeeded:
