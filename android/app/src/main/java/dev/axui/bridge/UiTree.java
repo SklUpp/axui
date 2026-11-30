@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
 import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.util.DisplayMetrics;
 import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -12,6 +13,10 @@ import android.view.accessibility.AccessibilityWindowInfo;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.List;
 
 /** Dumps the platform accessibility tree into the wire format of src/types.ts. */
@@ -28,7 +33,7 @@ final class UiTree {
      * maxDepth < 0 means unlimited; visibleOnly prunes invisible subtrees.
      */
     static JSONObject dump(AccessibilityService service, int maxDepth, boolean visibleOnly,
-                           String hintPkg, String hintCls) {
+                           boolean includeActions, String hintPkg, String hintCls) {
         AccessibilityNodeInfo root = activeRoot(service);
         if (root == null) {
             return null;
@@ -63,11 +68,13 @@ final class UiTree {
         Json.put(tree, "ts", System.currentTimeMillis());
 
         int limit = maxDepth < 0 ? Integer.MAX_VALUE : maxDepth;
-        JSONObject rootJson = node(root, "0", 0, 0, limit, visibleOnly, new int[]{MAX_NODES}, true);
+        JSONObject rootJson = node(root, "0", 0, 0, limit, visibleOnly, includeActions,
+                new int[]{MAX_NODES}, true);
         if (rootJson == null) {
             rootJson = Json.obj();
         }
         Json.put(tree, "root", rootJson);
+        Json.put(tree, "hash", hash(root));
         return tree;
     }
 
@@ -122,7 +129,8 @@ final class UiTree {
     }
 
     private static JSONObject node(AccessibilityNodeInfo n, String key, int idx, int depth,
-                                   int maxDepth, boolean visibleOnly, int[] budget, boolean force) {
+                                   int maxDepth, boolean visibleOnly, boolean includeActions,
+                                   int[] budget, boolean force) {
         boolean visible = n.isVisibleToUser();
         if (visibleOnly && !visible && !force) {
             return null;
@@ -132,17 +140,24 @@ final class UiTree {
         }
         budget[0]--;
 
+        String cls = text(n.getClassName());
+        String viewId = text(n.getViewIdResourceName());
+        String textValue = text(n.getText());
+        String desc = text(n.getContentDescription());
+        String pkg = text(n.getPackageName());
+        Rect bounds = new Rect();
+        n.getBoundsInScreen(bounds);
+
         JSONObject out = Json.obj();
         Json.put(out, "key", key);
         Json.put(out, "idx", idx);
         Json.put(out, "depth", depth);
-        Json.put(out, "cls", text(n.getClassName()));
-        Json.put(out, "id", text(n.getViewIdResourceName()));
-        Json.put(out, "text", text(n.getText()));
-        Json.put(out, "desc", text(n.getContentDescription()));
-        Json.put(out, "pkg", text(n.getPackageName()));
-        Rect bounds = new Rect();
-        n.getBoundsInScreen(bounds);
+        Json.put(out, "sid", sid(pkg, cls, viewId, textValue, desc, bounds));
+        Json.put(out, "cls", cls);
+        Json.put(out, "id", viewId);
+        Json.put(out, "text", textValue);
+        Json.put(out, "desc", desc);
+        Json.put(out, "pkg", pkg);
         Json.put(out, "bounds", boundsArray(bounds));
         Json.put(out, "clickable", n.isClickable());
         Json.put(out, "longClickable", n.isLongClickable());
@@ -153,6 +168,10 @@ final class UiTree {
         Json.put(out, "selected", n.isSelected());
         Json.put(out, "enabled", n.isEnabled());
         Json.put(out, "visible", visible);
+        Json.put(out, "focused", n.isFocused());
+        if (includeActions) {
+            Json.put(out, "actions", actionNames(n));
+        }
 
         JSONArray children = Json.arr();
         if (depth < maxDepth && depth < MAX_DEPTH) {
@@ -168,7 +187,7 @@ final class UiTree {
                     continue;
                 }
                 JSONObject childJson = node(child, key + "." + i, i, depth + 1, maxDepth,
-                        visibleOnly, budget, false);
+                        visibleOnly, includeActions, budget, false);
                 if (childJson != null) {
                     Json.add(children, childJson);
                 }
@@ -176,6 +195,74 @@ final class UiTree {
         }
         Json.put(out, "children", children);
         return out;
+    }
+
+    private static JSONArray actionNames(AccessibilityNodeInfo n) {
+        JSONArray actions = Json.arr();
+        List<AccessibilityNodeInfo.AccessibilityAction> list;
+        try {
+            list = n.getActionList();
+        } catch (RuntimeException e) {
+            return actions;
+        }
+        if (list == null) {
+            return actions;
+        }
+        for (int i = 0; i < list.size(); i++) {
+            String name = actionName(list.get(i));
+            if (name != null) {
+                Json.add(actions, name);
+            }
+        }
+        return actions;
+    }
+
+    private static String actionName(AccessibilityNodeInfo.AccessibilityAction action) {
+        if (action == null) {
+            return null;
+        }
+        int id = action.getId();
+        switch (id) {
+            case AccessibilityNodeInfo.ACTION_CLICK:
+                return "click";
+            case AccessibilityNodeInfo.ACTION_LONG_CLICK:
+                return "longClick";
+            case AccessibilityNodeInfo.ACTION_SCROLL_FORWARD:
+                return "scrollForward";
+            case AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD:
+                return "scrollBackward";
+            case AccessibilityNodeInfo.ACTION_SET_TEXT:
+                return "setText";
+            case AccessibilityNodeInfo.ACTION_SELECT:
+                return "select";
+            case AccessibilityNodeInfo.ACTION_COPY:
+                return "copy";
+            case AccessibilityNodeInfo.ACTION_CUT:
+                return "cut";
+            case AccessibilityNodeInfo.ACTION_PASTE:
+                return "paste";
+            case AccessibilityNodeInfo.ACTION_FOCUS:
+                return "focus";
+            case AccessibilityNodeInfo.ACTION_EXPAND:
+                return "expand";
+            case AccessibilityNodeInfo.ACTION_COLLAPSE:
+                return "collapse";
+            default:
+                break;
+        }
+        if (Build.VERSION.SDK_INT >= 23) {
+            if (id == AccessibilityNodeInfo.ACTION_SCROLL_LEFT) {
+                return "scrollLeft";
+            }
+            if (id == AccessibilityNodeInfo.ACTION_SCROLL_RIGHT) {
+                return "scrollRight";
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 30
+                && id == AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId()) {
+            return "imeEnter";
+        }
+        return null;
     }
 
     /** Resolves a dot-joined idx path against a fresh tree; null when absent. */
@@ -244,6 +331,257 @@ final class UiTree {
                 continue;
             }
             String found = findKey(child, key + "." + i, depth + 1, target, budget);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    /** Stable node id: first 12 hex chars of SHA-1 over the node's visible identity. */
+    static String sid(String pkg, String cls, String id, String text, String desc, Rect bounds) {
+        return sha1(pkg + "|" + cls + "|" + id + "|" + text + "|" + desc + "|"
+                + bounds.left + "|" + bounds.top + "|" + bounds.right + "|" + bounds.bottom, 12);
+    }
+
+    static String sidOf(AccessibilityNodeInfo node) {
+        if (node == null) {
+            return "";
+        }
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        return sid(text(node.getPackageName()), text(node.getClassName()),
+                text(node.getViewIdResourceName()), text(node.getText()),
+                text(node.getContentDescription()), bounds);
+    }
+
+    /** Root hash: first 16 hex chars of SHA-1 over a canonical pre-order traversal. */
+    static String hash(AccessibilityNodeInfo root) {
+        if (root == null) {
+            return sha1("", 16);
+        }
+        StringBuilder out = new StringBuilder();
+        canonical(root, "0", 0, out, new int[]{MAX_NODES});
+        return sha1(out.toString(), 16);
+    }
+
+    private static void canonical(AccessibilityNodeInfo n, String key, int depth,
+                                  StringBuilder out, int[] budget) {
+        if (budget[0] <= 0) {
+            return;
+        }
+        budget[0]--;
+        Rect bounds = new Rect();
+        n.getBoundsInScreen(bounds);
+        if (out.length() > 0) {
+            out.append('\u0001');
+        }
+        out.append(key).append('|')
+                .append(text(n.getClassName())).append('|')
+                .append(text(n.getViewIdResourceName())).append('|')
+                .append(text(n.getText())).append('|')
+                .append(text(n.getContentDescription())).append('|')
+                .append(bounds.left).append(',').append(bounds.top).append(',')
+                .append(bounds.right).append(',').append(bounds.bottom).append('|')
+                .append(n.isClickable()).append('|')
+                .append(n.isEditable()).append('|')
+                .append(n.isChecked()).append('|')
+                .append(n.isEnabled()).append('|')
+                .append(n.isVisibleToUser()).append('|')
+                .append(n.isFocused());
+        if (depth >= MAX_DEPTH) {
+            return;
+        }
+        int count = n.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child;
+            try {
+                child = n.getChild(i);
+            } catch (RuntimeException e) {
+                child = null;
+            }
+            if (child != null) {
+                canonical(child, key + "." + i, depth + 1, out, budget);
+            }
+        }
+    }
+
+    private static String sha1(String input, int chars) {
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-1");
+            byte[] bytes = digest.digest(input.getBytes(StandardCharsets.UTF_8));
+            StringBuilder hex = new StringBuilder(bytes.length * 2);
+            for (int i = 0; i < bytes.length; i++) {
+                int value = bytes[i] & 0xff;
+                if (value < 16) {
+                    hex.append('0');
+                }
+                hex.append(Integer.toHexString(value));
+            }
+            return hex.length() > chars ? hex.substring(0, chars) : hex.toString();
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    /** First node (pre-order) whose sid matches; null when absent. */
+    static AccessibilityNodeInfo findBySid(AccessibilityNodeInfo root, String sid) {
+        if (root == null || sid == null || sid.isEmpty()) {
+            return null;
+        }
+        return findBySid(root, sid, 0, new int[]{MAX_NODES});
+    }
+
+    private static AccessibilityNodeInfo findBySid(AccessibilityNodeInfo node, String sid, int depth,
+                                                   int[] budget) {
+        if (budget[0] <= 0) {
+            return null;
+        }
+        budget[0]--;
+        if (sid.equals(sidOf(node))) {
+            return node;
+        }
+        if (depth >= MAX_DEPTH) {
+            return null;
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child;
+            try {
+                child = node.getChild(i);
+            } catch (RuntimeException e) {
+                child = null;
+            }
+            if (child == null) {
+                continue;
+            }
+            AccessibilityNodeInfo found = findBySid(child, sid, depth + 1, budget);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    /** True when any text or desc equals the needle, or else contains it. */
+    static boolean containsText(AccessibilityNodeInfo root, String needle) {
+        if (root == null || needle == null) {
+            return false;
+        }
+        boolean[] exact = new boolean[1];
+        boolean[] contains = new boolean[1];
+        scanText(root, needle, exact, contains, 0, new int[]{MAX_NODES});
+        return exact[0] || contains[0];
+    }
+
+    private static void scanText(AccessibilityNodeInfo node, String needle, boolean[] exact,
+                                 boolean[] contains, int depth, int[] budget) {
+        if (budget[0] <= 0) {
+            return;
+        }
+        budget[0]--;
+        String text = text(node.getText());
+        String desc = text(node.getContentDescription());
+        if (needle.equals(text) || needle.equals(desc)) {
+            exact[0] = true;
+            return;
+        }
+        if (!contains[0] && (text.contains(needle) || desc.contains(needle))) {
+            contains[0] = true;
+        }
+        if (depth >= MAX_DEPTH) {
+            return;
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child;
+            try {
+                child = node.getChild(i);
+            } catch (RuntimeException e) {
+                child = null;
+            }
+            if (child != null) {
+                scanText(child, needle, exact, contains, depth + 1, budget);
+            }
+        }
+    }
+
+    /** Nearest scrollable ancestor of target (or target itself), else null. */
+    static AccessibilityNodeInfo scrollableAncestor(AccessibilityNodeInfo root,
+                                                    AccessibilityNodeInfo target) {
+        if (root == null || target == null) {
+            return null;
+        }
+        List<AccessibilityNodeInfo> path = new ArrayList<>();
+        if (!pathTo(root, target, path, 0, new int[]{MAX_NODES})) {
+            return null;
+        }
+        for (int i = path.size() - 1; i >= 0; i--) {
+            AccessibilityNodeInfo node = path.get(i);
+            if (node.isScrollable()) {
+                return node;
+            }
+        }
+        return null;
+    }
+
+    private static boolean pathTo(AccessibilityNodeInfo node, AccessibilityNodeInfo target,
+                                  List<AccessibilityNodeInfo> path, int depth, int[] budget) {
+        if (budget[0] <= 0) {
+            return false;
+        }
+        budget[0]--;
+        path.add(node);
+        if (node == target || node.equals(target)) {
+            return true;
+        }
+        if (depth < MAX_DEPTH) {
+            int count = node.getChildCount();
+            for (int i = 0; i < count; i++) {
+                AccessibilityNodeInfo child;
+                try {
+                    child = node.getChild(i);
+                } catch (RuntimeException e) {
+                    child = null;
+                }
+                if (child != null && pathTo(child, target, path, depth + 1, budget)) {
+                    return true;
+                }
+            }
+        }
+        path.remove(path.size() - 1);
+        return false;
+    }
+
+    /** First scrollable node in pre-order, else null. */
+    static AccessibilityNodeInfo firstScrollable(AccessibilityNodeInfo root) {
+        return firstScrollable(root, 0, new int[]{MAX_NODES});
+    }
+
+    private static AccessibilityNodeInfo firstScrollable(AccessibilityNodeInfo node, int depth,
+                                                         int[] budget) {
+        if (budget[0] <= 0) {
+            return null;
+        }
+        budget[0]--;
+        if (node.isScrollable()) {
+            return node;
+        }
+        if (depth >= MAX_DEPTH) {
+            return null;
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child;
+            try {
+                child = node.getChild(i);
+            } catch (RuntimeException e) {
+                child = null;
+            }
+            if (child == null) {
+                continue;
+            }
+            AccessibilityNodeInfo found = firstScrollable(child, depth + 1, budget);
             if (found != null) {
                 return found;
             }

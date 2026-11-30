@@ -36,7 +36,19 @@ export function treeFromValue(value: unknown): TreeInfo {
   if (typeof rec.pkg !== "string" || !rec.root || typeof rec.root !== "object") {
     throw new Error("tree op returned a malformed value");
   }
-  return value as TreeInfo;
+  const tree = value as TreeInfo;
+  // Protocol v2 bridges omit hash/sid/focused; normalize so the rest of the
+  // client can treat every tree as v3-shaped.
+  if (typeof tree.hash !== "string") tree.hash = "";
+  const normalize = (node: UiNode): void => {
+    if (typeof node.sid !== "string") node.sid = "";
+    if (typeof node.focused !== "boolean") node.focused = false;
+    const children = Array.isArray(node.children) ? node.children : [];
+    node.children = children;
+    for (const child of children) normalize(child);
+  };
+  normalize(tree.root);
+  return tree;
 }
 
 type FieldKind = "string" | "regex" | "bool" | "number" | "bounds";

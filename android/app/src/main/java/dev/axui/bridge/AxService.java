@@ -11,7 +11,7 @@ import org.json.JSONObject;
 
 /** AccessibilityService that owns the loopback bridge server. */
 public final class AxService extends AccessibilityService {
-    static final String VERSION = "0.1.0";
+    static final String VERSION = "0.2.0";
     static final String HOST = "127.0.0.1";
     static final int PORT = 9318;
 
@@ -24,6 +24,7 @@ public final class AxService extends AccessibilityService {
     private volatile String lastClass = "";
     private volatile String lastClassPkg = "";
     private volatile long lastSeen;
+    private volatile long lastAccessibilityEventMs;
     private long startedAt;
 
     private Events events;
@@ -42,6 +43,7 @@ public final class AxService extends AccessibilityService {
         instance = this;
         startedAt = System.currentTimeMillis();
         lastSeen = startedAt;
+        lastAccessibilityEventMs = startedAt;
         lastUiAt = 0L;
         lastUiSignature = "";
 
@@ -76,6 +78,7 @@ public final class AxService extends AccessibilityService {
             return;
         }
         lastSeen = System.currentTimeMillis();
+        lastAccessibilityEventMs = lastSeen;
 
         String pkg = UiTree.text(event.getPackageName());
         String cls = UiTree.text(event.getClassName());
@@ -176,6 +179,11 @@ public final class AxService extends AccessibilityService {
 
     long lastSeen() {
         return lastSeen;
+    }
+
+    /** Wall-clock time of the most recent accessibility event (idle detection). */
+    long lastAccessibilityEventMs() {
+        return lastAccessibilityEventMs;
     }
 
     void touch() {

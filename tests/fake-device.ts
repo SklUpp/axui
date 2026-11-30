@@ -1,6 +1,7 @@
 /* In-process test double of the axbridge APK: same HTTP surface as docs/PROTOCOL.md.
  * Deterministic fake Android screen so CLI/flow tests run without a phone.
  */
+import { createHash } from "node:crypto";
 import type {
   Bounds,
   Event,
@@ -23,6 +24,10 @@ export interface FakeState {
   focusedKey: string;
   toast: string | null;
   lastAction: string | null;
+  checks: Record<string, boolean>;
+  idempotency: Map<string, Record<string, unknown>>;
+  actionCount: number;
+  idleStable: boolean;
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -33,6 +38,10 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     focusedKey: "",
     toast: null,
     lastAction: null,
+    checks: {},
+    idempotency: new Map(),
+    actionCount: 0,
+    idleStable: true,
     ...overrides,
   };
 }
@@ -42,6 +51,7 @@ function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): Ui
     key: "",
     idx: 0,
     depth: 0,
+    sid: "",
     cls: p.cls,
     id: p.id ?? "",
     text: p.text ?? "",
@@ -57,6 +67,7 @@ function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): Ui
     selected: p.selected ?? false,
     enabled: p.enabled ?? true,
     visible: p.visible ?? true,
+    focused: p.focused ?? false,
     children,
   };
 }
@@ -112,7 +123,7 @@ function welcomeScreen(state: FakeState): UiNode {
   ]);
 }
 
-function settingsScreen(): UiNode {
+function settingsScreen(state: FakeState): UiNode {
   return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
     node({ cls: "android.widget.TextView", text: "Settings", bounds: [100, 200, 980, 320] }),
     node({
@@ -122,6 +133,15 @@ function settingsScreen(): UiNode {
       bounds: [100, 400, 980, 520],
     }),
     node({ cls: "android.widget.Button", text: "Wi-Fi", clickable: true, bounds: [100, 560, 980, 680] }),
+    node({
+      cls: "android.widget.Switch",
+      id: "wifi-switch",
+      text: "Wi-Fi switch",
+      checkable: true,
+      checked: state.checks["wifi-switch"] ?? false,
+      clickable: true,
+      bounds: [100, 700, 980, 820],
+    }),
   ]);
 }
 
@@ -139,16 +159,69 @@ function prune(n: UiNode): void {
   });
 }
 
-export function buildTree(state: FakeState, visibleOnly = true): TreeInfo {
+function sha1(input: string, chars: number): string {
+  return createHash("sha1").update(input).digest("hex").slice(0, chars);
+}
+
+function nodeSid(n: UiNode): string {
+  const b = n.bounds;
+  return sha1(`${n.pkg}|${n.cls}|${n.id}|${n.text}|${n.desc}|${b[0]}|${b[1]}|${b[2]}|${b[3]}`, 12);
+}
+
+function treeHash(root: UiNode): string {
+  const parts: string[] = [];
+  const walk = (n: UiNode): void => {
+    const b = n.bounds;
+    parts.push(
+      [
+        n.key,
+        n.cls,
+        n.id,
+        n.text,
+        n.desc,
+        `${b[0]},${b[1]},${b[2]},${b[3]}`,
+        String(n.clickable),
+        String(n.editable),
+        String(n.checked),
+        String(n.enabled),
+        String(n.visible),
+        String(n.focused),
+      ].join("|"),
+    );
+    n.children.forEach(walk);
+  };
+  walk(root);
+  return sha1(parts.join("\u0001"), 16);
+}
+
+function actionsFor(n: UiNode): string[] {
+  const actions: string[] = [];
+  if (n.clickable) actions.push("click");
+  if (n.longClickable) actions.push("longClick");
+  if (n.scrollable) actions.push("scrollForward", "scrollBackward");
+  if (n.editable) actions.push("setText");
+  if (n.checkable) actions.push("select");
+  return actions;
+}
+
+export function buildTree(state: FakeState, visibleOnly = true, includeActions = false): TreeInfo {
   const root =
     state.screen === "login"
       ? loginScreen(state)
       : state.screen === "welcome"
         ? welcomeScreen(state)
         : state.screen === "settings"
-          ? settingsScreen()
+          ? settingsScreen(state)
           : genericScreen(state.pkg);
   indexNode(root, state.pkg, "0", 0);
+  const mark = (n: UiNode): void => {
+    n.sid = nodeSid(n);
+    n.focused = state.focusedKey !== "" && n.key === state.focusedKey;
+    if (includeActions) n.actions = actionsFor(n);
+    n.children.forEach(mark);
+  };
+  mark(root);
+  const hash = treeHash(root);
   if (visibleOnly) prune(root);
   return {
     pkg: state.pkg,
@@ -156,6 +229,7 @@ export function buildTree(state: FakeState, visibleOnly = true): TreeInfo {
     screen: SCREEN,
     rotation: 0,
     ts: Date.now(),
+    hash,
     root,
   };
 }
@@ -165,10 +239,44 @@ export function byKey(root: UiNode, key: string): UiNode | null {
   let cur: UiNode = root;
   for (const part of parts.slice(1)) {
     const idx = Number(part);
-    if (!Number.isInteger(idx) || idx < 0 || idx >= cur.children.length) return null;
-    cur = cur.children[idx];
+    if (!Number.isInteger(idx) || idx < 0) return null;
+    const next = cur.children.find((child) => child.idx === idx);
+    if (!next) return null;
+    cur = next;
   }
   return cur;
+}
+
+/** First node (pre-order) with the given sid, or null. */
+export function findBySid(root: UiNode, sid: string): UiNode | null {
+  if (sid === "") return null;
+  const stack: UiNode[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.sid === sid) return cur;
+    for (let i = cur.children.length - 1; i >= 0; i--) {
+      const child = cur.children[i];
+      if (child) stack.push(child);
+    }
+  }
+  return null;
+}
+
+function treeContains(root: UiNode, needle: string): boolean {
+  let exact = false;
+  let contains = false;
+  const walk = (n: UiNode): void => {
+    if (exact) return;
+    if (n.text === needle || n.desc === needle) {
+      exact = true;
+      return;
+    }
+    if (n.text.includes(needle) || n.desc.includes(needle)) contains = true;
+    n.children.forEach(walk);
+  };
+  walk(root);
+  return exact || contains;
 }
 
 export function deepestAt(root: UiNode, x: number, y: number): UiNode | null {
@@ -244,10 +352,10 @@ function expectOf(args: Record<string, unknown>): Expect | undefined {
 }
 
 export function handleOp(state: FakeState, op: OpName, args: Record<string, unknown> = {}): OpResult {
-  const tree = buildTree(state, boolOf(args, "visibleOnly") !== false);
+  const tree = buildTree(state, boolOf(args, "visibleOnly") !== false, boolOf(args, "includeActions") === true);
   switch (op) {
     case "ping":
-      return { ok: true, value: { ready: true, sdk: 31, model: "fake-2109119DG", version: "fake" } };
+      return { ok: true, value: { ready: true, sdk: 31, model: "fake-2109119DG", version: "0.2.0" } };
     case "tree":
       return { ok: true, value: tree };
     case "click": {
@@ -324,6 +432,126 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
     }
     case "apps":
       return { ok: true, value: { apps: [{ pkg: PKG, label: "Example" }, { pkg: SETTINGS, label: "Settings" }] } };
+    case "idle": {
+      const hash = treeHash(tree.root);
+      const timeoutMs = numOf(args, "timeoutMs") ?? 2000;
+      const quietMs = numOf(args, "quietMs") ?? 300;
+      const waitedMs = state.idleStable ? quietMs : timeoutMs;
+      return { ok: true, value: { stable: state.idleStable, hash, waitedMs } };
+    }
+    case "windows":
+      return {
+        ok: true,
+        value: {
+          activeId: 1,
+          windows: [
+            {
+              id: 1,
+              type: 1,
+              typeName: "application",
+              active: true,
+              focused: true,
+              pkg: state.pkg,
+              title: "",
+              bounds: [0, 0, SCREEN.width, SCREEN.height],
+            },
+          ],
+        },
+      };
+    case "act": {
+      const action = textOf(args, "action");
+      if (!action) return { ok: false, code: "bad_request", error: "action required" };
+      const idem = textOf(args, "idempotencyKey");
+      if (idem !== undefined && state.idempotency.has(idem)) {
+        const cached = state.idempotency.get(idem) ?? {};
+        return { ok: true, value: { ...cached, deduped: true } };
+      }
+      const key = textOf(args, "key") || undefined;
+      const sid = textOf(args, "sid") || undefined;
+      if ((key === undefined) === (sid === undefined)) {
+        return { ok: false, code: "bad_request", error: "act needs exactly one of key or sid" };
+      }
+      if (sid !== undefined && args.expect !== undefined) {
+        return { ok: false, code: "bad_request", error: "expect is only valid with key" };
+      }
+      let target: UiNode | null = null;
+      if (key !== undefined) {
+        target = byKey(tree.root, key);
+        if (!target) return { ok: false, code: "stale_key", error: `no node at key ${key}` };
+        if (!expectMatches(target, expectOf(args))) {
+          return { ok: false, code: "stale_key", error: `node ${key} changed` };
+        }
+      } else if (sid !== undefined) {
+        target = findBySid(tree.root, sid);
+        if (!target) return { ok: false, code: "not_found", error: `no node with sid ${sid}` };
+      }
+      const node = target as UiNode;
+      let performed = false;
+      let failureCode = "device_error";
+      let failure = "";
+      if (action === "click") {
+        tap(state, node);
+        performed = true;
+      } else if (action === "longClick") {
+        tap(state, node);
+        state.lastAction = `long:${node.text}`;
+        performed = true;
+      } else if (action === "scroll") {
+        const direction = textOf(args, "direction") ?? "forward";
+        if (direction !== "forward" && direction !== "backward" && direction !== "left" && direction !== "right") {
+          return { ok: false, code: "bad_request", error: `unknown direction ${direction}` };
+        }
+        state.lastAction = `scroll:${node.key}:${direction}`;
+        performed = true;
+      } else if (action === "check") {
+        if (!node.checkable) {
+          failure = "not checkable";
+        } else {
+          const desired = typeof args.checked === "boolean" ? args.checked : true;
+          if (node.checked !== desired) {
+            state.checks[node.id] = desired;
+            state.lastAction = `check:${node.id}=${desired}`;
+            performed = true;
+          }
+        }
+      } else if (action === "imeEnter" || action === "paste" || action === "copy" || action === "cut" || action === "focus") {
+        state.lastAction = action;
+        performed = true;
+      } else {
+        return { ok: false, code: "bad_request", error: `unknown action ${action}` };
+      }
+      if (failure !== "") return { ok: false, code: failureCode, error: failure };
+      if (performed) state.actionCount++;
+
+      const after = buildTree(state);
+      let verified = true;
+      const rawVerify = args.verify;
+      if (rawVerify && typeof rawVerify === "object") {
+        const verify = rawVerify as Record<string, unknown>;
+        const goneKey = typeof verify.goneKey === "string" ? verify.goneKey : undefined;
+        const appearText = typeof verify.appearText === "string" ? verify.appearText : undefined;
+        const pkg = typeof verify.pkg === "string" ? verify.pkg : undefined;
+        if (goneKey !== undefined && byKey(after.root, goneKey) !== null) verified = false;
+        if (appearText !== undefined && !treeContains(after.root, appearText)) verified = false;
+        if (pkg !== undefined && state.pkg !== pkg) verified = false;
+      }
+
+      const value: Record<string, unknown> = {
+        acted: {
+          key: node.key,
+          sid: node.sid,
+          action,
+          text: node.text,
+          bounds: node.bounds,
+          byCoord: false,
+        },
+        verified,
+        observed: { pkg: state.pkg, activity: `${state.pkg}/.Main`, hash: treeHash(after.root) },
+        ms: 1,
+      };
+      if (idem !== undefined) state.idempotency.set(idem, value);
+      return { ok: true, value };
+    }
     default:
       return { ok: false, code: "bad_request", error: `unknown op ${String(op)}` };
   }
@@ -345,9 +573,13 @@ export interface FakeBridge {
 }
 
 /** Starts an HTTP server that behaves like the axbridge app. */
-export function startFakeBridge(opts: { token?: string; malformedClick?: boolean } = {}): FakeBridge {
+export function startFakeBridge(
+  opts: { token?: string; malformedClick?: boolean; version?: string; legacyOps?: boolean } = {},
+): FakeBridge {
   const token = opts.token ?? TOKEN;
   const malformedClick = opts.malformedClick === true;
+  const version = opts.version ?? "0.2.0";
+  const legacyOps = opts.legacyOps === true;
   const state = createFakeState();
   const events: Event[] = [];
   const waiters = new Set<() => void>();
@@ -400,14 +632,14 @@ export function startFakeBridge(opts: { token?: string; malformedClick?: boolean
     idleTimeout: 60,
     async fetch(req) {
       const url = new URL(req.url);
-      if (url.pathname === "/") return json({ name: "axbridge", version: "fake", ops: [] });
+      if (url.pathname === "/") return json({ name: "axbridge", version, ops: [] });
       if (req.headers.get("x-ax-token") !== token) {
         return json({ ok: false, code: "unauthorized", error: "bad token" }, 401);
       }
       if (url.pathname === "/health" && req.method === "GET") {
         const health: Health = {
           ok: true,
-          version: "fake",
+          version,
           uptimeMs: 1,
           agent: {
             connected: true,
@@ -445,6 +677,9 @@ export function startFakeBridge(opts: { token?: string; malformedClick?: boolean
         const op = typeof cmd.op === "string" ? (cmd.op as OpName) : null;
         if (!op || !(op in OP_NAMES)) {
           return json({ ok: false, code: "bad_request", error: "unknown op" }, 400);
+        }
+        if (legacyOps && (op === "idle" || op === "act" || op === "windows")) {
+          return json({ ok: false, code: "bad_request", error: `unknown op ${op}` }, 400);
         }
         const args =
           cmd.args && typeof cmd.args === "object" ? (cmd.args as Record<string, unknown>) : {};
@@ -486,4 +721,7 @@ const OP_NAMES: Record<OpName, true> = {
   screenshot: true,
   clipboard: true,
   apps: true,
+  idle: true,
+  act: true,
+  windows: true,
 };

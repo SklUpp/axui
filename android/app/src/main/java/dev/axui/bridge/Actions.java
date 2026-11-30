@@ -21,6 +21,7 @@ import android.os.Looper;
 import android.util.Base64;
 import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
+import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -37,13 +38,22 @@ import java.util.concurrent.TimeUnit;
 final class Actions {
     static final String[] OPS = {
             "ping", "tree", "click", "setText", "swipe", "gesture", "key",
-            "launch", "currentApp", "screenshot", "clipboard", "apps"
+            "launch", "currentApp", "screenshot", "clipboard", "apps",
+            "idle", "act", "windows"
     };
 
     private static final long DEFAULT_CMD_TIMEOUT_MS = 10000L;
     private static final long MAX_CMD_TIMEOUT_MS = 60000L;
+    private static final int IDEMPOTENCY_CAPACITY = 128;
 
     private final AxService service;
+    private final Map<String, JSONObject> idempotent = new LinkedHashMap<String, JSONObject>(
+            16, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, JSONObject> eldest) {
+            return size() > IDEMPOTENCY_CAPACITY;
+        }
+    };
 
     Actions(AxService service) {
         this.service = service;
@@ -141,11 +151,20 @@ final class Actions {
         if ("apps".equals(op)) {
             return apps();
         }
+        if ("idle".equals(op)) {
+            return idle(a);
+        }
+        if ("act".equals(op)) {
+            return act(a);
+        }
+        if ("windows".equals(op)) {
+            return windows();
+        }
         return Result.fail("bad_request", "unknown op " + op, 400);
     }
 
-    JSONObject tree(int maxDepth, boolean visibleOnly) {
-        return UiTree.dump(service, maxDepth, visibleOnly,
+    JSONObject tree(int maxDepth, boolean visibleOnly, boolean includeActions) {
+        return UiTree.dump(service, maxDepth, visibleOnly, includeActions,
                 service.lastPkg(), service.lastEventClass());
     }
 
@@ -169,7 +188,8 @@ final class Actions {
         }
         Boolean visible = Json.optBool(a, "visibleOnly");
         boolean visibleOnly = visible == null || visible.booleanValue();
-        JSONObject tree = tree(depth, visibleOnly);
+        boolean includeActions = Boolean.TRUE.equals(Json.optBool(a, "includeActions"));
+        JSONObject tree = tree(depth, visibleOnly, includeActions);
         if (tree == null) {
             return Result.fail("device_error", "no active window");
         }
@@ -427,31 +447,107 @@ final class Actions {
             return Result.fail("not_found", "package not launchable");
         }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        try {
-            service.startActivity(intent);
-        } catch (RuntimeException e) {
-            return Result.fail("not_found", "cannot launch " + pkg);
+        String launchError = fireLaunch(intent, pkg);
+        if (launchError != null) {
+            return Result.fail("not_found", "cannot launch " + pkg + ": " + launchError);
         }
 
         long started = System.currentTimeMillis();
-        while (System.currentTimeMillis() - started < limit) {
-            if (pkg.equals(activePkg())) {
+        boolean resent = false;
+        boolean homed = false;
+        String lastError = null;
+        while (true) {
+            long elapsed = System.currentTimeMillis() - started;
+            if (pkgActive(pkg)) {
                 JSONObject value = Json.obj();
                 Json.put(value, "pkg", pkg);
-                Json.put(value, "ms", System.currentTimeMillis() - started);
+                Json.put(value, "ms", elapsed);
                 return Result.ok(value);
+            }
+            if (elapsed >= limit) {
+                break;
+            }
+            if (!resent && elapsed >= 2500L) {
+                resent = true;
+                String error = fireLaunch(intent, pkg);
+                if (error != null) {
+                    lastError = error;
+                }
+            } else if (!homed && elapsed >= 5000L) {
+                homed = true;
+                service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
+                String error = fireLaunch(intent, pkg);
+                if (error != null) {
+                    lastError = error;
+                }
             }
             if (Thread.currentThread().isInterrupted()) {
                 return Result.fail("timeout", "launch interrupted", 504);
             }
             try {
-                Thread.sleep(100L);
+                Thread.sleep(Math.min(100L, Math.max(1L, limit - elapsed)));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 return Result.fail("timeout", "launch interrupted", 504);
             }
         }
-        return Result.fail("timeout", "package did not become active", 504);
+        String detail = "package did not become active";
+        if (lastError != null) {
+            detail = detail + " (" + lastError + ")";
+        }
+        return Result.fail("timeout", detail, 504);
+    }
+
+    /** Starts an intent and returns the failure message, or null on success. */
+    private String fireLaunch(Intent intent, String pkg) {
+        try {
+            service.startActivity(intent);
+            return null;
+        } catch (RuntimeException e) {
+            String detail = message(e);
+            return detail == null || detail.isEmpty() ? "startActivity failed for " + pkg : detail;
+        }
+    }
+
+    /** True when pkg is the active root or owns an active/focused window. */
+    private boolean pkgActive(String pkg) {
+        if (pkg.equals(activePkg())) {
+            return true;
+        }
+        List<AccessibilityWindowInfo> windows;
+        try {
+            windows = service.getWindows();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (windows == null) {
+            return false;
+        }
+        for (int i = 0; i < windows.size(); i++) {
+            AccessibilityWindowInfo window = windows.get(i);
+            if (window == null) {
+                continue;
+            }
+            boolean foreground;
+            try {
+                foreground = window.isActive() || window.isFocused();
+            } catch (RuntimeException e) {
+                continue;
+            }
+            if (!foreground) {
+                continue;
+            }
+            AccessibilityNodeInfo root;
+            try {
+                root = window.getRoot();
+            } catch (RuntimeException e) {
+                root = null;
+            }
+            if (root != null && pkg.equals(UiTree.text(root.getPackageName()))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Result currentApp() {
@@ -700,6 +796,451 @@ final class Actions {
         JSONObject value = Json.obj();
         Json.put(value, "apps", array);
         return Result.ok(value);
+    }
+
+    private Result idle(JSONObject a) {
+        long timeoutMs = clampMillis(a, "timeoutMs", 2000L, 1L, 58000L);
+        long quietMs = clampMillis(a, "quietMs", 300L, 0L, MAX_CMD_TIMEOUT_MS);
+        long started = System.currentTimeMillis();
+        long deadline = started + timeoutMs;
+        String lastHash = "";
+        boolean have = false;
+        long stableSince = started;
+        for (;;) {
+            AccessibilityNodeInfo root = activeRoot();
+            String hash = root == null ? "" : UiTree.hash(root);
+            long now = System.currentTimeMillis();
+            if (!have || !hash.equals(lastHash)) {
+                lastHash = hash;
+                stableSince = now;
+                have = true;
+            }
+            long quietFor = now - stableSince;
+            long sinceEvent = now - service.lastAccessibilityEventMs();
+            if (quietFor >= quietMs && sinceEvent >= quietMs) {
+                return Result.ok(idleValue(true, hash, now - started));
+            }
+            if (now >= deadline) {
+                return Result.ok(idleValue(false, lastHash, now - started));
+            }
+            long pause = Math.min(80L, Math.max(1L, deadline - now));
+            try {
+                Thread.sleep(pause);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return Result.fail("timeout", "idle interrupted", 504);
+            }
+        }
+    }
+
+    private static JSONObject idleValue(boolean stable, String hash, long waitedMs) {
+        JSONObject value = Json.obj();
+        Json.put(value, "stable", stable);
+        Json.put(value, "hash", hash == null ? "" : hash);
+        Json.put(value, "waitedMs", waitedMs);
+        return value;
+    }
+
+    private Result act(JSONObject a) {
+        long started = System.currentTimeMillis();
+        String idem = Json.optString(a, "idempotencyKey");
+        if (idem != null && !idem.isEmpty()) {
+            JSONObject cached;
+            synchronized (idempotent) {
+                cached = idempotent.get(idem);
+            }
+            if (cached != null) {
+                try {
+                    JSONObject copy = new JSONObject(cached.toString());
+                    Json.put(copy, "deduped", true);
+                    return Result.ok(copy);
+                } catch (Exception ignored) {
+                    // Malformed cache entry cannot happen; act again instead.
+                }
+            }
+        }
+
+        String key = Json.optString(a, "key");
+        String sid = Json.optString(a, "sid");
+        boolean hasKey = key != null && !key.isEmpty();
+        boolean hasSid = sid != null && !sid.isEmpty();
+        if (hasKey == hasSid) {
+            return Result.fail("bad_request", "act needs exactly one of key or sid", 400);
+        }
+        String action = Json.optString(a, "action");
+        if (action == null || action.isEmpty()) {
+            return Result.fail("bad_request", "action required", 400);
+        }
+        if (hasSid && Json.optObj(a, "expect") != null) {
+            return Result.fail("bad_request", "expect is only valid with key", 400);
+        }
+
+        AccessibilityNodeInfo root = activeRoot();
+        if (root == null) {
+            return Result.fail("device_error", "no active window");
+        }
+        AccessibilityNodeInfo node;
+        String outKey;
+        String outSid;
+        if (hasKey) {
+            node = UiTree.resolve(root, key);
+            if (node == null) {
+                return Result.fail("stale_key", "no node at key " + key, 409);
+            }
+            JSONObject expect = Json.optObj(a, "expect");
+            if (expect != null && !UiTree.matches(node, expect)) {
+                return Result.fail("stale_key", "node " + key + " changed", 409);
+            }
+            outKey = key;
+            outSid = UiTree.sidOf(node);
+        } else {
+            node = UiTree.findBySid(root, sid);
+            if (node == null) {
+                return Result.fail("not_found", "no node with sid " + sid);
+            }
+            String found = UiTree.findKey(root, node);
+            outKey = found == null ? "" : found;
+            outSid = sid;
+        }
+
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        String actedText = UiTree.textOf(node);
+        boolean byCoord = false;
+        String failure = null;
+        String failureCode = "device_error";
+
+        if ("click".equals(action) || "longClick".equals(action)) {
+            boolean longPress = "longClick".equals(action);
+            boolean done;
+            if (longPress) {
+                done = node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+                if (!done) {
+                    done = gestureTap(bounds.centerX(), bounds.centerY(), 600L);
+                    byCoord = true;
+                }
+            } else {
+                done = node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                if (!done) {
+                    done = gestureTap(bounds.centerX(), bounds.centerY(), 40L);
+                    byCoord = true;
+                }
+            }
+            if (!done) {
+                failure = "click failed";
+            }
+        } else if ("scroll".equals(action)) {
+            AccessibilityNodeInfo scrollNode = node.isScrollable()
+                    ? node : UiTree.scrollableAncestor(root, node);
+            if (scrollNode == null) {
+                scrollNode = UiTree.firstScrollable(root);
+            }
+            if (scrollNode == null) {
+                failure = "no scrollable node";
+                failureCode = "not_found";
+            } else {
+                String direction = Json.optString(a, "direction");
+                if (direction == null || direction.isEmpty()) {
+                    direction = "forward";
+                }
+                int scrollAction = -1;
+                if ("forward".equals(direction)) {
+                    scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                } else if ("backward".equals(direction)) {
+                    scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                } else if ("left".equals(direction)) {
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_LEFT;
+                    } else {
+                        failure = "unsupported_action";
+                    }
+                } else if ("right".equals(direction)) {
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_RIGHT;
+                    } else {
+                        failure = "unsupported_action";
+                    }
+                } else {
+                    failure = "unknown direction " + direction;
+                    failureCode = "bad_request";
+                }
+                if (scrollAction >= 0 && !scrollNode.performAction(scrollAction)) {
+                    failure = "scroll failed";
+                }
+            }
+        } else if ("check".equals(action)) {
+            if (!node.isCheckable()) {
+                failure = "not checkable";
+            } else {
+                Boolean requested = Json.optBool(a, "checked");
+                boolean desired = requested == null || requested.booleanValue();
+                if (node.isChecked() != desired) {
+                    if (!node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                        failure = "check_failed";
+                    } else if (!awaitChecked(outSid, outKey, desired, 1000L)) {
+                        failure = "check_failed";
+                    }
+                }
+            }
+        } else if ("imeEnter".equals(action)) {
+            if (Build.VERSION.SDK_INT < 30) {
+                failure = "unsupported_action";
+            } else if (!supportsAction(node, AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
+                failure = "unsupported_action";
+            } else if (!node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER)) {
+                failure = "unsupported_action";
+            }
+        } else if ("paste".equals(action)) {
+            if (!node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
+                failure = "unsupported_action";
+            }
+        } else if ("copy".equals(action)) {
+            if (!node.performAction(AccessibilityNodeInfo.ACTION_COPY)) {
+                failure = "unsupported_action";
+            }
+        } else if ("cut".equals(action)) {
+            if (!node.performAction(AccessibilityNodeInfo.ACTION_CUT)) {
+                failure = "unsupported_action";
+            }
+        } else if ("focus".equals(action)) {
+            if (!node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)) {
+                failure = "unsupported_action";
+            }
+        } else {
+            return Result.fail("bad_request", "unknown action " + action, 400);
+        }
+
+        if (failure != null) {
+            return Result.fail(failureCode, failure);
+        }
+
+        JSONObject verify = Json.optObj(a, "verify");
+        boolean verified = verify == null || verifyConditions(verify);
+
+        JSONObject acted = Json.obj();
+        Json.put(acted, "key", outKey);
+        Json.put(acted, "sid", outSid);
+        Json.put(acted, "action", action);
+        Json.put(acted, "text", actedText);
+        Json.put(acted, "bounds", UiTree.boundsArray(bounds));
+        Json.put(acted, "byCoord", byCoord);
+
+        JSONObject value = Json.obj();
+        Json.put(value, "acted", acted);
+        Json.put(value, "verified", verified);
+        Json.put(value, "observed", observed());
+        Json.put(value, "ms", System.currentTimeMillis() - started);
+
+        if (idem != null && !idem.isEmpty()) {
+            synchronized (idempotent) {
+                idempotent.put(idem, value);
+            }
+        }
+        return Result.ok(value);
+    }
+
+    private Result windows() {
+        List<AccessibilityWindowInfo> list;
+        try {
+            list = service.getWindows();
+        } catch (RuntimeException e) {
+            list = null;
+        }
+        JSONArray windows = Json.arr();
+        int activeId = -1;
+        if (list != null) {
+            for (int i = 0; i < list.size(); i++) {
+                AccessibilityWindowInfo window = list.get(i);
+                if (window == null) {
+                    continue;
+                }
+                JSONObject out = Json.obj();
+                int id = window.getId();
+                int type = window.getType();
+                boolean active = false;
+                boolean focused = false;
+                try {
+                    active = window.isActive();
+                    focused = window.isFocused();
+                } catch (RuntimeException ignored) {
+                    // Treat an unreadable window as inactive.
+                }
+                if (active && activeId < 0) {
+                    activeId = id;
+                }
+                AccessibilityNodeInfo root = null;
+                try {
+                    root = window.getRoot();
+                } catch (RuntimeException ignored) {
+                    root = null;
+                }
+                String pkg = root == null ? "" : UiTree.text(root.getPackageName());
+                String title;
+                try {
+                    CharSequence raw = window.getTitle();
+                    title = raw == null ? "" : raw.toString();
+                } catch (RuntimeException e) {
+                    title = "";
+                }
+                Rect bounds = new Rect();
+                try {
+                    window.getBoundsInScreen(bounds);
+                } catch (RuntimeException ignored) {
+                    bounds.set(0, 0, 0, 0);
+                }
+                Json.put(out, "id", id);
+                Json.put(out, "type", type);
+                Json.put(out, "typeName", windowTypeName(type));
+                Json.put(out, "active", active);
+                Json.put(out, "focused", focused);
+                Json.put(out, "pkg", pkg);
+                Json.put(out, "title", title);
+                Json.put(out, "bounds", UiTree.boundsArray(bounds));
+                Json.add(windows, out);
+            }
+        }
+        JSONObject value = Json.obj();
+        Json.put(value, "activeId", activeId);
+        Json.put(value, "windows", windows);
+        return Result.ok(value);
+    }
+
+    private static String windowTypeName(int type) {
+        switch (type) {
+            case AccessibilityWindowInfo.TYPE_APPLICATION:
+                return "application";
+            case AccessibilityWindowInfo.TYPE_INPUT_METHOD:
+                return "inputMethod";
+            case AccessibilityWindowInfo.TYPE_SYSTEM:
+                return "system";
+            case AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY:
+                return "accessibilityOverlay";
+            case AccessibilityWindowInfo.TYPE_SPLIT_SCREEN_DIVIDER:
+                return "splitScreenDivider";
+            default:
+                return "unknown";
+        }
+    }
+
+    private AccessibilityNodeInfo activeRoot() {
+        return UiTree.activeRoot(service);
+    }
+
+    private JSONObject observed() {
+        AccessibilityNodeInfo root = activeRoot();
+        String pkg = root == null ? service.lastPkg() : UiTree.text(root.getPackageName());
+        if (pkg == null || pkg.isEmpty()) {
+            pkg = service.lastPkg();
+        }
+        if (pkg == null) {
+            pkg = "";
+        }
+        JSONObject out = Json.obj();
+        Json.put(out, "pkg", pkg);
+        Json.put(out, "activity", UiTree.activity(pkg, service.activityHint(pkg)));
+        Json.put(out, "hash", root == null ? "" : UiTree.hash(root));
+        return out;
+    }
+
+    private boolean awaitChecked(String sid, String key, boolean desired, long limitMs) {
+        long deadline = System.currentTimeMillis() + limitMs;
+        for (;;) {
+            AccessibilityNodeInfo root = activeRoot();
+            AccessibilityNodeInfo node = sid != null && !sid.isEmpty()
+                    ? UiTree.findBySid(root, sid)
+                    : UiTree.resolve(root, key);
+            if (node != null && node.isChecked() == desired) {
+                return true;
+            }
+            long now = System.currentTimeMillis();
+            if (now >= deadline) {
+                return false;
+            }
+            try {
+                Thread.sleep(Math.min(50L, Math.max(1L, deadline - now)));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    private static boolean supportsAction(AccessibilityNodeInfo node, int actionId) {
+        List<AccessibilityNodeInfo.AccessibilityAction> list;
+        try {
+            list = node.getActionList();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (list == null) {
+            return false;
+        }
+        for (int i = 0; i < list.size(); i++) {
+            AccessibilityNodeInfo.AccessibilityAction action = list.get(i);
+            if (action != null && action.getId() == actionId) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean verifyConditions(JSONObject verify) {
+        long timeoutMs = clampMillis(verify, "timeoutMs", 3000L, 0L, 55000L);
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        String goneKey = Json.optString(verify, "goneKey");
+        String appearText = Json.optString(verify, "appearText");
+        String pkg = Json.optString(verify, "pkg");
+        for (;;) {
+            if (verifySatisfied(goneKey, appearText, pkg)) {
+                return true;
+            }
+            long now = System.currentTimeMillis();
+            if (now >= deadline) {
+                return false;
+            }
+            try {
+                Thread.sleep(Math.min(120L, Math.max(1L, deadline - now)));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+    }
+
+    private boolean verifySatisfied(String goneKey, String appearText, String pkg) {
+        AccessibilityNodeInfo root = activeRoot();
+        if (goneKey != null && !goneKey.isEmpty()) {
+            if (root != null && UiTree.resolve(root, goneKey) != null) {
+                return false;
+            }
+        }
+        if (appearText != null && !appearText.isEmpty()) {
+            if (root == null || !UiTree.containsText(root, appearText)) {
+                return false;
+            }
+        }
+        if (pkg != null && !pkg.isEmpty()) {
+            String active = root == null ? service.lastPkg() : UiTree.text(root.getPackageName());
+            if (active == null || active.isEmpty()) {
+                active = service.lastPkg();
+            }
+            if (!pkg.equals(active)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static long clampMillis(JSONObject a, String name, long fallback, long min, long max) {
+        Double value = Json.optDouble(a, name);
+        long ms = value == null ? fallback : Math.round(value.doubleValue());
+        if (ms < min) {
+            ms = min;
+        }
+        if (ms > max) {
+            ms = max;
+        }
+        return ms;
     }
 
     private boolean gestureTap(float x, float y, long duration) {

@@ -19,12 +19,15 @@ import { DEFAULT_URL, configPath, loadConfig, saveConfig } from "./config.ts";
 import { runDoctor } from "./doctor.ts";
 import {
   OpError,
+  act,
   appsFromValue,
   checkResult,
   clickKey,
   clickSelector,
   clickXY,
   dumpTree,
+  findBySid,
+  idle,
   launchApp,
   pressKey,
   screenshot,
@@ -32,13 +35,14 @@ import {
   swipe,
   typeText,
   waitForSelector,
+  windows,
   type ClickedResult,
 } from "./ops.ts";
 import { diffTrees, nodeLabel, renderFlat, renderTree } from "./render.ts";
 import { SCHEMA } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
 import { AxSelect, parseSelectorInput, type SelectorEntry } from "./select.ts";
-import type { Clicked, KeyName, Selector } from "./types.ts";
+import type { ActAction, ActArgs, ActResult, ActVerify, Clicked, KeyName, ScrollDirection, Selector, TreeInfo } from "./types.ts";
 
 const USAGE = `ax — control an Android app through the axbridge accessibility service
 
@@ -56,6 +60,9 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax type [selector flags] [--key K] --text S [--clear] [--json]
   ax swipe X1 Y1 X2 Y2 [--ms 300] [--json]
   ax key <name> [--json]
+  ax idle [--timeout 2000] [--quiet 300] [--json]
+  ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
+  ax windows [--json]
   ax shot [-o file.png] [--json]
   ax watch [--interval 400] [--json] [--count N]
   ax run <file.js> [-- args...]
@@ -74,6 +81,9 @@ Positional shorthand when no selector flags:
   #id  ~desc  .cls  *textContains  ==text  plainText
 
 Key names: back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown
+Act actions (exactly one): --click --long --scroll <forward|backward|left|right> --check --uncheck
+  --ime-enter --paste --copy --cut --focus
+Act verify flags: --verify-gone[=<key>] --verify-text S --verify-pkg P [--timeout 3000] [--idem K]
 Exit codes: 0 ok, 1 device/op error, 2 usage, 3 bridge unreachable/service off, 4 timeout, 5 assertion failed`;
 
 const KEY_NAMES: Readonly<Record<string, KeyName>> = {
@@ -410,6 +420,231 @@ async function cmdKey(rest: string[]): Promise<number> {
   return 0;
 }
 
+/** Splits `--verify-gone` / `--verify-gone=<key>` out of argv before normal parsing.
+ * Only the equals form carries a key; a bare flag never consumes the next token. */
+function splitVerifyGone(rest: string[]): { rest: string[]; gone: boolean; goneKey?: string } {
+  const kept: string[] = [];
+  let gone = false;
+  let goneKey: string | undefined;
+  for (const token of rest) {
+    if (token === "--verify-gone") {
+      gone = true;
+      continue;
+    }
+    if (token.startsWith("--verify-gone=")) {
+      gone = true;
+      goneKey = token.slice("--verify-gone=".length);
+      continue;
+    }
+    kept.push(token);
+  }
+  return { rest: kept, gone, goneKey };
+}
+
+function treeHasNode(tree: TreeInfo, key: string, sid: string): boolean {
+  const stack = [tree.root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if ((key !== "" && node.key === key) || (sid !== "" && node.sid === sid)) return true;
+    for (const child of node.children) stack.push(child);
+  }
+  return false;
+}
+
+const SCROLL_DIRECTIONS: Readonly<Record<string, ScrollDirection>> = {
+  forward: "forward",
+  backward: "backward",
+  left: "left",
+  right: "right",
+};
+
+async function cmdIdle(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["timeout", "quiet", "json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("idle takes no arguments");
+  const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 2000) ?? 2000, 58000);
+  const quietMs = numberFlag(parsed.flags, "quiet", 300) ?? 300;
+  if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
+  if (quietMs < 0) throw new UsageError("--quiet must be non-negative");
+  const result = await idle(clientFromEnv(), { timeoutMs, quietMs });
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify(result) + "\n");
+  } else {
+    log(`${result.stable ? "stable" : "unstable"} (hash ${result.hash}, ${result.waitedMs}ms)`);
+  }
+  return result.stable ? 0 : 4;
+}
+
+async function cmdWindows(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("windows takes no arguments");
+  const result = await windows(clientFromEnv());
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify(result) + "\n");
+  } else {
+    for (const window of result.windows) {
+      log(`${window.id} ${window.typeName} ${window.active ? "active" : "-"} ${window.pkg || "-"} ${window.title || "-"}`);
+    }
+  }
+  return 0;
+}
+
+async function cmdAct(rest: string[]): Promise<number> {
+  const pre = splitVerifyGone(rest);
+  const parsed = splitArgv(pre.rest);
+  const { selector, flags } = resolveSelector(parsed, [
+    "click",
+    "long",
+    "scroll",
+    "check",
+    "uncheck",
+    "ime-enter",
+    "paste",
+    "copy",
+    "cut",
+    "focus",
+    "key",
+    "sid",
+    "verify-text",
+    "verify-pkg",
+    "timeout",
+    "idem",
+    "json",
+  ]);
+  const json = hasFlag(flags, "json");
+  const key = flagValue(flags, "key");
+  const sid = flagValue(flags, "sid");
+  const idem = flagValue(flags, "idem");
+  const verifyText = flagValue(flags, "verify-text");
+  const verifyPkg = flagValue(flags, "verify-pkg");
+  const verifyTimeout = Math.min(numberFlag(flags, "timeout", 3000) ?? 3000, 55000);
+  if (verifyTimeout < 0) throw new UsageError("--timeout must be non-negative");
+
+  const picked: ActAction[] = [];
+  let checked: boolean | undefined;
+  if (hasFlag(flags, "click")) picked.push("click");
+  if (hasFlag(flags, "long")) picked.push("longClick");
+  if (hasFlag(flags, "check")) {
+    picked.push("check");
+    checked = true;
+  }
+  if (hasFlag(flags, "uncheck")) {
+    picked.push("check");
+    checked = false;
+  }
+  if (hasFlag(flags, "ime-enter")) picked.push("imeEnter");
+  if (hasFlag(flags, "paste")) picked.push("paste");
+  if (hasFlag(flags, "copy")) picked.push("copy");
+  if (hasFlag(flags, "cut")) picked.push("cut");
+  if (hasFlag(flags, "focus")) picked.push("focus");
+
+  let direction: ScrollDirection | undefined;
+  const scrollRaw = flagValue(flags, "scroll");
+  if (scrollRaw !== undefined) {
+    const mapped = SCROLL_DIRECTIONS[scrollRaw];
+    if (!mapped) throw new UsageError("--scroll expects forward, backward, left, or right");
+    direction = mapped;
+    picked.push("scroll");
+  }
+
+  if (picked.length === 0) throw new UsageError("act needs an action flag (--click, --scroll, ...)");
+  if (picked.length > 1) throw new UsageError("act needs exactly one action flag");
+  const action = picked[0];
+  if (action === undefined) throw new UsageError("act needs an action flag (--click, --scroll, ...)");
+  if (key !== undefined && sid !== undefined) throw new UsageError("use either --key or --sid");
+
+  const client = clientFromEnv();
+  const args: ActArgs = { action };
+  if (key !== undefined || sid !== undefined) {
+    if (selector.length > 0) throw new UsageError("use either a selector or --key/--sid");
+    if (key !== undefined) args.key = key;
+    if (sid !== undefined) args.sid = sid;
+  } else if (selector.length > 0) {
+    const tree = await dumpTree(client);
+    const entry = AxSelect.first(tree.root, selector);
+    if (!entry) throw new OpError("not_found", "no matching node");
+    args.key = entry.node.key;
+    args.expect = {
+      text: entry.node.text,
+      id: entry.node.id,
+      cls: entry.node.cls,
+      bounds: entry.node.bounds,
+    };
+  } else {
+    throw new UsageError("act needs a selector, --key, or --sid");
+  }
+  if (direction !== undefined) args.direction = direction;
+  if (checked !== undefined) args.checked = checked;
+  if (idem !== undefined) args.idempotencyKey = idem;
+
+  const verify: ActVerify = {};
+  let verifyRequested = false;
+  if (pre.gone) {
+    verifyRequested = true;
+    const goneKey = pre.goneKey ?? args.key;
+    if (goneKey !== undefined && goneKey !== "") verify.goneKey = goneKey;
+  }
+  if (verifyText !== undefined) {
+    verify.appearText = verifyText;
+    verifyRequested = true;
+  }
+  if (verifyPkg !== undefined) {
+    verify.pkg = verifyPkg;
+    verifyRequested = true;
+  }
+  if (verifyRequested) verify.timeoutMs = verifyTimeout;
+  if (verifyRequested) args.verify = verify;
+
+  const result: ActResult = await act(client, args);
+  let verified = result.verified;
+  // --sid + bare --verify-gone: the acted key is only known after acting, and
+  // key paths are not identity, so check that the acted sid left the tree.
+  // This is an additional condition, never a replacement for the device verdict.
+  if (pre.gone && verify.goneKey === undefined) {
+    const deadline = Date.now() + verifyTimeout;
+    let sidGone = false;
+    for (;;) {
+      const tree = await dumpTree(client);
+      const present =
+        result.acted.sid !== ""
+          ? findBySid(tree, result.acted.sid) !== null
+          : treeHasNode(tree, result.acted.key, "");
+      if (!present) {
+        sidGone = true;
+        break;
+      }
+      if (Date.now() >= deadline) {
+        sidGone = false;
+        break;
+      }
+      await sleep(120);
+    }
+    verified = result.verified && sidGone;
+  }
+
+  if (json) {
+    out(
+      JSON.stringify({
+        ok: true,
+        action: result.acted.action,
+        key: result.acted.key,
+        sid: result.acted.sid,
+        text: result.acted.text,
+        verified,
+        deduped: result.deduped === true,
+        observed: result.observed,
+        ms: result.ms,
+        acted: result.acted,
+      }) + "\n",
+    );
+  } else {
+    log(`acted ${result.acted.action} ${result.acted.key || result.acted.sid} ${JSON.stringify(result.acted.text)} verified=${verified}`);
+  }
+  return 0;
+}
+
 async function cmdShot(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["o", "output", "json"]);
@@ -621,6 +856,12 @@ async function main(argv: string[]): Promise<number> {
       return cmdSwipe(rest);
     case "key":
       return cmdKey(rest);
+    case "idle":
+      return cmdIdle(rest);
+    case "act":
+      return cmdAct(rest);
+    case "windows":
+      return cmdWindows(rest);
     case "shot":
       return cmdShot(rest);
     case "watch":

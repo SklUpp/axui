@@ -43,6 +43,9 @@ final class ApiServer {
             Executors.defaultThreadFactory(),
             new ThreadPoolExecutor.AbortPolicy());
     private final ExecutorService ops = Executors.newSingleThreadExecutor();
+    // idle waits for the screen to settle; it must not queue behind (or block)
+    // mutating ops on the shared executor.
+    private final ExecutorService idleOps = Executors.newSingleThreadExecutor();
 
     private volatile ServerSocket socket;
     private volatile boolean running;
@@ -84,6 +87,7 @@ final class ApiServer {
         }
         io.shutdownNow();
         ops.shutdownNow();
+        idleOps.shutdownNow();
     }
 
     private void acceptLoop() {
@@ -252,8 +256,10 @@ final class ApiServer {
         }
         String rawVisible = exchange.query("visibleOnly");
         boolean visibleOnly = rawVisible == null || !"false".equalsIgnoreCase(rawVisible);
+        String rawActions = exchange.query("includeActions");
+        boolean includeActions = rawActions != null && "true".equalsIgnoreCase(rawActions);
 
-        JSONObject value = actions.tree(depth, visibleOnly);
+        JSONObject value = actions.tree(depth, visibleOnly, includeActions);
         JSONObject out = Json.obj();
         if (value == null) {
             Json.put(out, "ok", false);
@@ -309,7 +315,8 @@ final class ApiServer {
             timeout = MAX_TIMEOUT_MS;
         }
 
-        Future<Actions.Result> future = ops.submit(new Callable<Actions.Result>() {
+        ExecutorService executor = "idle".equals(op) ? idleOps : ops;
+        Future<Actions.Result> future = executor.submit(new Callable<Actions.Result>() {
             @Override
             public Actions.Result call() {
                 return actions.execute(op, finalArgs);

@@ -27,6 +27,16 @@ Each node has `key`, `cls`, `text`, `desc`, `label`, `bounds`, and state flags. 
 container reports the most useful child label. `truncated` means the map hit the
 `--max` cap (default 80); raise `--max` or narrow with `ax find`.
 
+Nodes also carry a stable `sid` (identity hash) and `focused`; `ax tree --json` exposes a root `hash`
+over the full tree (including invisible subtrees and focus/geometry), so it can change without a new
+screen. `ax act --sid S` survives tree shifts that invalidate `key`.
+
+Prefer `ax act --click --key 0.3 --verify-pkg com.example.app`: it performs the action and waits for
+the expected package/text to appear, so a single call proves the transition. Add `--verify-text S` or
+`--verify-gone` when the package stays the same. `ax act` also takes `--sid`, `--scroll`, `--check`,
+`--ime-enter`, `--paste`, `--copy`, `--cut`, `--focus`, and `--idem K` for safe retries. When the screen
+may still be animating, call `ax idle --json` first and wait for `stable:true`.
+
 Prefer `--key` for actions. A key is only valid for the tree it came from, so when the
 screen changes, dump a fresh map. For multi-step work, one `ax run` script or one
 `ax flow` file is more reliable than several process invocations.

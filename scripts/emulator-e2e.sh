@@ -61,6 +61,18 @@ echo "$TREE" | jq -e '.pkg == "dev.axui.bridge"' >/dev/null || fail "tree pkg: $
 echo "$TREE" | jq -e '[.root | recurse(.children[]?)] | length > 5' >/dev/null || fail "tree too small"
 ok "tree"
 
+echo "== idle + act with verification + windows"
+ax idle --json --timeout 5000 | jq -e '.stable == true' >/dev/null || fail "idle did not report stable"
+ax act --json --text "Open accessibility settings" --click --verify-pkg com.android.settings \
+  >"$WORK/act.out" 2>"$WORK/act.err" || fail "act click failed: $(cat "$WORK/act.err")"
+jq -e '.ok == true and .verified == true and .action == "click"' "$WORK/act.out" >/dev/null \
+  || fail "act json: $(cat "$WORK/act.out")"
+ax key back >/dev/null || fail "key back after act failed"
+sleep 1
+ax launch "$PKG" >/dev/null || fail "relaunch after act failed"
+ax windows --json | jq -e '.activeId' >/dev/null || fail "windows missing activeId"
+ok "idle/act/windows"
+
 echo "== setText on the self-test input"
 ax type --desc selftest-input --text hello >/dev/null || fail "type failed"
 ax find --desc selftest-input --json | jq -e '.[0].text == "hello"' >/dev/null \
@@ -139,7 +151,7 @@ ax tree --json --brief | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | leng
 ok "wait/brief"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 21' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 24' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"

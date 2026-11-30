@@ -134,7 +134,23 @@ check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.
 
 const schema = await cli(["schema"]);
 const schemaDoc = json<{ commands: unknown[] }>(schema.out);
-check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 21, `code=${schema.code}`);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 24, `code=${schema.code}`);
+
+const idle = await cli(["idle", "--json", "--timeout", "1000", "--quiet", "100"]);
+const idleDoc = json<{ stable: boolean; hash: string }>(idle.out);
+check(
+  "idle json",
+  idle.code === 0 && idleDoc?.stable === true && (idleDoc?.hash.length ?? 0) === 16,
+  `code=${idle.code}`,
+);
+
+const windows = await cli(["windows", "--json"]);
+const windowsDoc = json<{ activeId: number; windows: unknown[] }>(windows.out);
+check(
+  "windows json",
+  windows.code === 0 && (windowsDoc?.windows.length ?? 0) > 0,
+  `code=${windows.code}`,
+);
 
 const mcp = Bun.spawn(["bun", "src/cli.ts", "mcp"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 const mcpText = new Response(mcp.stdout).text();

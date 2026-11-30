@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildTree, createFakeState, PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { buildTree, byKey, createFakeState, PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 import { SCHEMA } from "../src/schema.ts";
 import { buildScreen, renderScreen } from "../src/screen.ts";
 import type { TreeInfo, UiNode } from "../src/types.ts";
@@ -42,6 +42,18 @@ function jsonDoc(raw: string): Record<string, unknown> {
   return obj(JSON.parse(trimmed));
 }
 
+function findNode(node: unknown, field: "text" | "id" | "key", value: string): Record<string, unknown> | null {
+  if (!node || typeof node !== "object") return null;
+  const rec = node as Record<string, unknown>;
+  if (rec[field] === value) return rec;
+  const children = Array.isArray(rec.children) ? rec.children : [];
+  for (const child of children) {
+    const found = findNode(child, field, value);
+    if (found) return found;
+  }
+  return null;
+}
+
 async function runCli(args: string[], env: Record<string, string | undefined>): Promise<CliResult> {
   const proc = Bun.spawn([process.execPath, CLI, ...args], { env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([
@@ -59,6 +71,7 @@ function makeNode(partial: Partial<UiNode> & { cls: string }): UiNode {
     key: "",
     idx: 0,
     depth: 0,
+    sid: "",
     cls: partial.cls,
     id: "",
     text: "",
@@ -75,11 +88,12 @@ function makeNode(partial: Partial<UiNode> & { cls: string }): UiNode {
     enabled: true,
     visible: true,
     children: [],
+    focused: false,
     ...partial,
   };
 }
 
-async function bridge(opts: { malformedClick?: boolean } = {}): Promise<FakeBridge> {
+async function bridge(opts: { malformedClick?: boolean; version?: string; legacyOps?: boolean } = {}): Promise<FakeBridge> {
   const fake = startFakeBridge(opts);
   bridges.push(fake);
   // The fake bridge binds a real loopback socket; only the OS can report when
@@ -141,6 +155,7 @@ describe("screen map", () => {
       screen: { width: 1080, height: 2400 },
       rotation: 0,
       ts: 1,
+      hash: "",
       root,
     };
     const screen = buildScreen(tree);
@@ -231,15 +246,17 @@ describe("schema", () => {
     expect(doc.version).toBe("0.1.0");
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
-    expect(names).toHaveLength(21);
-    expect(new Set(names).size).toBe(21);
+    expect(names).toHaveLength(24);
+    expect(new Set(names).size).toBe(24);
     expect([...names].sort()).toEqual(
       [
+        "act",
         "apps",
         "click",
         "doctor",
         "find",
         "flow",
+        "idle",
         "init",
         "key",
         "launch",
@@ -256,6 +273,7 @@ describe("schema", () => {
         "type",
         "wait",
         "watch",
+        "windows",
       ].sort(),
     );
 
@@ -406,5 +424,241 @@ describe("mutating commands --json", () => {
     expect(pressed.code).toBe(0);
     expect(pressed.stderr).toBe("");
     expect(jsonDoc(pressed.stdout)).toEqual({ ok: true, action: "key", name: "home" });
+  });
+});
+
+describe("protocol v3 tree fields", () => {
+  test("tree exposes hash and per-node sid/focused", async () => {
+    const fake = await bridge();
+    const result = await runCli(["tree", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const tree = jsonDoc(result.stdout);
+    expect(typeof tree.hash).toBe("string");
+    expect(String(tree.hash)).toHaveLength(16);
+    const root = obj(tree.root);
+    expect(typeof root.sid).toBe("string");
+    expect(String(root.sid)).toHaveLength(12);
+    expect(root.focused).toBe(false);
+    const login = findNode(root, "text", "Login");
+    expect(login).not.toBeNull();
+    expect(String(login?.sid)).toHaveLength(12);
+  });
+
+  test("byKey uses original child idx when hidden siblings are pruned", () => {
+    const root = makeNode({ key: "0", cls: "android.widget.FrameLayout" });
+    const visible = makeNode({ key: "0.1", idx: 1, cls: "android.widget.TextView", text: "Visible" });
+    root.children = [visible];
+    expect(byKey(root, "0.1")?.text).toBe("Visible");
+    expect(byKey(root, "0.0")).toBeNull();
+  });
+
+});
+
+describe("idle", () => {
+  test("reports a stable hash as one JSON document", async () => {
+    const fake = await bridge();
+    const result = await runCli(["idle", "--json", "--timeout", "1000", "--quiet", "100"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const doc = jsonDoc(result.stdout);
+    expect(doc.stable).toBe(true);
+    expect(String(doc.hash)).toHaveLength(16);
+    expect(doc.waitedMs).toBe(100);
+  });
+
+  test("unstable times out with exit 4 and human text on stderr", async () => {
+    const fake = await bridge();
+    fake.state.idleStable = false;
+    const human = await runCli(["idle", "--timeout", "200", "--quiet", "50"], envFor(fake));
+    expect(human.code).toBe(4);
+    expect(human.stdout).toBe("");
+    expect(human.stderr).toContain("unstable");
+
+    const machine = await runCli(["idle", "--json", "--timeout", "200", "--quiet", "50"], envFor(fake));
+    expect(machine.code).toBe(4);
+    expect(jsonDoc(machine.stdout).stable).toBe(false);
+  });
+});
+
+describe("act", () => {
+  test("click by selector resolves to a keyed action and verifies text", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["type", "#username", "--text", "bob"], env);
+    const result = await runCli(
+      ["act", "--text", "Login", "--click", "--json", "--verify-text", "Welcome, bob"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(true);
+    expect(doc.action).toBe("click");
+    expect(doc.key).toBe("0.3");
+    expect(String(doc.sid)).toHaveLength(12);
+    expect(doc.verified).toBe(true);
+    expect(doc.deduped).toBe(false);
+    expect(obj(doc.acted).text).toBe("Login");
+    expect(obj(doc.observed).pkg).toBe(PKG);
+  });
+
+  test("click by sid acts on the stable node id", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["type", "#username", "--text", "ann"], env);
+    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    const login = findNode(tree.root, "text", "Login");
+    const sid = String(login?.sid ?? "");
+    expect(sid).toHaveLength(12);
+
+    const result = await runCli(["act", "--sid", sid, "--click", "--json", "--verify-text", "Welcome, ann"], env);
+    expect(result.code).toBe(0);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.verified).toBe(true);
+    expect(obj(doc.acted).sid).toBe(sid);
+    expect(JSON.stringify(jsonDoc((await runCli(["tree", "--json"], env)).stdout)).includes("Welcome")).toBe(true);
+  });
+
+  test("check toggles state and is idempotent when already checked", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["launch", SETTINGS], env);
+    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    const toggle = findNode(tree.root, "id", "wifi-switch");
+    const sid = String(toggle?.sid ?? "");
+    expect(sid).toHaveLength(12);
+
+    const on = await runCli(["act", "--sid", sid, "--check", "--json"], env);
+    expect(on.code).toBe(0);
+    expect(jsonDoc(on.stdout).verified).toBe(true);
+    expect(fake.state.checks["wifi-switch"]).toBe(true);
+    expect(fake.state.actionCount).toBe(1);
+
+    const again = await runCli(["act", "--sid", sid, "--check", "--json"], env);
+    expect(again.code).toBe(0);
+    expect(fake.state.checks["wifi-switch"]).toBe(true);
+    expect(fake.state.actionCount).toBe(1);
+
+    const off = await runCli(["act", "--sid", sid, "--uncheck", "--json"], env);
+    expect(off.code).toBe(0);
+    expect(fake.state.checks["wifi-switch"]).toBe(false);
+    expect(fake.state.actionCount).toBe(2);
+  });
+
+  test("idempotency key replays the result without acting twice", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const first = await runCli(["act", "--key", "0.3", "--click", "--idem", "once", "--json"], env);
+    expect(first.code).toBe(0);
+    expect(jsonDoc(first.stdout).deduped).toBe(false);
+    expect(fake.state.actionCount).toBe(1);
+
+    const second = await runCli(["act", "--key", "0.3", "--click", "--idem", "once", "--json"], env);
+    expect(second.code).toBe(0);
+    expect(jsonDoc(second.stdout).deduped).toBe(true);
+    expect(fake.state.actionCount).toBe(1);
+  });
+
+  test("unknown key keeps the JSON error document and exit 1", async () => {
+    const fake = await bridge();
+    const result = await runCli(["act", "--key", "9.9", "--click", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(false);
+    expect(doc.code).toBe("stale_key");
+    expect(typeof doc.error).toBe("string");
+    expect(result.stderr).toContain("stale_key");
+  });
+
+  test("bare --verify-gone proves the acted node left the tree", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["type", "#username", "--text", "bob"], env);
+    const result = await runCli(["act", "--text", "Login", "--click", "--json", "--verify-gone"], env);
+    expect(result.code).toBe(0);
+    expect(jsonDoc(result.stdout).verified).toBe(true);
+  });
+
+  test("sid + bare --verify-gone checks node identity client-side", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["type", "#username", "--text", "bob"], env);
+    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    const sid = String(findNode(tree.root, "text", "Login")?.sid ?? "");
+    const result = await runCli(
+      ["act", "--sid", sid, "--click", "--json", "--verify-gone", "--timeout", "500"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    expect(jsonDoc(result.stdout).verified).toBe(true);
+  });
+
+  test("rejects multiple action flags with a usage error", async () => {
+    const fake = await bridge();
+    const result = await runCli(["act", "--key", "0.3", "--click", "--check"], envFor(fake));
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("exactly one action flag");
+  });
+});
+
+describe("windows", () => {
+  test("lists the active window as JSON and human text", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const human = await runCli(["windows"], env);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toBe("");
+    expect(human.stderr).toContain("application");
+
+    const machine = await runCli(["windows", "--json"], env);
+    expect(machine.code).toBe(0);
+    expect(machine.stderr).toBe("");
+    const doc = jsonDoc(machine.stdout);
+    expect(doc.activeId).toBe(1);
+    const windows = list(doc.windows).map(obj);
+    expect(windows).toHaveLength(1);
+    expect(windows[0]?.pkg).toBe(PKG);
+    expect(windows[0]?.typeName).toBe("application");
+    expect(windows[0]?.active).toBe(true);
+  });
+});
+
+describe("protocol version gates", () => {
+  test("doctor fails on a pre-v3 bridge and names the missing ops", async () => {
+    const fake = await bridge({ version: "0.1.0" });
+    const result = await runCli(["doctor"], envFor(fake));
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("missing protocol v3 ops");
+    expect(result.stderr).toContain("idle, act, windows");
+  });
+
+  test("idle against a pre-v3 bridge reports unsupported", async () => {
+    const fake = await bridge({ legacyOps: true });
+    const result = await runCli(["idle", "--json", "--timeout", "500"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(false);
+    expect(doc.code).toBe("unsupported");
+    expect(result.stderr).toContain("needs axbridge >= 0.2.0");
+  });
+});
+
+describe("act edge cases", () => {
+  test("bare --verify-gone does not swallow the next --scroll value", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "--key", "0.4", "--scroll", "--verify-gone", "forward", "--json", "--timeout", "100"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    expect(jsonDoc(result.stdout).action).toBe("scroll");
+  });
+
+  test("active window follows the launched package", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["launch", SETTINGS], env);
+    const doc = jsonDoc((await runCli(["windows", "--json"], env)).stdout);
+    expect(obj(list(doc.windows)[0]).pkg).toBe(SETTINGS);
   });
 });

@@ -48,6 +48,12 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   max: true,
   var: true,
   scale: true,
+  scroll: true,
+  "verify-text": true,
+  "verify-pkg": true,
+  idem: true,
+  sid: true,
+  quiet: true,
 };
 
 const SHORT_FLAGS: Readonly<Record<string, true>> = { o: true, h: true };

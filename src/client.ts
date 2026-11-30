@@ -29,12 +29,18 @@ export class BridgeClient {
     return this.cfg.url;
   }
 
-  async call<O extends OpName>(op: O, args?: OpArgs[O], timeoutMs = 15000): Promise<CommandResult> {
+  async call<O extends OpName>(
+    op: O,
+    args?: OpArgs[O],
+    timeoutMs = 15000,
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<CommandResult> {
     const started = Date.now();
     const res = await this.request(
       "/cmd",
       { method: "POST", body: JSON.stringify({ op, args: args ?? {}, timeoutMs }) },
       timeoutMs + 2000,
+      opts.signal,
     );
     const body = await this.readJson(res);
     if (res.status === 401) {
@@ -84,23 +90,38 @@ export class BridgeClient {
     return { events, next };
   }
 
-  private async request(path: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+  private async request(
+    path: string,
+    init: RequestInit,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<Response> {
     const headers = new Headers(init.headers);
     headers.set("x-ax-token", this.cfg.token);
     if (init.body !== undefined) headers.set("content-type", "application/json");
+
+    if (signal?.aborted) throw new BridgeError("cancelled", "cancelled", 0);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onAbort = (): void => controller.abort();
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       return await fetch(this.cfg.url + path, {
         ...init,
         headers,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: controller.signal,
       });
     } catch (err) {
+      if (signal?.aborted) throw new BridgeError("cancelled", "cancelled", 0);
       const message = err instanceof Error ? err.message : String(err);
       throw new BridgeError(
         `cannot reach axbridge at ${this.cfg.url} (${message}). Is the app running and the accessibility service enabled?`,
         "unreachable",
         0,
       );
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
     }
   }
 

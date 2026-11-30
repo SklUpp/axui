@@ -6,6 +6,7 @@ export interface UiNode {
   key: string; // dot-joined child indexes from root, e.g. "0.2.1"
   idx: number; // indexInParent
   depth: number;
+  sid: string; // stable 12-hex node id derived from identity fields
   cls: string;
   id: string;
   text: string;
@@ -21,6 +22,9 @@ export interface UiNode {
   selected: boolean;
   enabled: boolean;
   visible: boolean;
+  focused: boolean;
+  /** Present only when `tree` was asked for `includeActions`. */
+  actions?: string[];
   children: UiNode[];
 }
 
@@ -30,6 +34,8 @@ export interface TreeInfo {
   screen: { width: number; height: number };
   rotation: number;
   ts: number;
+  /** 16-hex hash of a canonical traversal; changes when the screen changes. */
+  hash: string;
   root: UiNode;
 }
 
@@ -80,7 +86,7 @@ export interface Expect {
 
 export interface OpArgs {
   ping: Record<string, never>;
-  tree: { depth?: number; visibleOnly?: boolean };
+  tree: { depth?: number; visibleOnly?: boolean; includeActions?: boolean };
   click: { key?: string; x?: number; y?: number; long?: boolean; expect?: Expect };
   setText: { key?: string; text: string; clear?: boolean };
   swipe: { x1: number; y1: number; x2: number; y2: number; ms?: number };
@@ -91,6 +97,86 @@ export interface OpArgs {
   screenshot: { scale?: number };
   clipboard: { get?: boolean; set?: string };
   apps: Record<string, never>;
+  idle: { timeoutMs?: number; quietMs?: number };
+  act: ActArgs;
+  windows: Record<string, never>;
+}
+
+export type ActAction =
+  | "click"
+  | "longClick"
+  | "scroll"
+  | "check"
+  | "imeEnter"
+  | "paste"
+  | "copy"
+  | "cut"
+  | "focus";
+
+export type ScrollDirection = "forward" | "backward" | "left" | "right";
+
+/** All provided conditions must hold. */
+export interface ActVerify {
+  goneKey?: string;
+  appearText?: string;
+  pkg?: string;
+  timeoutMs?: number;
+}
+
+export interface ActArgs {
+  key?: string;
+  sid?: string;
+  expect?: Expect;
+  action: ActAction;
+  direction?: ScrollDirection;
+  checked?: boolean;
+  verify?: ActVerify;
+  idempotencyKey?: string;
+}
+
+export interface Acted {
+  key: string;
+  sid: string;
+  action: string;
+  text: string;
+  bounds: Bounds;
+  byCoord: boolean;
+}
+
+export interface Observed {
+  pkg: string;
+  activity: string;
+  hash: string;
+}
+
+export interface ActResult {
+  acted: Acted;
+  verified: boolean;
+  deduped?: boolean;
+  observed: Observed;
+  ms: number;
+}
+
+export interface IdleResult {
+  stable: boolean;
+  hash: string;
+  waitedMs: number;
+}
+
+export interface WindowInfo {
+  id: number;
+  type: number;
+  typeName: string;
+  active: boolean;
+  focused: boolean;
+  pkg: string;
+  title: string;
+  bounds: Bounds;
+}
+
+export interface WindowsResult {
+  activeId: number;
+  windows: WindowInfo[];
 }
 
 export type OpName = keyof OpArgs;

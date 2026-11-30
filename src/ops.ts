@@ -3,7 +3,22 @@
 // caller's job so `--json` stays pure.
 import { BridgeClient } from "./client.ts";
 import { AxSelect, treeFromValue } from "./select.ts";
-import type { AppInfo, Bounds, Clicked, Expect, KeyName, Selector, TreeInfo, UiNode } from "./types.ts";
+import type {
+  ActArgs,
+  ActResult,
+  AppInfo,
+  Bounds,
+  Clicked,
+  Expect,
+  IdleResult,
+  KeyName,
+  ScrollDirection,
+  Selector,
+  TreeInfo,
+  UiNode,
+  WindowInfo,
+  WindowsResult,
+} from "./types.ts";
 
 export class OpError extends Error {
   constructor(
@@ -23,6 +38,14 @@ export function sleep(ms: number): Promise<void> {
 
 export function checkResult(res: { ok: boolean; code?: string; error?: string }): void {
   if (!res.ok) throw new OpError(res.code ?? "device_error", res.error ?? "operation failed");
+}
+
+/** Maps an old bridge's "unknown op" reply to an actionable unsupported error. */
+function checkV3Result(res: { ok: boolean; code?: string; error?: string }, op: string): void {
+  if (!res.ok && res.code === "bad_request" && (res.error ?? "").toLowerCase().includes("unknown op")) {
+    throw new OpError("unsupported", `${op} needs axbridge >= 0.2.0 (protocol v3); reinstall the APK`);
+  }
+  checkResult(res);
 }
 
 function expectOf(node: UiNode): Expect {
@@ -70,7 +93,7 @@ export function appsFromValue(value: unknown): AppInfo[] {
 
 export async function dumpTree(
   client: BridgeClient,
-  opts: { depth?: number; visibleOnly?: boolean } = {},
+  opts: { depth?: number; visibleOnly?: boolean; includeActions?: boolean } = {},
 ): Promise<TreeInfo> {
   const res = await client.call("tree", opts);
   checkResult(res);
@@ -321,4 +344,172 @@ export async function screenshot(client: BridgeClient): Promise<{ png: string }>
   const png = (res.value as Record<string, unknown>).png;
   if (typeof png !== "string" || png === "") throw new OpError("bad_response", "screenshot op returned no png");
   return { png };
+}
+
+// --- protocol v3: idle, act, windows --------------------------------------
+
+export interface IdleOptions {
+  timeoutMs?: number;
+  quietMs?: number;
+}
+
+/** Waits until the active screen hash and the event stream have both been quiet. */
+export async function idle(client: BridgeClient, opts: IdleOptions = {}): Promise<IdleResult> {
+  const timeoutMs = Math.min(opts.timeoutMs ?? 2000, 58000);
+  const quietMs = opts.quietMs ?? 300;
+  // The device polls for up to timeoutMs; the HTTP deadline must outlast it.
+  const res = await client.call("idle", { timeoutMs, quietMs }, timeoutMs + 2000);
+  checkV3Result(res, "idle");
+  return idleFromValue(res.value);
+}
+
+/** Performs one verified action. See docs/PROTOCOL.md §3.3. */
+export async function act(client: BridgeClient, args: ActArgs): Promise<ActResult> {
+  // Leave room for the 1 s check poll and the observed dump inside the 60 s cap.
+  const verifyTimeout = Math.min(args.verify?.timeoutMs ?? 0, 55000);
+  const res = await client.call("act", args, Math.max(15000, verifyTimeout + 5000));
+  checkV3Result(res, "act");
+  return actFromValue(res.value);
+}
+
+/** Convenience wrapper: scroll the node (or its nearest scrollable ancestor). */
+export async function scroll(
+  client: BridgeClient,
+  node: UiNode,
+  direction: ScrollDirection,
+): Promise<ActResult> {
+  return act(
+    client,
+    node.sid
+      ? { sid: node.sid, action: "scroll", direction }
+      : { key: node.key, action: "scroll", direction },
+  );
+}
+
+/** Lists accessibility windows and the active window id. */
+export async function windows(client: BridgeClient): Promise<WindowsResult> {
+  const res = await client.call("windows");
+  checkV3Result(res, "windows");
+  return windowsFromValue(res.value);
+}
+
+/** First node (pre-order) with the given stable id, or null. */
+export function findBySid(tree: TreeInfo, sid: string): UiNode | null {
+  if (!sid) return null;
+  const stack: UiNode[] = [tree.root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.sid === sid) return node;
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      const child = node.children[i];
+      if (child) stack.push(child);
+    }
+  }
+  return null;
+}
+
+function idleFromValue(value: unknown): IdleResult {
+  if (!value || typeof value !== "object") throw new OpError("bad_response", "idle op returned no value");
+  const rec = value as Record<string, unknown>;
+  const stable = rec.stable;
+  const hash = rec.hash;
+  const waitedMs = rec.waitedMs;
+  if (typeof stable !== "boolean" || typeof hash !== "string" || typeof waitedMs !== "number") {
+    throw new OpError("bad_response", "idle op returned a malformed value");
+  }
+  return { stable, hash, waitedMs };
+}
+
+function actFromValue(value: unknown): ActResult {
+  if (!value || typeof value !== "object") throw new OpError("bad_response", "act op returned no value");
+  const rec = value as Record<string, unknown>;
+  const rawActed = rec.acted;
+  const rawObserved = rec.observed;
+  if (!rawActed || typeof rawActed !== "object" || !rawObserved || typeof rawObserved !== "object") {
+    throw new OpError("bad_response", "act op returned a malformed value");
+  }
+  const acted = rawActed as Record<string, unknown>;
+  const observed = rawObserved as Record<string, unknown>;
+  const key = acted.key;
+  const sid = acted.sid;
+  const action = acted.action;
+  const text = acted.text;
+  const byCoord = acted.byCoord;
+  const bounds = boundsFromValue(acted.bounds);
+  if (
+    typeof key !== "string" ||
+    typeof sid !== "string" ||
+    typeof action !== "string" ||
+    typeof text !== "string" ||
+    typeof byCoord !== "boolean" ||
+    !bounds
+  ) {
+    throw new OpError("bad_response", "act op returned a malformed acted node");
+  }
+  const verified = rec.verified;
+  const ms = rec.ms;
+  const pkg = observed.pkg;
+  const activity = observed.activity;
+  const hash = observed.hash;
+  if (
+    typeof verified !== "boolean" ||
+    typeof ms !== "number" ||
+    typeof pkg !== "string" ||
+    typeof activity !== "string" ||
+    typeof hash !== "string"
+  ) {
+    throw new OpError("bad_response", "act op returned a malformed result");
+  }
+  const result: ActResult = {
+    acted: { key, sid, action, text, bounds, byCoord },
+    verified,
+    observed: { pkg, activity, hash },
+    ms,
+  };
+  if (rec.deduped === true) result.deduped = true;
+  return result;
+}
+
+function windowsFromValue(value: unknown): WindowsResult {
+  if (!value || typeof value !== "object") throw new OpError("bad_response", "windows op returned no value");
+  const rec = value as Record<string, unknown>;
+  const activeId = rec.activeId;
+  if (typeof activeId !== "number" || !Array.isArray(rec.windows)) {
+    throw new OpError("bad_response", "windows op returned a malformed value");
+  }
+  const windows: WindowInfo[] = [];
+  for (const item of rec.windows) {
+    if (!item || typeof item !== "object") continue;
+    const w = item as Record<string, unknown>;
+    const id = w.id;
+    const type = w.type;
+    const typeName = w.typeName;
+    const active = w.active;
+    const focused = w.focused;
+    const pkg = w.pkg;
+    const title = w.title;
+    if (
+      typeof id !== "number" ||
+      typeof type !== "number" ||
+      typeof typeName !== "string" ||
+      typeof active !== "boolean" ||
+      typeof focused !== "boolean" ||
+      typeof pkg !== "string" ||
+      typeof title !== "string"
+    ) {
+      continue;
+    }
+    windows.push({
+      id,
+      type,
+      typeName,
+      active,
+      focused,
+      pkg,
+      title,
+      bounds: boundsFromValue(w.bounds) ?? [0, 0, 0, 0],
+    });
+  }
+  return { activeId, windows };
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { assertFlags, splitArgv, UsageError } from "../src/args.ts";
-import { AxSelect, buildSelector, parseSelectorInput, shorthandSelector } from "../src/select.ts";
+import { AxSelect, buildSelector, parseSelectorInput, shorthandSelector, treeFromValue } from "../src/select.ts";
 import type { Selector, TreeInfo, UiNode } from "../src/types.ts";
 
 function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
@@ -8,6 +8,7 @@ function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): Ui
     key: p.key ?? "",
     idx: p.idx ?? 0,
     depth: p.depth ?? 0,
+    sid: p.sid ?? "",
     cls: p.cls,
     id: p.id ?? "",
     text: p.text ?? "",
@@ -23,6 +24,7 @@ function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): Ui
     selected: p.selected ?? false,
     enabled: p.enabled ?? true,
     visible: p.visible ?? true,
+    focused: p.focused ?? false,
     children,
   };
 }
@@ -44,7 +46,7 @@ function tree(): TreeInfo {
     }),
     node({ cls: "android.widget.Button", key: "0.2", text: "Login", clickable: true, bounds: [100, 760, 980, 880] }),
   ]);
-  return { pkg: "com.example.app", activity: "com.example.app/.Main", screen: { width: 1080, height: 2400 }, rotation: 0, ts: 0, root };
+  return { pkg: "com.example.app", activity: "com.example.app/.Main", screen: { width: 1080, height: 2400 }, rotation: 0, ts: 0, hash: "", root };
 }
 
 describe("selector flags", () => {
@@ -200,5 +202,42 @@ describe("AxSelect matching", () => {
     const t = tree();
     const field = AxSelect.first(t.root, shorthandSelector(["#username"]));
     expect(AxSelect.editableTarget(field!)?.key).toBe("0.1");
+  });
+});
+
+describe("tree normalization", () => {
+  test("treeFromValue fills v3 fields missing from a v2 bridge", () => {
+    const v2 = {
+      pkg: "com.example.app",
+      activity: "com.example.app/.Main",
+      screen: { width: 1, height: 1 },
+      rotation: 0,
+      ts: 0,
+      root: {
+        key: "0",
+        idx: 0,
+        depth: 0,
+        cls: "android.widget.FrameLayout",
+        id: "",
+        text: "",
+        desc: "",
+        pkg: "com.example.app",
+        bounds: [0, 0, 0, 0],
+        clickable: false,
+        longClickable: false,
+        scrollable: false,
+        editable: false,
+        checkable: false,
+        checked: false,
+        selected: false,
+        enabled: true,
+        visible: true,
+        children: [],
+      },
+    } as unknown as TreeInfo;
+    const tree = treeFromValue(v2);
+    expect(tree.hash).toBe("");
+    expect(tree.root.sid).toBe("");
+    expect(tree.root.focused).toBe(false);
   });
 });

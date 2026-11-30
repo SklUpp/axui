@@ -86,6 +86,9 @@ variables override the config file.
 | `ax type [selector flags] --text S [--clear] [--json]` | Set text on an editable node. |
 | `ax swipe X1 Y1 X2 Y2 [--ms 300] [--json]` | Swipe. |
 | `ax key <name> [--json]` | Press a key (`back`, `home`, `recents`, …). |
+| `ax idle [--timeout 2000] [--quiet 300] [--json]` | Wait until the screen hash and event stream are quiet. |
+| `ax act [selector flags \| --key K \| --sid S] <action> [verify flags] [--json]` | One verified action (`click`, `scroll`, `check`, …) with built-in post-verification. |
+| `ax windows [--json]` | List accessibility windows and the active window id. |
 | `ax shot [-o file.png] [--json]` | Screenshot (best effort). |
 | `ax watch [--interval 400] [--json] [--count N]` | Stream `ui`/`app` events. |
 | `ax run <file.js> [-- args...]` | Run a Bun script with the UI API injected. |

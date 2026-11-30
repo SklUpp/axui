@@ -7,6 +7,14 @@ export interface DoctorIo {
   line(message: string): void;
 }
 
+function versionAtLeast(version: string, major: number, minor: number): boolean {
+  const parts = version.split(".");
+  const maj = Number(parts[0]);
+  const min = Number(parts[1]);
+  if (!Number.isFinite(maj) || !Number.isFinite(min)) return false;
+  return maj > major || (maj === major && min >= minor);
+}
+
 const stderrIo: DoctorIo = {
   line(message: string): void {
     process.stderr.write(message + "\n");
@@ -37,6 +45,13 @@ export async function runDoctor(client: BridgeClient, cfg: Config, io: DoctorIo 
   try {
     const health = await client.health();
     io.line(`ok   server  ${client.url} (version ${health.version})`);
+    if (!versionAtLeast(typeof health.version === "string" ? health.version : "", 0, 2)) {
+      failures++;
+      io.line(
+        `FAIL version ${health.version || "unknown"} < 0.2.0; missing protocol v3 ops: idle, act, windows`,
+      );
+      io.line("     hint  install the current axbridge APK (protocol v3)");
+    }
     const agent = health.agent;
     if (agent && agent.connected && agent.ready) {
       io.line(`ok   service connected, active package ${agent.pkg || "(none)"} (sdk ${agent.sdk})`);

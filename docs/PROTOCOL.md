@@ -1,4 +1,4 @@
-# axbridge ⇄ ax protocol (v2, direct)
+# axbridge ⇄ ax protocol (v3, direct)
 
 Termux talks **directly** to the `axbridge` APK over loopback HTTP. No adb, no root, no third-party
 automation app, no relay daemon.
@@ -25,12 +25,12 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 | GET | `/health` | — | `Health` |
 | POST | `/cmd` | `{op, args?, timeoutMs?}` | `{ok, value?, error?, code?, ms}` |
 | GET | `/events?since=<id>&wait=25000` | — | `{events:[Event], next}` |
-| GET | `/tree?depth=&visibleOnly=` | — | `TreeInfo` (shorthand for `/cmd` `tree`) |
+| GET | `/tree?depth=&visibleOnly=&includeActions=` | — | `TreeInfo` (shorthand for `/cmd` `tree`) |
 
 `*/health`:
 
 ```json
-{"ok":true,"version":"0.1.0","uptimeMs":12345,"agent":{
+{"ok":true,"version":"0.2.0","uptimeMs":12345,"agent":{
   "connected":true,"ready":true,"pkg":"com.example.app","sdk":31,"model":"2109119DG","lastSeen":1700000000000}}
 ```
 
@@ -38,8 +38,10 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 The server runs only while the service is enabled: it is started in `onServiceConnected` and stopped in
 `onUnbind`/`onDestroy`, so a listening port implies a live accessibility bridge.
 
-`/cmd` executes synchronously on the service thread; `ms` is server-side duration. `timeoutMs` (default
-10000, max 60000) bounds the wait; on expiry `504 {"ok":false,"code":"timeout"}`.
+`/cmd` executes on a dedicated single-thread executor (so ops are serialized); `idle` runs on its own
+executor so a settling wait cannot block mutating ops. `ms` is server-side duration. `timeoutMs` (default
+10000, max 60000) bounds the wait; on expiry `504 {"ok":false,"code":"timeout"}`. Versions below 0.2.0
+do not know the `idle`/`act`/`windows` ops and answer `bad_request` `unknown op`.
 
 `/events`: ring buffer of the last 200 events. `since` is exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.
@@ -52,14 +54,27 @@ The bridge emits at most one `ui` event per 250 ms (coalesced) with
 
 ```json
 {"pkg":"com.example.app","activity":"com.example.app/.Main","screen":{"width":1080,"height":2400},
- "rotation":0,"ts":1700000000000,
- "root":{"key":"0","idx":0,"depth":0,"cls":"android.widget.FrameLayout","id":"","text":"","desc":"",
+ "rotation":0,"ts":1700000000000,"hash":"a1b2c3d4e5f60718",
+ "root":{"key":"0","idx":0,"depth":0,"sid":"a1b2c3d4e5f6","cls":"android.widget.FrameLayout","id":"","text":"","desc":"",
          "pkg":"com.example.app","bounds":[0,0,1080,2400],"clickable":false,"longClickable":false,
          "scrollable":false,"editable":false,"checkable":false,"checked":false,"selected":false,
-         "enabled":true,"visible":true,"children":[]}}
+         "enabled":true,"visible":true,"focused":false,"children":[]}}
 ```
 
 - `key` = dot-joined `idx` path from the root ("0.2.1"). Re-resolved on the device before acting.
+- `sid` = first 12 hex chars of SHA-1 over `pkg|cls|id|text|desc|left|top|right|bottom`. Stable
+  across dumps while those fields match, so an agent can act on the same node after the tree shifts.
+- `hash` (tree root) = first 16 hex chars of SHA-1 over a canonical pre-order traversal of the **full**
+  tree (invisible subtrees included, so a hidden change still moves the hash). Each node contributes
+  `key|cls|id|text|desc|left,top,right,bottom|clickable|editable|checked|enabled|visible|focused`;
+  consecutive node records are joined by exactly one `\u0001` (no leading/trailing separator). Booleans
+  are `true`/`false`; absent strings are empty. Equal hash ⇒ the same structure, text, geometry, enabled
+  and focus state.
+- `focused` = `AccessibilityNodeInfo.isFocused()`.
+- With `tree {includeActions:true}` every node also carries `actions: string[]` mapped from
+  `getActionList()` (`click, longClick, scrollForward, scrollBackward, scrollLeft, scrollRight,
+  setText, select, copy, cut, paste, focus, imeEnter, expand, collapse, check`); unknown actions are omitted.
+  Not sent by default.
 - `text`, `desc`, `id` are never null; absent → `""`.
 - `visible` = `isVisibleToUser()`; with `visibleOnly=true` (default) pruned subtrees are removed from the
   payload entirely.
@@ -106,6 +121,9 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `screenshot` | `{scale?}` | `{png, width, height}` (best effort, needs API 30+ and service capability) |
 | `clipboard` | `{get?, set?}` | `{text}` |
 | `apps` | `{}` | `{apps:[{pkg, label}]}` |
+| `idle` | `{timeoutMs?, quietMs?}` | `{stable, hash, waitedMs}` |
+| `act` | see §4.1 | `{acted, verified, deduped?, observed, ms}` |
+| `windows` | `{}` | `{activeId, windows:[WindowInfo]}` |
 
 `key` names: `back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown`.
 
@@ -119,7 +137,47 @@ package equals `pkg`. Unknown/not-launchable package → `code:"not_found"`.
 `setText` uses `ACTION_SET_TEXT` on the target (or focused) editable; `clear:true` sends an empty value first.
 Non-editable target → `code:"not_found"`.
 
+### 4.1 `idle`, `act`, `windows` (v3)
+
+`idle {timeoutMs?, quietMs?}` (defaults 2000/300) polls the active-root `hash` every 80 ms and returns
+`{stable:true, hash, waitedMs}` as soon as the hash has been unchanged for `quietMs` **and** no
+accessibility event arrived for `quietMs`. On timeout it returns `{stable:false, hash, waitedMs}`; it is
+not an error. The caller's HTTP deadline must exceed `timeoutMs + 2000`.
+
+`act`:
+```json
+{"key?":"0.3","sid?":"a1b2c3d4e5f6","expect?":{...},
+ "action":"click|longClick|scroll|check|imeEnter|paste|copy|cut|focus",
+ "direction?":"forward|backward|left|right","checked?":true,
+ "verify?":{"goneKey?":"0.3","appearText?":"Welcome","pkg?":"com.example.app","timeoutMs?":3000},
+ "idempotencyKey?":"op-1"}
+```
+- Exactly one of `key`/`sid`. `key` uses the normal `expect` guard (`stale_key`); `sid` is looked up in the
+  active root, first match in pre-order (`not_found` when absent). `expect` with `sid` → `bad_request`.
+- `verify.timeoutMs` is capped at 55000 and `idle.timeoutMs` at 58000 so the result still fits the
+  server's 60 s command cap; a long verify yields `verified:false`, not a `504`.
+- `click`/`longClick` follow the existing click semantics (action, coordinate fallback).
+- `scroll` uses the target, its nearest scrollable ancestor, or the first scrollable node; `forward` /
+  `backward` are API 21, `left`/`right` need API 23 (`device_error` `unsupported_action` otherwise).
+- `check` needs a checkable node; a no-op when already at `checked` (default true), otherwise clicks and
+  polls `isChecked()` for up to 1 s (`device_error` `check_failed`).
+- `imeEnter` needs API 30 and `ACTION_IME_ENTER` in the node's action list; otherwise `unsupported_action`.
+  `paste/copy/cut/focus` perform the matching action; an unsupported action → `device_error`
+  `unsupported_action`.
+- `idempotencyKey` is an in-memory LRU (128): a repeat returns the stored value with `deduped:true` and
+  performs no action.
+- `verify` polls every 120 ms until `timeoutMs` (default 3000): `goneKey` must not resolve in the tree,
+  `appearText` must match a node's text/desc exactly or else as a substring, and `pkg` must be the active
+  package — all provided conditions ANDed. `verified:false` on timeout; the action itself still succeeded.
+- Result: `{acted:{key,sid,action,text,bounds,byCoord}, verified, deduped?, observed:{pkg,activity,hash}, ms}`.
+  `observed` is the tree after action/verification.
+
+`windows {}` → `{activeId, windows:[{id,type,typeName,active,focused,pkg,title,bounds}]}` from
+`getWindows()`; null windows are skipped, unknown bounds are `[0,0,0,0]`, `activeId` is `-1` when none.
+
 Errors: `bad_request, unauthorized, not_found, stale_key, unsupported, permission, device_error, timeout`.
+Protocol v3 additionally uses the `device_error` detail `unsupported_action` (API/action missing) and
+`check_failed` (desired checked state not reached).
 
 ## 5. CLI
 
@@ -136,6 +194,9 @@ ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000]
 ax type [selector flags] --text S [--clear]
 ax swipe X1 Y1 X2 Y2 [--ms 300]
 ax key <name>
+ax idle [--timeout 2000] [--quiet 300] [--json]
+ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
+ax windows [--json]
 ax shot [-o file.png]
 ax watch [--interval 400] [--json] [--count N]
 ax run <file.js> [-- args...]
@@ -148,6 +209,15 @@ Selector flags build one AND-group: `--text S --text-contains S --text-regex S -
 --bounds L,T,R,B --inside L,T,R,B --area-min N --area-max N --depth N [--or]...`; `--or` starts a new
 group. Positional shorthand when no flags: `#id` id exact, `~desc` desc exact, `.cls` cls exact,
 `*sub` textContains, `==text` text exact, anything else text exact.
+
+`ax act` takes exactly one action flag: `--click --long --scroll <dir> --check --uncheck --ime-enter
+--paste --copy --cut --focus`. Selector mode resolves the first match to its `key` plus an `expect` guard;
+`--key K`/`--sid S` act directly. Verify flags: `--verify-gone` (bare) or `--verify-gone=<key>` (the
+value is only accepted in the equals form, so a bare flag never consumes the next token); the bare form
+verifies the acted node disappeared. Also `--verify-text S`, `--verify-pkg P`, `--timeout 3000`, and
+`--idem K` for idempotency.
+JSON output is `{ok, action, key, sid, text, verified, deduped, observed, ms, acted}` and exit is `0` even
+when `verified` is false (the action itself succeeded).
 
 Exit codes: `0` ok, `1` device/op error, `2` usage, `3` bridge unreachable/service off, `4` timeout,
 `5` assertion failed.
