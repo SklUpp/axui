@@ -974,7 +974,7 @@ final class Actions {
                     failure = "unknown direction " + direction;
                     failureCode = "bad_request";
                 }
-                if (scrollAction >= 0 && !scrollNode.performAction(scrollAction)) {
+                if (scrollAction != null && !scrollNode.performAction(scrollAction.getId())) {
                     failure = "scroll failed";
                 }
             }
@@ -995,10 +995,14 @@ final class Actions {
         } else if ("imeEnter".equals(action)) {
             if (Build.VERSION.SDK_INT < 30) {
                 failure = "unsupported_action";
-            } else if (!supportsAction(node, AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.getId())) {
-                failure = "unsupported_action";
-            } else if (!node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER)) {
-                failure = "unsupported_action";
+            } else {
+                AccessibilityNodeInfo.AccessibilityAction imeAction =
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER;
+                if (!supportsAction(node, imeAction.getId())) {
+                    failure = "unsupported_action";
+                } else if (!node.performAction(imeAction.getId())) {
+                    failure = "unsupported_action";
+                }
             }
         } else if ("paste".equals(action)) {
             if (!node.performAction(AccessibilityNodeInfo.ACTION_PASTE)) {
