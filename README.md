@@ -36,6 +36,11 @@ Every push builds a debug APK. Download the `axbridge-debug-apk` artifact from t
 latest run of the **ci** workflow and install it on the device (see
 [docs/SETUP.md](docs/SETUP.md#installing-the-apk)).
 
+The `emulator` job then installs that same artifact on an Android 11 (API 30) image,
+enables the accessibility service, and drives it end to end with the real `ax` CLI:
+tree, setText, node click, launch, swipe, screenshot, watch, apps, `ax run`, `ax flow`
+and token rejection (`scripts/emulator-e2e.sh`).
+
 ### Build locally
 
 Requires JDK 17, Android SDK 34, Gradle 8.9 and Android Gradle Plugin 8.5.2:
