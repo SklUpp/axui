@@ -118,6 +118,7 @@ ax find --text Login --all --json | jq 'length'
 
 ## Documentation
 
+- [docs/DEVICE.md](docs/DEVICE.md) — install, enable, and the on-device functional checklist + limits.
 - [docs/SETUP.md](docs/SETUP.md) — device setup, MIUI, service lifecycle, security, build/install.
 - [docs/SCRIPTING.md](docs/SCRIPTING.md) — `ax run` scripts and the async UI API.
 - [docs/FLOW.md](docs/FLOW.md) — JSON flow files.
