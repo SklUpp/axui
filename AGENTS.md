@@ -47,6 +47,13 @@ Prefer `--key` for actions. A key is only valid for the tree it came from, so wh
 screen changes, dump a fresh map. For multi-step work, one `ax run` script or one
 `ax flow` file is more reliable than several process invocations.
 
+Flow files can declare `guards` (dialog dismissers evaluated before every step, with a
+per-guard cooldown) and `retry` groups, and clicks accept `verifyGone`/`verifyPkg`/
+`verifyText` so a step fails when the transition did not happen. Start a new flow with
+`ax scaffold --json` (or `ax scaffold -o flow.json`) to get a launch + `waitFor`
+skeleton from the live screen, then replace the placeholder labels with stable ids.
+Guards are flow-only; `ax run` scripts have no equivalent hook.
+
 ## 3. Why blind selector chains fail
 
 Selectors are evaluated against the **live** tree. If the foreground app or activity

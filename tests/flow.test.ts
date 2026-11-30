@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient } from "../src/client.ts";
@@ -34,6 +34,44 @@ async function withStdout<T>(fn: () => Promise<T>): Promise<{ result: T; output:
   } finally {
     process.stdout.write = original;
   }
+}
+
+async function withStderr<T>(fn: () => Promise<T>): Promise<{ result: T; output: string }> {
+  const chunks: string[] = [];
+  const original = process.stderr.write;
+  process.stderr.write = ((chunk: string | Uint8Array) => {
+    chunks.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    return { result: await fn(), output: chunks.join("") };
+  } finally {
+    process.stderr.write = original;
+  }
+}
+
+const CLI_FILE = join(import.meta.dir, "..", "src", "cli.ts");
+
+async function runCli(
+  args: string[],
+  bridge: { url: string; token: string },
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  const proc = Bun.spawn([process.execPath, CLI_FILE, ...args], {
+    env: {
+      ...process.env,
+      AX_URL: bridge.url,
+      AX_TOKEN: bridge.token,
+      AX_CONFIG_DIR: join(dir, "cfg"),
+    } as Record<string, string>,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { code, stdout, stderr };
 }
 
 afterEach(() => {
@@ -199,5 +237,515 @@ describe("ax flow", () => {
       steps: [{ sleep: 1, toast: "x" }],
     };
     expect(await runFlow(client, writeFlow(flow), {})).toBe(2);
+  });
+
+  test("waitGone succeeds when absent and exits 4 with 'selector still present'", async () => {
+    const { client } = makeClient();
+    const ok = {
+      name: "gone",
+      steps: [{ waitGone: { sel: [{ text: "Nope" }], timeoutMs: 50 } }],
+    };
+    expect(await runFlow(client, writeFlow(ok), {})).toBe(0);
+
+    const present = {
+      name: "gone-fail",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { waitGone: { sel: [{ text: "Sign in" }], timeoutMs: 60 } },
+      ],
+    };
+    const { result, output } = await withStderr(() => runFlow(client, writeFlow(present), {}));
+    expect(result).toBe(4);
+    expect(output).toContain("selector still present");
+  });
+
+  test("assertApp passes on the foreground package and exits 5 otherwise", async () => {
+    const { client } = makeClient();
+    const good = {
+      name: "app-ok",
+      app: PKG,
+      steps: [{ launch: { app: PKG } }, { assertApp: { pkg: PKG } }],
+    };
+    expect(await runFlow(client, writeFlow(good), {})).toBe(0);
+
+    const bad = {
+      name: "app-fail",
+      app: PKG,
+      steps: [{ launch: { app: PKG } }, { assertApp: { pkg: SETTINGS } }],
+    };
+    expect(await runFlow(client, writeFlow(bad), {})).toBe(5);
+  });
+
+  test("assert supports gone and pkg conditions", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "assert-v2",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { assert: { sel: [{ text: "Nope" }], gone: true, timeoutMs: 100 } },
+        { assert: { pkg: PKG } },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(0);
+
+    const present = {
+      name: "assert-gone-fail",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { assert: { sel: [{ text: "Sign in" }], gone: true, timeoutMs: 60 } },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(present), {})).toBe(5);
+
+    const wrongPkg = {
+      name: "assert-pkg-fail",
+      app: PKG,
+      steps: [{ launch: { app: PKG } }, { assert: { pkg: SETTINGS } }],
+    };
+    expect(await runFlow(client, writeFlow(wrongPkg), {})).toBe(5);
+  });
+
+  test("retry re-runs nested steps and reports the successful attempt", async () => {
+    const { client, bridge } = makeClient();
+    const flow = {
+      name: "retry",
+      app: PKG,
+      steps: [
+        { click: { sel: [{ id: "username" }] } },
+        { type: { text: "bob" } },
+        {
+          retry: {
+            attempts: 2,
+            steps: [
+              {
+                click: {
+                  sel: [{ text: "Login" }, { text: "Logout" }],
+                  verifyText: "Sign in",
+                  timeoutMs: 100,
+                },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const { result, output } = await withStdout(() => runFlow(client, writeFlow(flow), { json: true }));
+    expect(result).toBe(0);
+    expect(bridge.state.screen).toBe("login");
+    const records = output
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown);
+    expect(records[2]).toMatchObject({ step: "retry", ok: true, value: { attempts: 2 } });
+  });
+
+  test("setVar inside a retry group is visible to later nested steps", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "retry-vars",
+      app: PKG,
+      vars: { who: "old" },
+      steps: [
+        {
+          retry: {
+            attempts: 1,
+            steps: [
+              { setVar: { name: "who", value: "new" } },
+              { setVar: { name: "echo", value: "${who}" } },
+            ],
+          },
+        },
+        { log: "who=${who} echo=${echo}" },
+      ],
+    };
+    const { result, output } = await withStdout(() => runFlow(client, writeFlow(flow), { json: true }));
+    expect(result).toBe(0);
+    const records = output
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown);
+    expect(records[1]).toMatchObject({ step: "log", ok: true, value: { text: "who=new echo=new" } });
+  });
+
+  test("rejects invalid attempts and nested retry", async () => {
+    const { client } = makeClient();
+    const tooMany = {
+      name: "attempts",
+      steps: [{ retry: { attempts: 6, steps: [{ sleep: 1 }] } }],
+    };
+    expect(await runFlow(client, writeFlow(tooMany), {})).toBe(2);
+
+    const nested = {
+      name: "nested",
+      steps: [
+        {
+          retry: {
+            attempts: 2,
+            steps: [{ retry: { attempts: 2, steps: [{ sleep: 1 }] } }],
+          },
+        },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(nested), {})).toBe(2);
+  });
+
+  test("setVar stores a literal and a node field for later ${} use", async () => {
+    const { client, bridge } = makeClient();
+    const flow = {
+      name: "setvar",
+      app: PKG,
+      steps: [
+        { setVar: { name: "user", value: "carol" } },
+        { type: { sel: [{ id: "username" }], text: "${user}" } },
+        { setVar: { name: "title", sel: [{ text: "Sign in" }], field: "text" } },
+        { waitFor: { sel: [{ text: "${title}" }], timeoutMs: 1000 } },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(0);
+    expect(bridge.state.fields.username).toBe("carol");
+  });
+
+  test("screenshot stores the saved path in a variable", async () => {
+    const { client } = makeClient();
+    const png = join(dir, "artifacts", "var-shot.png");
+    const flow = {
+      name: "shot-var",
+      steps: [
+        { screenshot: { path: png, var: "shot" } },
+        { log: "saved ${shot}" },
+      ],
+    };
+    const { result, output } = await withStdout(() => runFlow(client, writeFlow(flow), { json: true }));
+    expect(result).toBe(0);
+    const records = output
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as unknown);
+    expect(records[1]).toMatchObject({ step: "log", value: { text: `saved ${png}` } });
+  });
+
+  test("click verifies text and exits 5 when verification fails", async () => {
+    const first = makeClient();
+    const good = {
+      name: "verify-ok",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { type: { sel: [{ id: "username" }], text: "bob" } },
+        {
+          click: {
+            sel: [{ text: "Login" }],
+            verifyGone: [{ text: "Login" }],
+            verifyPkg: PKG,
+            timeoutMs: 500,
+          },
+        },
+        { assert: { sel: [{ textContains: "Welcome, bob" }], timeoutMs: 500 } },
+      ],
+    };
+    expect(await runFlow(first.client, writeFlow(good), {})).toBe(0);
+    expect(first.bridge.state.screen).toBe("welcome");
+
+    const second = makeClient();
+    const bad = {
+      name: "verify-fail",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { click: { sel: [{ text: "Login" }], verifyText: "Welcome", timeoutMs: 100 } },
+      ],
+    };
+    const { result, output } = await withStderr(() => runFlow(second.client, writeFlow(bad), {}));
+    expect(result).toBe(5);
+    expect(output).toContain("verification failed");
+  });
+
+  test("guards dismiss a matching node once per cooldown", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "guard",
+      app: PKG,
+      guards: [{ sel: [{ text: "OK" }], action: "click" }],
+      steps: [
+        { launch: { app: "com.other.app" } },
+        { waitFor: { sel: [{ text: "OK" }], timeoutMs: 1000 } },
+        { waitFor: { sel: [{ text: "OK" }], timeoutMs: 1000 } },
+      ],
+    };
+    const { result, output } = await withStderr(() => runFlow(client, writeFlow(flow), {}));
+    expect(result).toBe(0);
+    expect(output.split("guard: click OK").length - 1).toBe(1);
+
+    const zeroCooldown = {
+      name: "guard-zero",
+      app: PKG,
+      guards: [{ sel: [{ text: "OK" }], action: "click", cooldownMs: 0 }],
+      steps: [
+        { launch: { app: "com.other.app" } },
+        { waitFor: { sel: [{ text: "OK" }], timeoutMs: 1000 } },
+        { waitFor: { sel: [{ text: "OK" }], timeoutMs: 1000 } },
+      ],
+    };
+    const fresh = makeClient();
+    const zeroRun = await withStderr(() => runFlow(fresh.client, writeFlow(zeroCooldown), {}));
+    expect(zeroRun.result).toBe(0);
+    expect(zeroRun.output.split("guard: click OK").length - 1).toBe(2);
+  });
+
+  test("scaffold prints a flow skeleton and writes it with -o", async () => {
+    const { bridge } = makeClient();
+    const printed = await runCli(["scaffold", "--json"], bridge);
+    expect(printed.code).toBe(0);
+    expect(printed.stderr).toBe("");
+    const flow = JSON.parse(printed.stdout) as {
+      app?: string;
+      steps?: unknown[];
+    };
+    expect(flow.app).toBe(PKG);
+    const steps = flow.steps ?? [];
+    expect(steps[0]).toEqual({ launch: { app: PKG } });
+    expect(steps[steps.length - 1]).toEqual({ log: "TODO" });
+    const waitSteps = steps.filter((step) => typeof step === "object" && step !== null && "waitFor" in step);
+    expect(waitSteps.length).toBeGreaterThan(0);
+    expect(waitSteps.length).toBeLessThanOrEqual(8);
+    for (const step of waitSteps) {
+      expect(step).toMatchObject({ waitFor: { timeoutMs: 5000 } });
+    }
+
+    const file = join(dir, "scaffold.json");
+    const written = await runCli(["scaffold", "-o", file, "--json"], bridge);
+    expect(written.code).toBe(0);
+    const doc = JSON.parse(written.stdout) as { ok?: boolean; path?: string };
+    expect(doc).toMatchObject({ ok: true, path: file });
+    const fromDisk = JSON.parse(readFileSync(file, "utf8")) as { app?: string; steps?: unknown[] };
+    expect(fromDisk.app).toBe(PKG);
+    expect(fromDisk.steps?.at(-1)).toEqual({ log: "TODO" });
+  });
+
+  test("setVar overrides flow vars and --var values at runtime", async () => {
+    const { client, bridge } = makeClient();
+    const flow = {
+      name: "override",
+      app: PKG,
+      vars: { user: "bob" },
+      steps: [
+        { log: "before ${user}" },
+        { setVar: { name: "user", value: "dave" } },
+        { log: "after ${user}" },
+        { setVar: { name: "empty", value: "" } },
+        { type: { sel: [{ id: "username" }], text: "${empty}" } },
+      ],
+    };
+    const { result, output } = await withStdout(() =>
+      runFlow(client, writeFlow(flow), { json: true, vars: { user: "alice" } }),
+    );
+    expect(result).toBe(0);
+    const records = output
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { value?: { text?: string } });
+    expect(records[0]?.value?.text).toBe("before alice");
+    expect(records[2]?.value?.text).toBe("after dave");
+    expect(bridge.state.fields.username).toBe("");
+  });
+
+  test("screenshot with only var stores a usable path for later steps", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "shot-only-var",
+      steps: [{ screenshot: { var: "shot" } }, { log: "saved ${shot}" }],
+    };
+    const cwd = process.cwd();
+    process.chdir(dir);
+    try {
+      const { result, output } = await withStdout(() => runFlow(client, writeFlow(flow), { json: true }));
+      expect(result).toBe(0);
+      const records = output
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { value?: { text?: string } });
+      const saved = records[1]?.value?.text ?? "";
+      expect(saved).toContain("axshot-");
+      const path = saved.replace("saved ", "");
+      expect(existsSync(path)).toBe(true);
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  test("click accepts a large verify timeout; a failed verify stays exit 5", async () => {
+    const { client, bridge } = makeClient();
+    const flow = {
+      name: "big-timeout",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { type: { sel: [{ id: "username" }], text: "bob" } },
+        { click: { sel: [{ text: "Login" }], verifyText: "Welcome", timeoutMs: 60000 } },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(0);
+    expect(bridge.state.screen).toBe("welcome");
+
+    const fail = makeClient();
+    const timedOut = {
+      name: "verify-timeout",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { click: { sel: [{ text: "Login" }], verifyText: "Welcome", timeoutMs: 60000 } },
+      ],
+    };
+    expect(await runFlow(fail.client, writeFlow(timedOut), {})).toBe(5);
+  });
+
+  test("click verifyGone tolerates a selector that is already absent", async () => {
+    const { client, bridge } = makeClient();
+    const flow = {
+      name: "gone-absent",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { type: { sel: [{ id: "username" }], text: "bob" } },
+        { click: { sel: [{ text: "Login" }], verifyGone: [{ text: "NotOnThisScreen" }], timeoutMs: 500 } },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(0);
+    expect(bridge.state.screen).toBe("welcome");
+  });
+
+  test("guards run back and home key actions", async () => {
+    const backCase = makeClient();
+    const backFlow = {
+      name: "guard-back",
+      app: PKG,
+      guards: [{ sel: [{ text: "Logout" }], action: "back" }],
+      steps: [
+        { launch: { app: PKG } },
+        { type: { sel: [{ id: "username" }], text: "bob" } },
+        { click: { sel: [{ text: "Login" }] } },
+        { waitFor: { sel: [{ text: "Sign in" }], timeoutMs: 1000 } },
+      ],
+    };
+    const backRun = await withStderr(() => runFlow(backCase.client, writeFlow(backFlow), {}));
+    expect(backRun.result).toBe(0);
+    expect(backCase.bridge.state.screen).toBe("login");
+    expect(backCase.bridge.state.lastAction).toBe("key:back");
+    expect(backRun.output).toContain("guard: back Logout");
+
+    const homeCase = makeClient();
+    const homeFlow = {
+      name: "guard-home",
+      app: PKG,
+      guards: [{ sel: [{ text: "OK" }], action: "home" }],
+      steps: [
+        { launch: { app: "com.other.app" } },
+        { waitFor: { sel: [{ text: "OK" }], timeoutMs: 1000 } },
+      ],
+    };
+    const homeRun = await withStderr(() => runFlow(homeCase.client, writeFlow(homeFlow), {}));
+    expect(homeRun.result).toBe(0);
+    expect(homeCase.bridge.state.lastAction).toBe("key:home");
+    expect(homeRun.output).toContain("guard: home OK");
+  });
+
+  test("setVar reads desc, id and cls fields", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "setvar-fields",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { setVar: { name: "d", sel: [{ desc: "unicode" }], field: "desc" } },
+        { waitFor: { sel: [{ desc: "${d}" }], timeoutMs: 1000 } },
+        { setVar: { name: "uid", sel: [{ id: "username" }], field: "id" } },
+        { waitFor: { sel: [{ id: "${uid}" }], timeoutMs: 1000 } },
+        { setVar: { name: "button", sel: [{ text: "Login" }], field: "cls" } },
+        { waitFor: { sel: [{ cls: "${button}" }], timeoutMs: 1000 } },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(0);
+  });
+
+  test("retry rejects a negative delayMs", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "negative-delay",
+      steps: [{ retry: { attempts: 2, delayMs: -1, steps: [{ sleep: 1 }] } }],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(2);
+  });
+
+  test("scaffold prefers own text/desc/id fields and refuses unsafe overwrite", async () => {
+    const tree = {
+      pkg: "com.stub.app",
+      hash: "deadbeefdeadbeef",
+      root: {
+        cls: "android.widget.FrameLayout",
+        text: "",
+        desc: "",
+        id: "",
+        pkg: "com.stub.app",
+        bounds: [0, 0, 1080, 2400],
+        clickable: false,
+        children: [
+          {
+            cls: "android.widget.Button",
+            text: "",
+            desc: "Dismiss banner",
+            id: "",
+            pkg: "com.stub.app",
+            bounds: [0, 0, 100, 100],
+            clickable: true,
+            children: [],
+          },
+          {
+            cls: "android.widget.EditText",
+            text: "",
+            desc: "",
+            id: "search-field",
+            pkg: "com.stub.app",
+            bounds: [0, 200, 100, 300],
+            editable: true,
+            children: [],
+          },
+        ],
+      },
+    };
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/cmd" && req.method === "POST") return Response.json({ ok: true, value: tree, ms: 1 });
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const stub = { url: `http://127.0.0.1:${server.port}`, token: "stub-token" };
+    try {
+      const printed = await runCli(["scaffold", "--json"], stub);
+      expect(printed.code).toBe(0);
+      const flow = JSON.parse(printed.stdout) as { steps: { waitFor?: { sel: unknown[] } }[] };
+      const selectors = flow.steps.filter((step) => step.waitFor).map((step) => step.waitFor?.sel[0]);
+      expect(selectors).toContainEqual({ desc: "Dismiss banner" });
+      expect(selectors).toContainEqual({ id: "search-field" });
+
+      const file = join(dir, "overwrite.json");
+      writeFileSync(file, "keep me");
+      const refused = await runCli(["scaffold", "-o", file, "--json"], stub);
+      expect(refused.code).toBe(2);
+      expect(readFileSync(file, "utf8")).toBe("keep me");
+      const forced = await runCli(["scaffold", "-o", file, "--force", "--json"], stub);
+      expect(forced.code).toBe(0);
+      const written = JSON.parse(readFileSync(file, "utf8")) as { app?: string };
+      expect(written.app).toBe("com.stub.app");
+
+      const empty = await runCli(["scaffold", "-o", "", "--json"], stub);
+      expect(empty.code).toBe(2);
+    } finally {
+      server.stop(true);
+    }
   });
 });

@@ -134,7 +134,7 @@ check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.
 
 const schema = await cli(["schema"]);
 const schemaDoc = json<{ commands: unknown[] }>(schema.out);
-check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 25, `code=${schema.code}`);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 26, `code=${schema.code}`);
 
 const idle = await cli(["idle", "--json", "--timeout", "1000", "--quiet", "100"]);
 const idleDoc = json<{ stable: boolean; hash: string }>(idle.out);

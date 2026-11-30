@@ -314,6 +314,19 @@ export const SCHEMA: SchemaDoc = {
       output: "both",
     },
     {
+      name: "scaffold",
+      summary: "Write a starter flow skeleton from the current screen.",
+      usage: "ax scaffold [-o flow.json] [--force] [--json]",
+      mutates: false,
+      flags: [
+        { name: "output", type: "string" },
+        { name: "o", type: "string" },
+        { name: "force", type: "boolean", note: "overwrite an existing -o file" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
       name: "shell",
       summary: "Start an interactive REPL.",
       usage: "ax shell",

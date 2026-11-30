@@ -176,7 +176,7 @@ ax tree --json --brief | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | leng
 ok "wait/brief"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 25' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 26' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
@@ -210,6 +210,14 @@ EOF
 ax flow run "$WORK/flow.json" --json >"$WORK/flow.jsonl" || fail "flow failed"
 grep -q '"step":"log"' "$WORK/flow.jsonl" || fail "flow did not finish"
 ok "flow"
+
+echo "== scaffold"
+ax scaffold --json >"$WORK/scaffold.json" || fail "scaffold failed"
+jq -e --arg p "$PKG" '.app == $p and (.steps | length) >= 2 and .steps[0].launch.app == $p' \
+  "$WORK/scaffold.json" >/dev/null || fail "scaffold shape"
+ax scaffold -o "$WORK/scaffold-file.json" >/dev/null || fail "scaffold -o failed"
+[ -s "$WORK/scaffold-file.json" ] || fail "scaffold file empty"
+ok "scaffold"
 
 echo "== unauthorized token is rejected"
 if AX_TOKEN=bad ax status >/dev/null 2>&1; then fail "bad token was accepted"; fi

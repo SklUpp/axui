@@ -256,8 +256,8 @@ describe("schema", () => {
     expect(doc.version).toBe("0.1.0");
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
-    expect(names).toHaveLength(25);
-    expect(new Set(names).size).toBe(25);
+    expect(names).toHaveLength(26);
+    expect(new Set(names).size).toBe(26);
     expect([...names].sort()).toEqual(
       [
         "act",
@@ -274,6 +274,7 @@ describe("schema", () => {
         "mcp",
         "pair",
         "run",
+        "scaffold",
         "schema",
         "screen",
         "shell",

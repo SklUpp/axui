@@ -235,6 +235,7 @@ ax shot [-o file.png]
 ax watch [--interval 400] [--json] [--count N]
 ax run <file.js> [-- args...]
 ax flow run <flow.json> [--json] [--var k=v ...]
+ax scaffold [-o flow.json] [--force] [--json]
 ax shell
 ```
 
@@ -291,19 +292,38 @@ re-locates by `id`/`text`/`bounds` and retries once.
   "name": "login",
   "app": "com.example.app",
   "vars": {"user": "bob"},
+  "guards": [{"sel": [{"text": "Allow"}], "action": "click", "cooldownMs": 1000}],
   "steps": [
     {"launch": {"app": "com.example.app", "timeoutMs": 15000}},
     {"waitFor": {"sel": [{"text": "Sign in"}], "timeoutMs": 10000}},
     {"type": {"sel": [{"id": "username"}], "text": "${user}"}},
-    {"click": {"sel": [{"text": "Login"}]}},
+    {"click": {"sel": [{"text": "Login"}], "verifyGone": [{"text": "Sign in"}], "timeoutMs": 5000}},
     {"assert": {"sel": [{"textContains": "Welcome"}], "exists": true, "timeoutMs": 5000}},
-    {"screenshot": {"path": "artifacts/login.png"}},
-    {"sleep": 300}
+    {"retry": {"attempts": 2, "delayMs": 500, "steps": [
+      {"assert": {"sel": [{"textContains": "Welcome"}]}}
+    ]}},
+    {"setVar": {"name": "greeting", "sel": [{"id": "title"}], "field": "text"}},
+    {"screenshot": {"var": "shot"}},
+    {"log": "saved ${shot}"}
   ]
 }
 ```
 
-Steps: `launch, waitFor, click, type, swipe, key, assert, screenshot, sleep, toast, log` — exactly one key
-per step plus optional `"id"` label and `"onFail":"abort|continue"` (default abort). `${var}` substitution
-applies to every string; `--var k=v` overrides `vars`. `--json` prints one line per step:
-`{index, step, ok, ms, value?, error?}`.
+Steps: `launch, waitFor, waitGone, click, type, swipe, key, assert, assertApp, retry, setVar,
+screenshot, sleep, toast, log` — exactly one key per step plus optional `"id"` label and
+`"onFail":"abort|continue"` (default abort). `${var}` substitution is applied when a step runs, so values
+written by `setVar`/`screenshot.var` reach later steps; `--var k=v` overrides `vars`.
+
+- `waitGone {sel, timeoutMs}` succeeds when the selector is absent; timeout exits `4`.
+- `assert {sel?, exists?, gone?, pkg?}` and `assertApp {pkg}` exit `5` on failure; `gone:true` means absent.
+- `retry {steps, attempts 1..5, delayMs >= 0}` re-runs the nested group (no nested `retry`).
+- `setVar {name, value?}` or `{name, sel, field: text|desc|id|cls}` stores a literal or the first match.
+- `screenshot {path?, var?}` needs at least one; `var` stores the saved path for `${var}`.
+- `click` accepts `verifyGone` (selector), `verifyPkg`, `verifyText`, `timeoutMs` (clamped to 55000);
+  a false verification exits `5`.
+- `guards` (max 8) are checked before every step: `{sel, action: click|back|home, cooldownMs}` performs
+  the action once, logs `guard: ...` to stderr, and never fails the flow.
+
+`--json` prints one line per step: `{index, step, ok, ms, value?, error?}`. `ax scaffold [-o file]
+[--force]` turns the current screen into a `{app, steps:[launch, waitFor...]}` skeleton; it refuses to
+overwrite an existing file without `--force`.

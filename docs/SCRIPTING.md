@@ -138,4 +138,7 @@ Script exit codes match the CLI ([PROTOCOL §5](PROTOCOL.md#5-cli)):
 | 5 | assertion failed |
 
 Use `exit(0)` for success and let an uncaught error fail the script. For declarative,
-no-code flows, see [FLOW.md](FLOW.md).
+no-code flows, see [FLOW.md](FLOW.md). Flow `guards` (dialog dismissers) and `retry`
+groups are flow-only features: the script API has no guard hook, so a script that must
+survive recurring dialogs checks for them explicitly (for example
+`await text("OK").click()` inside a helper) or runs the action through a flow.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // ax — Termux CLI for the axbridge accessibility bridge. Protocol: docs/PROTOCOL.md.
 // Human output goes to stderr; machine output (--json/--flat) goes to stdout.
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
   assertFlags,
   flagValue,
@@ -51,10 +51,12 @@ import type {
   ActVerify,
   BatchStep,
   Clicked,
+  Condition,
   KeyName,
   ScrollDirection,
   Selector,
   TreeInfo,
+  UiNode,
 } from "./types.ts";
 
 const USAGE = `ax — control an Android app through the axbridge accessibility service
@@ -81,6 +83,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax watch [--interval 400] [--json] [--count N]
   ax run <file.js> [-- args...]
   ax flow run <flow.json> [--json] [--var k=v ...]
+  ax scaffold [-o flow.json] [--force] [--json]
   ax shell
   ax schema                                machine-readable command catalog (JSON)
   ax mcp                                   MCP stdio server (JSON-RPC, one object per line)
@@ -881,6 +884,59 @@ async function cmdFlow(rest: string[]): Promise<number> {
   return Number.isInteger(code) ? code : 0;
 }
 
+/** Strongest selector available from the node's own fields. */
+function scaffoldSelector(node: UiNode): Condition | null {
+  if (node.text) return { text: node.text };
+  if (node.desc) return { desc: node.desc };
+  if (node.id) return { id: node.id };
+  if (node.cls) return { cls: node.cls };
+  return null;
+}
+
+async function cmdScaffold(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["o", "output", "json", "force"]);
+  if (parsed.positionals.length > 0) throw new UsageError("scaffold takes no positional arguments");
+  const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o");
+  if (file === "") throw new UsageError("scaffold: -o needs a file path");
+  const json = hasFlag(parsed.flags, "json");
+  const tree = await dumpTree(clientFromEnv());
+  const selectors: Condition[] = [];
+  const seen = new Set<string>();
+  const walk = (node: UiNode): void => {
+    if (selectors.length < 8 && (node.clickable || node.longClickable || node.editable || node.scrollable)) {
+      const selector = scaffoldSelector(node);
+      if (selector) {
+        const key = JSON.stringify(selector);
+        if (!seen.has(key)) {
+          seen.add(key);
+          selectors.push(selector);
+        }
+      }
+    }
+    for (const child of node.children) walk(child);
+  };
+  walk(tree.root);
+  const steps: Record<string, unknown>[] = [{ launch: { app: tree.pkg } }];
+  for (const selector of selectors) {
+    steps.push({ waitFor: { sel: [selector], timeoutMs: 5000 } });
+  }
+  steps.push({ log: "TODO" });
+  const flow = { app: tree.pkg, steps };
+  if (file) {
+    if (existsSync(file) && !hasFlag(parsed.flags, "force")) {
+      throw new UsageError(`scaffold: ${file} exists; pass --force to overwrite`);
+    }
+    writeFileSync(file, JSON.stringify(flow, null, 2) + "\n");
+    if (json) out(JSON.stringify({ ok: true, path: file, steps: steps.length }) + "\n");
+    else log(`scaffold: wrote ${file} (${selectors.length} waitFor placeholders from ${tree.pkg}); review before running`);
+    return 0;
+  }
+  out(JSON.stringify(flow, null, 2) + "\n");
+  if (!json) log(`scaffold: ${selectors.length} waitFor placeholders from ${tree.pkg}; review before running`);
+  return 0;
+}
+
 async function cmdShell(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   noExtra(parsed);
@@ -963,6 +1019,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdRun(rest);
     case "flow":
       return cmdFlow(rest);
+    case "scaffold":
+      return cmdScaffold(rest);
     case "shell":
       return cmdShell(rest);
     case "schema":

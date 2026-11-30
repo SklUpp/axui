@@ -95,7 +95,8 @@ warn on stderr and never fail the command.
 | `ax shot [-o file.png] [--json]` | Screenshot (best effort). |
 | `ax watch [--interval 400] [--json] [--count N]` | Stream `ui`/`app` events. |
 | `ax run <file.js> [-- args...]` | Run a Bun script with the UI API injected. |
-| `ax flow run <flow.json> [--json] [--var k=v ...]` | Run a JSON flow. |
+| `ax flow run <flow.json> [--json] [--var k=v ...]` | Run a JSON flow (guards, retry, verified clicks). |
+| `ax scaffold [-o flow.json] [--force] [--json]` | Write a starter flow skeleton from the current screen. |
 | `ax shell` | Interactive shell. |
 | `ax schema` | Print the machine-readable command catalog (JSON on stdout). |
 | `ax mcp` | Run the MCP stdio server (JSON-RPC 2.0, one object per line). |

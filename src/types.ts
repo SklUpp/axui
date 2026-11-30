@@ -300,15 +300,37 @@ export interface PingValue {
   version?: string;
 }
 
+export type FlowGuardAction = 'click' | 'back' | 'home';
+
+/** Flow-level trap: while `sel` matches, perform `action` before the next step. */
+export interface FlowGuard {
+  sel: Selector;
+  action: FlowGuardAction;
+  cooldownMs?: number;
+}
+
+export type FlowVarField = 'text' | 'desc' | 'id' | 'cls';
+
 export interface FlowStep {
   launch?: { app: string; timeoutMs?: number };
   waitFor?: { sel: Selector; timeoutMs?: number };
-  click?: { sel: Selector; long?: boolean };
+  waitGone?: { sel: Selector; timeoutMs?: number };
+  click?: {
+    sel: Selector;
+    long?: boolean;
+    verifyGone?: Selector;
+    verifyPkg?: string;
+    verifyText?: string;
+    timeoutMs?: number;
+  };
   type?: { sel?: Selector; key?: string; text: string; clear?: boolean };
   swipe?: { x1: number; y1: number; x2: number; y2: number; ms?: number };
   key?: { name: KeyName };
-  assert?: { sel: Selector; exists?: boolean; timeoutMs?: number };
-  screenshot?: { path: string };
+  assert?: { sel?: Selector; exists?: boolean; gone?: boolean; pkg?: string; timeoutMs?: number };
+  assertApp?: { pkg: string };
+  retry?: { steps: FlowStep[]; attempts: number; delayMs?: number };
+  setVar?: { name: string; sel?: Selector; field?: FlowVarField; value?: string };
+  screenshot?: { path?: string; var?: string };
   sleep?: number;
   toast?: string;
   log?: string;
@@ -320,5 +342,6 @@ export interface Flow {
   name: string;
   app?: string;
   vars?: Record<string, string>;
+  guards?: FlowGuard[];
   steps: FlowStep[];
 }

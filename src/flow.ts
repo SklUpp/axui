@@ -6,6 +6,7 @@ import {
   ApiError,
   createApi,
   dumpTree,
+  expectOf,
   locateByKey,
   NodeHandle,
   POLL_MS,
@@ -14,7 +15,17 @@ import {
   WaitTimeoutError,
   type Api,
 } from "./api.ts";
-import type { Condition, Flow, FlowStep, KeyName, Selector } from "./types.ts";
+import { OpError, act } from "./ops.ts";
+import type {
+  ActVerify,
+  Condition,
+  Flow,
+  FlowGuard,
+  FlowStep,
+  FlowVarField,
+  KeyName,
+  Selector,
+} from "./types.ts";
 
 export interface FlowOptions {
   json?: boolean;
@@ -24,16 +35,24 @@ export interface FlowOptions {
 const STEP_KEYS = [
   "launch",
   "waitFor",
+  "waitGone",
   "click",
   "type",
   "swipe",
   "key",
   "assert",
+  "assertApp",
+  "retry",
+  "setVar",
   "screenshot",
   "sleep",
   "toast",
   "log",
 ] as const;
+
+const GUARD_TIMEOUT_MS = 5000;
+const GUARD_COOLDOWN_MS = 1000;
+const VAR_FIELDS: readonly FlowVarField[] = ["text", "desc", "id", "cls"];
 
 type StepKey = (typeof STEP_KEYS)[number];
 
@@ -128,7 +147,7 @@ function collectVars(raw: Record<string, unknown>, overrides: Record<string, str
   return { ...vars, ...overrides };
 }
 
-function validateStep(value: unknown, index: number, flowApp: string | undefined): FlowStep {
+function validateStep(value: unknown, index: number, flowApp: string | undefined, nested = false): FlowStep {
   const raw = parseObject(value, `step ${index}`);
   const actionKeys = Object.keys(raw).filter((key) => key !== "id" && key !== "onFail");
   if (actionKeys.length !== 1) {
@@ -137,6 +156,9 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
   const action = actionKeys[0];
   if (!(STEP_KEYS as readonly string[]).includes(action)) {
     throw new FlowError(`step ${index} has unknown action "${action}"`);
+  }
+  if (nested && action === "retry") {
+    throw new FlowError(`step ${index}: nested retry is not allowed`);
   }
   const key = action as StepKey;
   const step: FlowStep = {};
@@ -165,12 +187,35 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
       };
       break;
     }
+    case "waitGone": {
+      const body = parseObject(raw[key], `step ${index}.waitGone must be an object`);
+      step.waitGone = {
+        sel: requireSelector(body.sel, `step ${index}.waitGone.sel`),
+        timeoutMs: optionalNumber(body.timeoutMs, `step ${index}.waitGone.timeoutMs`),
+      };
+      break;
+    }
     case "click": {
       const body = parseObject(raw[key], `step ${index}.click must be an object`);
-      step.click = {
+      const click: NonNullable<FlowStep["click"]> = {
         sel: requireSelector(body.sel, `step ${index}.click.sel`),
         long: optionalBoolean(body.long, `step ${index}.click.long`),
       };
+      if (body.verifyGone !== undefined) {
+        click.verifyGone = requireSelector(body.verifyGone, `step ${index}.click.verifyGone`);
+      }
+      if (body.verifyPkg !== undefined) {
+        click.verifyPkg = requireString(body.verifyPkg, `step ${index}.click.verifyPkg`);
+      }
+      if (body.verifyText !== undefined) {
+        click.verifyText = requireString(body.verifyText, `step ${index}.click.verifyText`);
+      }
+      if (body.timeoutMs !== undefined) {
+        const timeoutMs = requireNumber(body.timeoutMs, `step ${index}.click.timeoutMs`);
+        if (timeoutMs < 0) throw new FlowError(`step ${index}.click.timeoutMs must be non-negative`);
+        click.timeoutMs = timeoutMs;
+      }
+      step.click = click;
       break;
     }
     case "type": {
@@ -205,16 +250,82 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
     }
     case "assert": {
       const body = parseObject(raw[key], `step ${index}.assert must be an object`);
-      step.assert = {
-        sel: requireSelector(body.sel, `step ${index}.assert.sel`),
-        exists: optionalBoolean(body.exists, `step ${index}.assert.exists`),
+      const hasSel = body.sel !== undefined;
+      const pkg = optionalString(body.pkg, `step ${index}.assert.pkg`);
+      if (!hasSel && pkg === undefined) {
+        throw new FlowError(`step ${index}.assert needs "sel" or "pkg"`);
+      }
+      const exists = optionalBoolean(body.exists, `step ${index}.assert.exists`);
+      const gone = optionalBoolean(body.gone, `step ${index}.assert.gone`);
+      if (exists !== undefined && gone !== undefined) {
+        throw new FlowError(`step ${index}.assert takes "exists" or "gone", not both`);
+      }
+      const assertion: NonNullable<FlowStep["assert"]> = {
         timeoutMs: optionalNumber(body.timeoutMs, `step ${index}.assert.timeoutMs`),
       };
+      if (hasSel) assertion.sel = requireSelector(body.sel, `step ${index}.assert.sel`);
+      if (exists !== undefined) assertion.exists = exists;
+      if (gone !== undefined) assertion.gone = gone;
+      if (pkg !== undefined) assertion.pkg = pkg;
+      step.assert = assertion;
+      break;
+    }
+    case "assertApp": {
+      const body = parseObject(raw[key], `step ${index}.assertApp must be an object`);
+      step.assertApp = { pkg: requireString(body.pkg, `step ${index}.assertApp.pkg`) };
+      break;
+    }
+    case "retry": {
+      const body = parseObject(raw[key], `step ${index}.retry must be an object`);
+      const attempts = requireNumber(body.attempts, `step ${index}.retry.attempts`);
+      if (!Number.isInteger(attempts) || attempts < 1 || attempts > 5) {
+        throw new FlowError(`step ${index}.retry.attempts must be an integer 1..5`);
+      }
+      if (!Array.isArray(body.steps) || body.steps.length === 0) {
+        throw new FlowError(`step ${index}.retry.steps must be a non-empty array`);
+      }
+      const steps = body.steps.map((nested) => validateStep(nested, index, flowApp, true));
+      const delayMs = optionalNumber(body.delayMs, `step ${index}.retry.delayMs`);
+      if (delayMs !== undefined && delayMs < 0) {
+        throw new FlowError(`step ${index}.retry.delayMs must be non-negative`);
+      }
+      step.retry = { steps, attempts, delayMs };
+      break;
+    }
+    case "setVar": {
+      const body = parseObject(raw[key], `step ${index}.setVar must be an object`);
+      const name = requireString(body.name, `step ${index}.setVar.name`);
+      let value: string | undefined;
+      if (body.value !== undefined) {
+        if (typeof body.value !== "string") throw new FlowError(`step ${index}.setVar.value must be a string`);
+        value = body.value;
+      }
+      const sel = body.sel === undefined ? undefined : requireSelector(body.sel, `step ${index}.setVar.sel`);
+      if ((value === undefined) === (sel === undefined)) {
+        throw new FlowError(`step ${index}.setVar needs exactly one of "value" or "sel"`);
+      }
+      const fieldRaw = optionalString(body.field, `step ${index}.setVar.field`);
+      if (fieldRaw !== undefined && !VAR_FIELDS.includes(fieldRaw as FlowVarField)) {
+        throw new FlowError(`step ${index}.setVar.field must be one of ${VAR_FIELDS.join(", ")}`);
+      }
+      if (fieldRaw !== undefined && sel === undefined) {
+        throw new FlowError(`step ${index}.setVar.field is only valid with "sel"`);
+      }
+      const setVar: NonNullable<FlowStep["setVar"]> = { name };
+      if (value !== undefined) setVar.value = value;
+      if (sel !== undefined) setVar.sel = sel;
+      if (fieldRaw !== undefined) setVar.field = fieldRaw as FlowVarField;
+      step.setVar = setVar;
       break;
     }
     case "screenshot": {
       const body = parseObject(raw[key], `step ${index}.screenshot must be an object`);
-      step.screenshot = { path: requireString(body.path, `step ${index}.screenshot.path`) };
+      const path = optionalString(body.path, `step ${index}.screenshot.path`);
+      const varName = optionalString(body.var, `step ${index}.screenshot.var`);
+      if (path === undefined && varName === undefined) {
+        throw new FlowError(`step ${index}.screenshot needs "path" or "var"`);
+      }
+      step.screenshot = { path, var: varName };
       break;
     }
     case "sleep":
@@ -230,6 +341,28 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
   return step;
 }
 
+function validateGuards(value: unknown): FlowGuard[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new FlowError(`guards must be an array`);
+  if (value.length > 8) throw new FlowError(`guards allows at most 8 entries`);
+  return value.map((raw, i) => {
+    const body = parseObject(raw, `guards[${i}]`);
+    const action = requireString(body.action, `guards[${i}].action`);
+    if (action !== "click" && action !== "back" && action !== "home") {
+      throw new FlowError(`guards[${i}].action must be "click", "back" or "home"`);
+    }
+    const cooldownMs = optionalNumber(body.cooldownMs, `guards[${i}].cooldownMs`);
+    if (cooldownMs !== undefined && cooldownMs < 0) {
+      throw new FlowError(`guards[${i}].cooldownMs must be non-negative`);
+    }
+    return {
+      sel: requireSelector(body.sel, `guards[${i}].sel`),
+      action,
+      ...(cooldownMs === undefined ? {} : { cooldownMs }),
+    };
+  });
+}
+
 function validateFlow(substituted: unknown, file: string): Flow {
   const root = parseObject(substituted, `${file}: flow`);
   const name = root.name === undefined ? "flow" : requireString(root.name, "name");
@@ -237,7 +370,8 @@ function validateFlow(substituted: unknown, file: string): Flow {
   if (!Array.isArray(root.steps)) throw new FlowError(`${file}: steps must be an array`);
   const steps = root.steps.map((raw, i) => validateStep(raw, i + 1, app));
   if (steps.length === 0) throw new FlowError(`${file}: flow has no steps`);
-  return { name, app, steps };
+  const guards = validateGuards(root.guards);
+  return { name, app, steps, guards };
 }
 
 function actionKey(step: FlowStep): StepKey {
@@ -255,6 +389,64 @@ async function waitAbsent(client: BridgeClient, sel: Selector, timeoutMs: number
     const left = deadline - Date.now();
     if (left <= 0) throw new AssertionError(`node still exists: ${JSON.stringify(sel)}`);
     await sleep(Math.min(POLL_MS, left));
+  }
+}
+
+/**
+ * Flow-level traps evaluated before every step. A guard that matches performs
+ * its action once, then goes quiet for its cooldown. Guard failures are logged
+ * and never fail the flow.
+ */
+class GuardRunner {
+  private readonly lastRun: (number | undefined)[];
+
+  constructor(
+    private readonly client: BridgeClient,
+    private readonly guards: FlowGuard[],
+  ) {
+    this.lastRun = guards.map(() => undefined);
+  }
+
+  private report(message: string): void {
+    process.stderr.write(`${message}\n`);
+  }
+
+  async maybeRun(vars: Record<string, string>): Promise<void> {
+    for (let i = 0; i < this.guards.length; i++) {
+      const guard = substitute(this.guards[i], vars) as FlowGuard;
+      const cooldownMs = guard.cooldownMs ?? GUARD_COOLDOWN_MS;
+      const now = Date.now();
+      const last = this.lastRun[i];
+      if (last !== undefined && now - last < cooldownMs) continue;
+
+      let found: NodeHandle | null;
+      try {
+        found = await selectorBuilder(this.client, guard.sel).findOne();
+      } catch (err) {
+        this.report(`guard: ${guard.action} lookup failed: ${errorText(err)}`);
+        continue;
+      }
+      if (!found) continue;
+
+      this.lastRun[i] = now;
+      const label = found.text() || found.desc() || found.id() || JSON.stringify(guard.sel);
+      try {
+        if (guard.action === "click") {
+          const res = await this.client.call(
+            "click",
+            { key: found.key(), expect: expectOf(found.node) },
+            GUARD_TIMEOUT_MS,
+          );
+          if (!res.ok) throw new ApiError(res.error ?? "click failed", res.code ?? "device_error");
+        } else {
+          const res = await this.client.call("key", { name: guard.action }, GUARD_TIMEOUT_MS);
+          if (!res.ok) throw new ApiError(res.error ?? "key failed", res.code ?? "device_error");
+        }
+        this.report(`guard: ${guard.action} ${label}`);
+      } catch (err) {
+        this.report(`guard: ${guard.action} ${label} failed: ${errorText(err)}`);
+      }
+    }
   }
 }
 
@@ -276,74 +468,174 @@ async function locateTypingTarget(
   return null;
 }
 
-async function executeStep(client: BridgeClient, api: Api, step: FlowStep, jsonMode: boolean): Promise<unknown> {
-  if (step.launch) {
-    await api.launch(step.launch.app, step.launch.timeoutMs);
-    return { pkg: step.launch.app };
+async function executeStep(
+  client: BridgeClient,
+  api: Api,
+  step: FlowStep,
+  jsonMode: boolean,
+  vars: Record<string, string>,
+  guards: GuardRunner | null,
+): Promise<unknown> {
+  if (guards) await guards.maybeRun(vars);
+
+  // Retry groups must not be substituted up front: nested steps read live vars,
+  // so a setVar inside the group is visible to later steps of the same attempt.
+  if (step.retry) {
+    const { steps, attempts, delayMs = 0 } = step.retry;
+    let lastError: unknown = new FlowError("retry: no attempts");
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      try {
+        for (const nested of steps) {
+          await executeStep(client, api, nested, jsonMode, vars, guards);
+        }
+        return { attempts: attempt };
+      } catch (err) {
+        lastError = err;
+        if (attempt < attempts && delayMs > 0) await api.sleep(delayMs);
+      }
+    }
+    throw lastError;
   }
-  if (step.waitFor) {
-    const found = await api.waitFor(step.waitFor.sel, step.waitFor.timeoutMs ?? 10000);
+  const resolved = substitute(step, vars) as FlowStep;
+  if (resolved.launch) {
+    await api.launch(resolved.launch.app, resolved.launch.timeoutMs);
+    return { pkg: resolved.launch.app };
+  }
+  if (resolved.waitFor) {
+    const found = await api.waitFor(resolved.waitFor.sel, resolved.waitFor.timeoutMs ?? 10000);
     return { key: found.key(), text: found.text() };
   }
-  if (step.click) {
-    const found = await selectorBuilder(client, step.click.sel).findOne();
-    if (!found) throw new ApiError(`no node matched ${JSON.stringify(step.click.sel)}`, "not_found");
-    const clicked = await found.click(step.click.long === true);
-    return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
+  if (resolved.waitGone) {
+    const { sel, timeoutMs = 5000 } = resolved.waitGone;
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    const builder = selectorBuilder(client, sel);
+    for (;;) {
+      if (!(await builder.findOne())) return { gone: true };
+      const left = deadline - Date.now();
+      if (left <= 0) throw new ApiError(`selector still present: ${JSON.stringify(sel)}`, "timeout");
+      await sleep(Math.min(POLL_MS, left));
+    }
   }
-  if (step.type) {
-    const found = await locateTypingTarget(client, step.type);
+  if (resolved.click) {
+    const click = resolved.click;
+    const verifyRequested =
+      click.verifyGone !== undefined || click.verifyPkg !== undefined || click.verifyText !== undefined;
+    const found = await selectorBuilder(client, click.sel).findOne();
+    if (!found) throw new ApiError(`no node matched ${JSON.stringify(click.sel)}`, "not_found");
+    if (!verifyRequested) {
+      const clicked = await found.click(click.long === true);
+      return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
+    }
+    // The bridge caps verification near 55 s; clamp so callers can pass big numbers.
+    const verifyTimeout = Math.min(Math.max(click.timeoutMs ?? 3000, 0), 55000);
+    const verify: ActVerify = { timeoutMs: verifyTimeout };
+    if (click.verifyGone) {
+      const goneNode = await selectorBuilder(client, click.verifyGone).findOne();
+      if (goneNode) verify.goneKey = goneNode.key();
+    }
+    if (click.verifyText !== undefined) verify.appearText = click.verifyText;
+    if (click.verifyPkg !== undefined) verify.pkg = click.verifyPkg;
+    const result = await act(client, {
+      action: click.long === true ? "longClick" : "click",
+      key: found.key(),
+      expect: expectOf(found.node),
+      verify,
+    });
+    if (!result.verified) throw new AssertionError("verification failed");
+    return {
+      key: result.acted.key,
+      text: result.acted.text,
+      byCoord: result.acted.byCoord,
+      verified: true,
+    };
+  }
+  if (resolved.type) {
+    const found = await locateTypingTarget(client, resolved.type);
     if (found) {
-      await found.setText(step.type.text, step.type.clear === true);
-      return { key: found.key(), text: step.type.text };
+      await found.setText(resolved.type.text, resolved.type.clear === true);
+      return { key: found.key(), text: resolved.type.text };
     }
-    const res = await client.call("setText", { text: step.type.text, clear: step.type.clear });
+    const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
     if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
-    return { text: step.type.text };
+    return { text: resolved.type.text };
   }
-  if (step.swipe) {
-    await api.swipe(step.swipe.x1, step.swipe.y1, step.swipe.x2, step.swipe.y2, step.swipe.ms);
+  if (resolved.swipe) {
+    await api.swipe(resolved.swipe.x1, resolved.swipe.y1, resolved.swipe.x2, resolved.swipe.y2, resolved.swipe.ms);
     return undefined;
   }
-  if (step.key) {
-    await api.key(step.key.name);
-    return { name: step.key.name };
+  if (resolved.key) {
+    await api.key(resolved.key.name);
+    return { name: resolved.key.name };
   }
-  if (step.assert) {
-    const exists = step.assert.exists !== false;
-    const timeoutMs = step.assert.timeoutMs ?? 5000;
-    if (exists) {
-      try {
-        await api.waitFor(step.assert.sel, timeoutMs);
-      } catch (err) {
-        if (err instanceof WaitTimeoutError) {
-          throw new AssertionError(`expected node missing: ${JSON.stringify(step.assert.sel)}`);
-        }
-        throw err;
-      }
-      return { exists: true };
+  if (resolved.assertApp) {
+    const current = await api.currentPackage();
+    if (current !== resolved.assertApp.pkg) {
+      throw new AssertionError(`app is ${current}, expected ${resolved.assertApp.pkg}`);
     }
-    await waitAbsent(client, step.assert.sel, timeoutMs);
-    return { exists: false };
+    return { pkg: current };
   }
-  if (step.screenshot) {
+  if (resolved.assert) {
+    const assertion = resolved.assert;
+    const timeoutMs = assertion.timeoutMs ?? 5000;
+    if (assertion.pkg !== undefined) {
+      const current = await api.currentPackage();
+      if (current !== assertion.pkg) throw new AssertionError(`app is ${current}, expected ${assertion.pkg}`);
+    }
+    if (assertion.sel !== undefined) {
+      const absent = assertion.gone === true || (assertion.gone === undefined && assertion.exists === false);
+      if (absent) {
+        await waitAbsent(client, assertion.sel, timeoutMs);
+      } else {
+        try {
+          await api.waitFor(assertion.sel, timeoutMs);
+        } catch (err) {
+          if (err instanceof WaitTimeoutError) {
+            throw new AssertionError(`expected node missing: ${JSON.stringify(assertion.sel)}`);
+          }
+          throw err;
+        }
+      }
+    }
+    return {
+      ...(assertion.sel === undefined ? {} : { exists: assertion.gone !== true && assertion.exists !== false }),
+      ...(assertion.pkg === undefined ? {} : { pkg: assertion.pkg }),
+    };
+  }
+  if (resolved.setVar) {
+    const setVar = resolved.setVar;
+    if (setVar.value !== undefined) {
+      vars[setVar.name] = setVar.value;
+      return { name: setVar.name, value: setVar.value };
+    }
+    const sel = setVar.sel as Selector;
+    const found = await selectorBuilder(client, sel).findOne();
+    if (!found) throw new ApiError(`no node matched ${JSON.stringify(sel)}`, "not_found");
+    const field: FlowVarField = setVar.field ?? "text";
+    const value =
+      field === "text" ? found.text() : field === "desc" ? found.desc() : field === "id" ? found.id() : found.cls();
+    vars[setVar.name] = value;
+    return { name: setVar.name, value };
+  }
+  if (resolved.screenshot) {
+    const path = resolved.screenshot.path ?? `axshot-${Date.now()}.png`;
     const shot = await api.screenshot();
-    mkdirSync(dirname(step.screenshot.path), { recursive: true });
-    writeFileSync(step.screenshot.path, Buffer.from(shot.png, "base64"));
-    return { path: step.screenshot.path, width: shot.width, height: shot.height };
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, Buffer.from(shot.png, "base64"));
+    if (resolved.screenshot.var !== undefined) vars[resolved.screenshot.var] = path;
+    return { path, width: shot.width, height: shot.height };
   }
-  if (step.sleep !== undefined) {
-    await api.sleep(step.sleep);
+  if (resolved.sleep !== undefined) {
+    await api.sleep(resolved.sleep);
     return undefined;
   }
-  if (step.toast !== undefined) {
-    api.toast(step.toast);
+  if (resolved.toast !== undefined) {
+    api.toast(resolved.toast);
     return undefined;
   }
-  if (step.log !== undefined) {
-    if (jsonMode) process.stderr.write(`${step.log}\n`);
-    else api.log(step.log);
-    return { text: step.log };
+  if (resolved.log !== undefined) {
+    if (jsonMode) process.stderr.write(`${resolved.log}\n`);
+    else api.log(resolved.log);
+    return { text: resolved.log };
   }
   throw new FlowError("unsupported step");
 }
@@ -351,6 +643,7 @@ async function executeStep(client: BridgeClient, api: Api, step: FlowStep, jsonM
 function stepExitCode(err: unknown): number {
   if (err instanceof AssertionError) return 5;
   if (err instanceof BridgeError) return /timed? ?out|abort/i.test(err.message) ? 4 : 3;
+  if (err instanceof OpError && err.code === "timeout") return 4;
   if (err instanceof ApiError && err.code === "timeout") return 4;
   return 1;
 }
@@ -381,16 +674,18 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   }
 
   let flow: Flow;
+  let vars: Record<string, string> = {};
   try {
     const root = parseObject(parsed, `${file}: flow`);
-    const vars = collectVars(root, opts.vars ?? {});
-    flow = validateFlow(substitute(root, vars), file);
+    vars = collectVars(root, opts.vars ?? {});
+    flow = validateFlow(root, file);
   } catch (err) {
     process.stderr.write(`ax flow: ${errorText(err)}\n`);
     return 2;
   }
 
   const api = createApi(client);
+  const guards = flow.guards && flow.guards.length > 0 ? new GuardRunner(client, flow.guards) : null;
   let exitCode = 0;
 
   for (let i = 0; i < flow.steps.length; i++) {
@@ -399,7 +694,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     const label = step.id ?? actionKey(step);
     const started = Date.now();
     try {
-      const value = await executeStep(client, api, step, opts.json === true);
+      const value = await executeStep(client, api, step, opts.json === true, vars, guards);
       const ms = Date.now() - started;
       if (opts.json) {
         const record: Record<string, unknown> = { index, step: label, ok: true, ms };
