@@ -85,8 +85,17 @@ sleep 1
 
 echo "== launch by package"
 ax launch com.android.settings >/dev/null || fail "launch failed"
-PKG_NOW=$(ax tree --json | jq -r '.pkg')
-[ "$PKG_NOW" = "com.android.settings" ] || fail "launch did not activate Settings (pkg=$PKG_NOW)"
+PKG_NOW=""
+for _ in $(seq 1 20); do
+  PKG_NOW=$(ax tree --json | jq -r '.pkg')
+  [ "$PKG_NOW" = "com.android.settings" ] && break
+  sleep 0.5
+done
+if [ "$PKG_NOW" != "com.android.settings" ]; then
+  adb shell dumpsys window 2>/dev/null | grep -E "mCurrentFocus|mFocusedApp" >&2 || true
+  adb shell dumpsys activity activities 2>/dev/null | grep -E "ResumedActivity" | head -3 >&2 || true
+  fail "launch did not activate Settings (pkg=$PKG_NOW)"
+fi
 ok "launch"
 
 echo "== swipe + screenshot"

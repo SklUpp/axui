@@ -84,6 +84,26 @@ final class UiTree {
         try {
             List<AccessibilityWindowInfo> windows = service.getWindows();
             if (windows != null) {
+                AccessibilityWindowInfo best = null;
+                for (int i = 0; i < windows.size(); i++) {
+                    AccessibilityWindowInfo window = windows.get(i);
+                    if (window == null) {
+                        continue;
+                    }
+                    if (window.isActive()) {
+                        best = window;
+                        break;
+                    }
+                    if (best == null && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        best = window;
+                    }
+                }
+                if (best != null) {
+                    AccessibilityNodeInfo candidate = best.getRoot();
+                    if (candidate != null) {
+                        return candidate;
+                    }
+                }
                 for (int i = 0; i < windows.size(); i++) {
                     AccessibilityWindowInfo window = windows.get(i);
                     if (window == null) {
