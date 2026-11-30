@@ -121,6 +121,7 @@ public final class MainActivity extends Activity {
         add(tokenView, 4);
 
         Button copy = new Button(this);
+        copy.setAllCaps(false);
         copy.setText(R.string.copy);
         copy.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -144,6 +145,7 @@ public final class MainActivity extends Activity {
         add(endpoint, 4);
 
         Button settings = new Button(this);
+        settings.setAllCaps(false);
         settings.setText(R.string.open_settings);
         settings.setOnClickListener(new View.OnClickListener() {
             @Override
