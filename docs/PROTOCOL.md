@@ -110,7 +110,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | op | args | value |
 |---|---|---|
 | `ping` | `{}` | `{ready, sdk, model}` |
-| `tree` | `{depth?, visibleOnly?}` | `TreeInfo` (§2) |
+| `tree` | `{depth?, visibleOnly?, includeActions?}` | `TreeInfo` (§2) |
 | `click` | `{key? | x?, y?, long?, expect?}` | `{clicked:{key,text,bounds,byCoord}, ms}` |
 | `setText` | `{key?, text, clear?}` | `{key, text}` |
 | `swipe` | `{x1,y1,x2,y2,ms?}` | `{ms}` |
@@ -131,8 +131,18 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 falling back to a centre-point gesture when the action reports failure. `click` with `x,y` is a raw tap.
 `long:true` uses long-press (action or 600 ms gesture). Bounds are [left, top, right, bottom] in pixels.
 
-`launch` starts `getLaunchIntentForPackage(pkg)` with `FLAG_ACTIVITY_NEW_TASK`, then waits until the active
-package equals `pkg`. Unknown/not-launchable package → `code:"not_found"`.
+`launch` starts `getLaunchIntentForPackage(pkg)` with `FLAG_ACTIVITY_NEW_TASK`, then waits until `pkg` is
+active. Success also accepts any active or focused window owned by `pkg` (not only the root package).
+`timeoutMs` is capped at 58000. A `startActivity` exception is surfaced in the error instead of being
+swallowed. If the package is not active after ~2.5 s the intent is issued once more; after ~5 s it
+presses `GLOBAL_ACTION_HOME` and re-issues once more, then waits out the remaining timeout. Unknown or
+not-launchable package → `code:"not_found"`; timeout → `504` with the active-package/window diagnostic.
+
+Background activity launch (API 29+) can silently block `launch` while a system screen such as
+Settings' Accessibility page is foreground. `SYSTEM_ALERT_WINDOW` is an explicit BAL exemption: grant
+`Display over other apps` to axbridge (MainActivity button, or
+`adb shell appops set dev.axui.bridge SYSTEM_ALERT_WINDOW allow`) for reliable launches. Without it the
+re-issue/HOME fallbacks may still time out, and the timeout error includes a grant hint.
 
 `setText` uses `ACTION_SET_TEXT` on the target (or focused) editable; `clear:true` sends an empty value first.
 Non-editable target → `code:"not_found"`.
@@ -169,6 +179,8 @@ not an error. The caller's HTTP deadline must exceed `timeoutMs + 2000`.
 - `verify` polls every 120 ms until `timeoutMs` (default 3000): `goneKey` must not resolve in the tree,
   `appearText` must match a node's text/desc exactly or else as a substring, and `pkg` must be the active
   package — all provided conditions ANDed. `verified:false` on timeout; the action itself still succeeded.
+  A keyed `goneKey` resolves against the **unpruned** tree, while client tree dumps default to
+  `visibleOnly`; a node that is merely hidden still counts as present for `goneKey`.
 - Result: `{acted:{key,sid,action,text,bounds,byCoord}, verified, deduped?, observed:{pkg,activity,hash}, ms}`.
   `observed` is the tree after action/verification.
 

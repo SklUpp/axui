@@ -251,10 +251,10 @@ final class UiTree {
                 break;
         }
         if (Build.VERSION.SDK_INT >= 23) {
-            if (id == AccessibilityNodeInfo.ACTION_SCROLL_LEFT) {
+            if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.getId()) {
                 return "scrollLeft";
             }
-            if (id == AccessibilityNodeInfo.ACTION_SCROLL_RIGHT) {
+            if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT.getId()) {
                 return "scrollRight";
             }
         }

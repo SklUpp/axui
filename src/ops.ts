@@ -313,7 +313,7 @@ export async function launchApp(
   target: string,
   opts: LaunchOptions = {},
 ): Promise<LaunchResult> {
-  const timeoutMs = opts.timeoutMs ?? 10000;
+  const timeoutMs = Math.min(opts.timeoutMs ?? 10000, 58000);
   let pkg = target;
   if (!target.includes(".")) {
     const appsRes = await client.call("apps");

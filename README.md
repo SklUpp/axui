@@ -101,6 +101,12 @@ Selector flags build one AND-group; `--or` starts another. Shorthand when no fla
 given: `#id`, `~desc`, `.cls`, `*substring`, `==exact`, otherwise exact text. Full flag
 list and exit codes: [docs/PROTOCOL.md §5](docs/PROTOCOL.md#5-cli).
 
+`ax launch` is more reliable when axbridge holds the **Display over other apps** grant
+(`SYSTEM_ALERT_WINDOW`, an explicit background-activity-launch exemption). MainActivity has an
+“Allow launching apps” button (status line shows `Overlay: granted|not granted`); in CI:
+`adb shell appops set dev.axui.bridge SYSTEM_ALERT_WINDOW allow`. Without it, `launch` retries
+(re-issue at ~2.5 s, HOME + re-issue at ~5 s) and may time out on some system screens.
+
 ## Output streams and exit codes
 
 Human-readable output goes to **stderr**; machine output (`--json`, `--flat`) goes to

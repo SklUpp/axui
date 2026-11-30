@@ -11,6 +11,7 @@ export interface SchemaFlag {
   required?: boolean;
   default?: string | number | boolean;
   values?: string[];
+  note?: string;
 }
 
 export interface SchemaCommand {
@@ -245,7 +246,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "focus", type: "boolean" },
         { name: "key", type: "string" },
         { name: "sid", type: "string" },
-        { name: "verify-gone", type: "string" },
+        { name: "verify-gone", type: "boolean", note: "bare flag, or --verify-gone=<key>" },
         { name: "verify-text", type: "string" },
         { name: "verify-pkg", type: "string" },
         { name: "timeout", type: "number", default: 3000 },

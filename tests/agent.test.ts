@@ -662,3 +662,35 @@ describe("act edge cases", () => {
     expect(obj(list(doc.windows)[0]).pkg).toBe(SETTINGS);
   });
 });
+
+describe("act verify forms", () => {
+  test("--verify-gone=<key> names the disappeared key", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["type", "#username", "--text", "bob"], env);
+    const result = await runCli(
+      ["act", "--text", "Login", "--click", "--json", "--verify-gone=0.3"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.verified).toBe(true);
+    expect(obj(doc.acted).key).toBe("0.3");
+  });
+
+  test("sid + bare --verify-gone ANDs with a failing device verify-text", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    await runCli(["type", "#username", "--text", "bob"], env);
+    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    const sid = String(findNode(tree.root, "text", "Login")?.sid ?? "");
+    const result = await runCli(
+      ["act", "--sid", sid, "--click", "--json", "--verify-gone", "--verify-text", "Nope", "--timeout", "100"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.verified).toBe(false);
+    expect(obj(doc.acted).text).toBe("Login");
+  });
+});

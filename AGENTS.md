@@ -75,6 +75,11 @@ JSON modes.
 Mutating commands emit `{"ok":true,"action":…,…}` on stdout:
 `click`, `type`, `swipe`, `key`, `launch`, `screenshot`.
 
+`ax launch` needs the **Display over other apps** grant (`SYSTEM_ALERT_WINDOW`) for reliable
+background starts on API 29+; without it the op retries/HOMEs and can time out on system
+screens. Grant it via MainActivity’s “Allow launching apps” button or
+`adb shell appops set dev.axui.bridge SYSTEM_ALERT_WINDOW allow`.
+
 One human-mode exception writes to stdout: `ax shot` prints the PNG filename there
 (`--json` switches it to the screenshot document).
 

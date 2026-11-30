@@ -26,6 +26,9 @@ adb shell settings put global animator_duration_scale 0
 echo "== enable accessibility service"
 adb shell settings put secure enabled_accessibility_services "$SERVICE"
 adb shell settings put secure accessibility_enabled 1
+# SYSTEM_ALERT_WINDOW is an explicit background-activity-launch exemption on
+# API 29+; without it launches from Settings' Accessibility page can be blocked.
+adb shell appops set "$PKG" SYSTEM_ALERT_WINDOW allow || true
 adb shell am start -n "$PKG/.MainActivity" >/dev/null
 
 echo "== forward the loopback port and wait for the bridge"

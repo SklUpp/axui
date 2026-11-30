@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -39,6 +40,7 @@ public final class MainActivity extends Activity {
     private TokenStore tokens;
     private LinearLayout root;
     private TextView statusView;
+    private TextView overlayView;
     private TextView tokenView;
 
     @Override
@@ -93,6 +95,10 @@ public final class MainActivity extends Activity {
         hint.setTextSize(14f);
         hint.setTextColor(MUTED);
         add(hint, 6);
+
+        overlayView = new TextView(this);
+        overlayView.setTextSize(15f);
+        add(overlayView, 8);
 
         TextView testLabel = new TextView(this);
         testLabel.setText("Test input");
@@ -155,6 +161,17 @@ public final class MainActivity extends Activity {
         });
         add(settings, 26);
 
+        Button overlay = new Button(this);
+        overlay.setAllCaps(false);
+        overlay.setText("Allow launching apps");
+        overlay.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                openOverlaySettings();
+            }
+        });
+        add(overlay, 10);
+
         TextView setup = new TextView(this);
         setup.setText(R.string.setup_text);
         setup.setTextSize(15f);
@@ -173,6 +190,9 @@ public final class MainActivity extends Activity {
         if (!token.contentEquals(tokenView.getText())) {
             tokenView.setText(token);
         }
+        boolean overlays = Settings.canDrawOverlays(this);
+        overlayView.setText(overlays ? "Overlay: granted" : "Overlay: not granted");
+        overlayView.setTextColor(overlays ? CONNECTED : DISCONNECTED);
     }
 
     private void copyToken() {
@@ -190,6 +210,16 @@ public final class MainActivity extends Activity {
             startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
         } catch (ActivityNotFoundException e) {
             Toast.makeText(this, R.string.status_hint, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void openOverlaySettings() {
+        try {
+            Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName()));
+            startActivity(intent);
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(this, "Cannot open overlay settings", Toast.LENGTH_LONG).show();
         }
     }
 

@@ -18,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -436,7 +437,7 @@ final class Actions {
         if (pkg == null || pkg.isEmpty()) {
             return Result.fail("bad_request", "pkg required", 400);
         }
-        long limit = timeoutMs(a, DEFAULT_CMD_TIMEOUT_MS);
+        long limit = Math.min(timeoutMs(a, DEFAULT_CMD_TIMEOUT_MS), 58000L);
         Intent intent;
         try {
             intent = service.getPackageManager().getLaunchIntentForPackage(pkg);
@@ -453,6 +454,8 @@ final class Actions {
         }
 
         long started = System.currentTimeMillis();
+        boolean canOverlay = Settings.canDrawOverlays(service);
+        boolean balHint = false;
         boolean resent = false;
         boolean homed = false;
         String lastError = null;
@@ -463,6 +466,9 @@ final class Actions {
                 Json.put(value, "pkg", pkg);
                 Json.put(value, "ms", elapsed);
                 return Result.ok(value);
+            }
+            if (!canOverlay && elapsed >= 2500L) {
+                balHint = true;
             }
             if (elapsed >= limit) {
                 break;
@@ -494,6 +500,10 @@ final class Actions {
         String detail = "package did not become active";
         if (lastError != null) {
             detail = detail + " (" + lastError + ")";
+        }
+        if (balHint) {
+            detail = detail
+                    + "; grant 'Display over other apps' to axbridge (background activity launch is blocked)";
         }
         return Result.fail("timeout", detail, 504);
     }
@@ -943,20 +953,20 @@ final class Actions {
                 if (direction == null || direction.isEmpty()) {
                     direction = "forward";
                 }
-                int scrollAction = -1;
+                AccessibilityNodeInfo.AccessibilityAction scrollAction = null;
                 if ("forward".equals(direction)) {
-                    scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+                    scrollAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD;
                 } else if ("backward".equals(direction)) {
-                    scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+                    scrollAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD;
                 } else if ("left".equals(direction)) {
                     if (Build.VERSION.SDK_INT >= 23) {
-                        scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_LEFT;
+                        scrollAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT;
                     } else {
                         failure = "unsupported_action";
                     }
                 } else if ("right".equals(direction)) {
                     if (Build.VERSION.SDK_INT >= 23) {
-                        scrollAction = AccessibilityNodeInfo.ACTION_SCROLL_RIGHT;
+                        scrollAction = AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT;
                     } else {
                         failure = "unsupported_action";
                     }

@@ -191,7 +191,7 @@ async function cmdLaunch(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["timeout", "json"]);
   if (parsed.positionals.length !== 1) throw new UsageError("launch needs exactly one package or label");
-  const timeoutMs = numberFlag(parsed.flags, "timeout", 10000) ?? 10000;
+  const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 10000) ?? 10000, 58000);
   if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
   const result = await launchApp(clientFromEnv(), parsed.positionals[0], { timeoutMs });
   if (hasFlag(parsed.flags, "json")) {
