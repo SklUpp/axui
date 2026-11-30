@@ -90,8 +90,8 @@ ok "tree --since"
 CLICK_KEY=$(ax tree --json | jq -r '[.root | recurse(.children[]?) | select(.text == "Open accessibility settings")][0].key')
 [ -n "$CLICK_KEY" ] && [ "$CLICK_KEY" != "null" ] || fail "settings button key missing"
 BATCH_JSON=$(jq -nc --arg k "$CLICK_KEY" \
-  '{steps:[{op:"click",args:{key:$k}},{op:"idle",args:{timeoutMs:1000}},{op:"key",args:{name:"back"}}]}')
-ax batch --json "$BATCH_JSON" >"$WORK/batch.out" || fail "batch failed"
+  '{steps:[{op:"act",args:{key:$k,action:"click"}},{op:"idle",args:{timeoutMs:1000}},{op:"key",args:{name:"back"}}]}')
+ax batch --json "$BATCH_JSON" >"$WORK/batch.out" || fail "batch failed: $(cat "$WORK/batch.out")"
 jq -e '.ok == true and (.results | length == 3) and ([.results[].ok] | all)' "$WORK/batch.out" >/dev/null \
   || fail "batch json: $(cat "$WORK/batch.out")"
 sleep 1
