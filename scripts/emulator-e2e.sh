@@ -17,6 +17,8 @@ ax() { bun src/cli.ts "$@"; }
 
 echo "== install $APK"
 adb install -r "$APK" >/dev/null
+adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
+adb shell svc power stayon true >/dev/null 2>&1 || true
 adb shell settings put global window_animation_scale 0
 adb shell settings put global transition_animation_scale 0
 adb shell settings put global animator_duration_scale 0
@@ -26,14 +28,21 @@ adb shell settings put secure enabled_accessibility_services "$SERVICE"
 adb shell settings put secure accessibility_enabled 1
 adb shell am start -n "$PKG/.MainActivity" >/dev/null
 
-echo "== wait for the loopback bridge"
+echo "== forward the loopback port and wait for the bridge"
+adb forward tcp:9318 tcp:9318 >/dev/null
 code=000
 for _ in $(seq 1 90); do
   code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health" || true)
   [ "$code" = "401" ] && break
   sleep 1
 done
-[ "$code" = "401" ] || fail "bridge is not listening (last HTTP $code)"
+if [ "$code" != "401" ]; then
+  echo "--- accessibility state" >&2
+  adb shell dumpsys accessibility 2>/dev/null | grep -iE "axbridge|enabled services" | head -10 >&2 || true
+  echo "--- recent logcat" >&2
+  adb logcat -d -t 400 2>/dev/null | grep -iE "axui|axbridge|AndroidRuntime" | tail -30 >&2 || true
+  fail "bridge is not listening (last HTTP $code)"
+fi
 
 TOKEN=$(adb shell run-as "$PKG" cat shared_prefs/axbridge.xml | tr -d '\r' \
   | sed -n 's/.*name="token">\([0-9a-f]\{16\}\)<.*/\1/p')
