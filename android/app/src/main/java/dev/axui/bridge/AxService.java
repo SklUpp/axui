@@ -1,6 +1,11 @@
 package dev.axui.bridge;
 
 import android.accessibilityservice.AccessibilityService;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.util.Log;
@@ -17,6 +22,8 @@ public final class AxService extends AccessibilityService {
 
     private static final String TAG = "axbridge";
     private static final long UI_COALESCE_MS = 250L;
+    private static final String CHANNEL_ID = "axbridge";
+    private static final int NOTIFICATION_ID = 1;
 
     private static volatile AxService instance;
 
@@ -46,6 +53,8 @@ public final class AxService extends AccessibilityService {
         lastAccessibilityEventMs = startedAt;
         lastUiAt = 0L;
         lastUiSignature = "";
+
+        enterForeground();
 
         ApiServer previous = server;
         server = null;
@@ -136,10 +145,58 @@ public final class AxService extends AccessibilityService {
     @Override
     public void onDestroy() {
         stopServer();
+        exitForeground();
         if (instance == this) {
             instance = null;
         }
         super.onDestroy();
+    }
+
+    /** Runs the bridge as a foreground service so background activity launches stay permitted. */
+    private void enterForeground() {
+        try {
+            NotificationManager manager =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null && manager.getNotificationChannel(CHANNEL_ID) == null) {
+                NotificationChannel channel = new NotificationChannel(
+                        CHANNEL_ID, "axbridge", NotificationManager.IMPORTANCE_LOW);
+                channel.setDescription("Accessibility bridge connection status");
+                channel.setSound(null, null);
+                channel.enableVibration(false);
+                channel.setShowBadge(false);
+                manager.createNotificationChannel(channel);
+            }
+            startForeground(NOTIFICATION_ID, buildNotification());
+            Log.i(TAG, "foreground notification posted");
+        } catch (RuntimeException e) {
+            Log.e(TAG, "cannot enter foreground", e);
+        }
+    }
+
+    private void exitForeground() {
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE);
+        } catch (RuntimeException e) {
+            Log.e(TAG, "cannot leave foreground", e);
+        }
+    }
+
+    private Notification buildNotification() {
+        Intent launch = new Intent(this, MainActivity.class);
+        PendingIntent content = PendingIntent.getActivity(this, 0, launch,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_sync)
+                .setContentTitle("axbridge")
+                .setContentText("Accessibility bridge connected")
+                .setContentIntent(content)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setShowWhen(false)
+                .setCategory(Notification.CATEGORY_SERVICE)
+                .setPriority(Notification.PRIORITY_LOW)
+                .build();
     }
 
     private void stopServer() {

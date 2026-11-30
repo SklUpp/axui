@@ -1,14 +1,17 @@
 package dev.axui.bridge;
 
+import android.Manifest;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -27,6 +30,7 @@ public final class MainActivity extends Activity {
     private static final int CONNECTED = Color.rgb(27, 94, 32);
     private static final int DISCONNECTED = Color.rgb(183, 28, 28);
     private static final int MUTED = Color.rgb(97, 97, 97);
+    private static final int REQUEST_NOTIFICATIONS = 1001;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable refresh = new Runnable() {
@@ -48,6 +52,22 @@ public final class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         tokens = new TokenStore(this);
         buildUi();
+        ensureNotificationPermission();
+    }
+
+    /** API 33+: the foreground notification is optional; a denial must not break anything. */
+    private void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33
+                || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                        == PackageManager.PERMISSION_GRANTED) {
+            return;
+        }
+        try {
+            requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS},
+                    REQUEST_NOTIFICATIONS);
+        } catch (RuntimeException e) {
+            // No activity result handler: a failure here only hides the notification.
+        }
     }
 
     @Override
