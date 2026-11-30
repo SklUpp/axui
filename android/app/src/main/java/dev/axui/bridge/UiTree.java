@@ -165,6 +165,49 @@ final class UiTree {
         return null;
     }
 
+    /**
+     * Root of an application window, preferring the active one. System windows
+     * (notification shade, IME, permission dialogs) can own the active root; the
+     * "current app" must not become com.android.systemui because of them.
+     */
+    static AccessibilityNodeInfo applicationRoot(AccessibilityService service) {
+        try {
+            List<AccessibilityWindowInfo> windows = service.getWindows();
+            if (windows != null) {
+                AccessibilityNodeInfo focused = null;
+                AccessibilityNodeInfo any = null;
+                for (int i = 0; i < windows.size(); i++) {
+                    AccessibilityWindowInfo window = windows.get(i);
+                    if (window == null || window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        continue;
+                    }
+                    AccessibilityNodeInfo root = window.getRoot();
+                    if (root == null) {
+                        continue;
+                    }
+                    if (window.isActive()) {
+                        return root;
+                    }
+                    if (focused == null && window.isFocused()) {
+                        focused = root;
+                    }
+                    if (any == null) {
+                        any = root;
+                    }
+                }
+                if (focused != null) {
+                    return focused;
+                }
+                if (any != null) {
+                    return any;
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // Fall back to the active root below.
+        }
+        return null;
+    }
+
     private static JSONObject node(AccessibilityNodeInfo n, String key, int idx, int depth,
                                    int maxDepth, boolean visibleOnly, boolean includeActions,
                                    int[] budget, boolean force) {

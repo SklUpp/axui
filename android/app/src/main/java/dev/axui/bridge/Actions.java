@@ -705,7 +705,13 @@ final class Actions {
     }
 
     private String activePkg() {
-        AccessibilityNodeInfo root;
+        AccessibilityNodeInfo root = UiTree.applicationRoot(service);
+        if (root != null) {
+            CharSequence pkg = root.getPackageName();
+            if (pkg != null && pkg.length() > 0) {
+                return pkg.toString();
+            }
+        }
         try {
             root = service.getRootInActiveWindow();
         } catch (RuntimeException e) {
