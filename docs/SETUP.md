@@ -35,6 +35,23 @@ Consequences:
   reboot the enabled service is re-bound at boot; MIUI/HyperOS and battery restrictors
   may still disable it or block the bind. Check `ax status` after every reboot.
 
+## Foreground service and launching apps
+
+Android 10+ blocks background activity starts, so `ax launch` can time out (exit `4`) while
+the bridge itself is healthy. axbridge prevents this by running a foreground service while
+accessibility is enabled:
+
+- a persistent notification on channel `axbridge` ("axbridge is running");
+- the service type is `specialUse` (declared for Android 14);
+- `/health` reports `foreground: true` and the launch attempt is treated as a foreground start.
+
+`/health` also reports `overlay` (the *Display over other apps* grant). The main screen has a
+button **Allow launching apps** that opens that system page; the grant is optional when the
+foreground service is running but helps on OEM builds that still throttle background starts.
+If `ax launch` fails, check in this order: the notification is visible, `ax status` shows
+`foreground: true`, the overlay grant, and battery restrictions. CI proves a foreground
+service alone is enough on an AOSP API 30 emulator.
+
 ## Enabling the service
 
 1. Install and open `axbridge`.
