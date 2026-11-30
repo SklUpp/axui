@@ -68,7 +68,13 @@ ax find --desc selftest-input --json | jq -e '.[0].text == "hello"' >/dev/null \
 ok "setText"
 
 echo "== click by node text opens Settings"
-ax click "Open accessibility settings" >/dev/null || fail "click failed"
+if ! ax click "Open accessibility settings" >"$WORK/click.out" 2>"$WORK/click.err"; then
+  echo "--- click stdout" >&2; cat "$WORK/click.out" >&2 || true
+  echo "--- click stderr" >&2; cat "$WORK/click.err" >&2 || true
+  echo "--- nodes with text/desc" >&2
+  ax tree --json 2>/dev/null | jq -r '[.root | recurse(.children[]?)] | .[] | select(.text != "" or .desc != "") | "\(.key)\t\(.cls)\t\(.text)\t\(.desc)"' >&2 || true
+  fail "click failed"
+fi
 sleep 2
 PKG_NOW=$(ax tree --json | jq -r '.pkg')
 [ "$PKG_NOW" = "com.android.settings" ] || fail "click did not open Settings (pkg=$PKG_NOW)"
