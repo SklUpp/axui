@@ -30,11 +30,14 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 `*/health`:
 
 ```json
-{"ok":true,"version":"0.2.0","uptimeMs":12345,"agent":{
+{"ok":true,"version":"0.2.0","overlay":true,"foreground":true,"uptimeMs":12345,"agent":{
   "connected":true,"ready":true,"pkg":"com.example.app","sdk":31,"model":"2109119DG","lastSeen":1700000000000}}
 ```
 
-`connected`/`ready` are true when the AccessibilityService is bound. `pkg` is the active package.
+`overlay` is `Settings.canDrawOverlays` (the background-activity-launch exemption) and
+`foreground` is true while the service holds its foreground notification; both are false when
+the service is not connected. `connected`/`ready` are true when the AccessibilityService is
+bound. `pkg` is the active package.
 The server runs only while the service is enabled: it is started in `onServiceConnected` and stopped in
 `onUnbind`/`onDestroy`, so a listening port implies a live accessibility bridge.
 
@@ -45,7 +48,7 @@ do not know the `idle`/`act`/`windows` ops and answer `bad_request` `unknown op`
 
 `/events`: ring buffer of the last 200 events. `since` is exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.
-Event: `{"id":1,"kind":"ui|app|log|hello","ts":1700000000000,"data":{...}}`.
+Event: `{"id":1,"kind":"ui|app|log|hello|click|longClick|text","ts":1700000000000,"data":{...}}`.
 The bridge emits at most one `ui` event per 250 ms (coalesced) with
 `{"pkg":"...","cls":"...","hash":"<fnv of visible text>"}`, plus `hello` on service connect and
 `app` when the foreground package changes.
@@ -165,7 +168,7 @@ not an error. The caller's HTTP deadline must exceed `timeoutMs + 2000`.
 `act`:
 ```json
 {"key?":"0.3","sid?":"a1b2c3d4e5f6","expect?":{...},
- "action":"click|longClick|scroll|check|imeEnter|paste|copy|cut|focus",
+ "action":"click|longClick|setText|scroll|check|imeEnter|paste|copy|cut|focus",
  "direction?":"forward|backward|left|right","checked?":true,
  "verify?":{"goneKey?":"0.3","appearText?":"Welcome","pkg?":"com.example.app","timeoutMs?":3000},
  "idempotencyKey?":"op-1"}
@@ -198,7 +201,13 @@ not an error. The caller's HTTP deadline must exceed `timeoutMs + 2000`.
 ### 4.2 `batch` (v3)
 
 `batch {steps, continueOnError?, timeoutMs?}` executes 1..50 steps strictly in order on the service in one
-round trip. Allowed step ops: `act`, `idle`, `swipe`, `key`, `tree`; nested `batch` is rejected
+round trip. Allowed step ops: `act`, `idle`, `swipe`, `key`, `tree`, plus the aliases
+`click`, `longClick`, `setText`, `focus`, `scroll`, `check`, `uncheck`, `imeEnter`, `paste`,
+`copy`, `cut`. Aliases run through `act` and accept only their documented args:
+`click`/`longClick` `{key|sid,expect?,verify?,idempotencyKey?}`; `setText` adds `text`,
+`clear`; `scroll` adds `direction`; `check`/`uncheck`/`focus`/`imeEnter`/`paste`/`copy`/`cut`
+`{key|sid,expect?,verify?,idempotencyKey?}` (`uncheck` implies `checked:false`). Any other arg is a
+per-step `bad_request`. Nested `batch` is rejected
 (`bad_request`). `timeoutMs` (default 15000, capped 55000) is an overall budget checked between steps; when
 it expires execution stops and the value carries `timedOut:true`. Each result uses the step's normal value
 shape: `{results:[{op, ok, result?, code?, error?, ms}], ok, ms}` where `ok` is true only when every
@@ -230,6 +239,10 @@ ax key <name>
 ax idle [--timeout 2000] [--quiet 300] [--json]
 ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
 ax windows [--json]
+ax current [--json]
+ax clipboard [get | set <text>] [--json]
+ax gesture --path "x,y;x,y;..." [--ms 400] [--json]
+ax record [-o flow.json] [--duration 15000] [--json]
 ax batch <json|-> [--json]
 ax shot [-o file.png]
 ax watch [--interval 400] [--json] [--count N]
@@ -327,3 +340,49 @@ written by `setVar`/`screenshot.var` reach later steps; `--var k=v` overrides `v
 `--json` prints one line per step: `{index, step, ok, ms, value?, error?}`. `ax scaffold [-o file]
 [--force]` turns the current screen into a `{app, steps:[launch, waitFor...]}` skeleton; it refuses to
 overwrite an existing file without `--force`.
+
+## 8. Recording input (`ax record`)
+
+The recorder first fetches the retained `/events` ring once (`since=0&wait=0`) and takes
+`cutoff` = the newest event `ts` in that page (0 when empty). It then collects for
+`--duration` ms (default 15000, clamped 500..120000), keeping only events with
+`ts >= cutoff`. The cutoff comes from the device clock, so client/device clock skew cannot
+drop events and one emitted immediately after subscription is not lost. It writes
+`recording for <N>ms...` to stderr when collection starts; `recorded <N> steps ...` follows on
+stderr, or is replaced by the stdout JSON object when `-o` is combined with `--json`.
+Three event kinds carry a source-node payload:
+
+```json
+{"kind":"click","data":{"text":"Login","desc":"","id":"com.example.app:id/login",
+ "bounds":[100,760,980,880],"cls":"android.widget.Button","clickable":true,"editable":false}}
+{"kind":"longClick","data":{...same fields...}}
+{"kind":"text","data":{"text":"bob","desc":"","id":"com.example.app:id/user",
+ "bounds":[100,400,980,520],"cls":"android.widget.EditText","clickable":false,"editable":true}}
+```
+
+All fields are plain values copied from `AccessibilityNodeInfo` (no child tree); `bounds` is
+`[left,top,right,bottom]`. Identical `(kind,text,id,bounds)` events within 150 ms are dropped.
+`app` events (active package change) and `ui` events continue as before. `editable` is
+`isEditable()`; text events from non-editable nodes are ignored by the recorder, and a missing
+`editable` is treated as unknown (kept).
+
+Flow mapping:
+
+- When a foreground package is known, step 0 is `{"launch":{"app":"<foreground package at
+  start>"}}`; with no active package the launch step is omitted. An `app` event for a different
+  package appends another `launch` step.
+- `click` becomes `{"click":{"sel":[...]}}`; `longClick` adds `"long":true`. The selector uses
+  text, then desc, then id, then `boundsInside`; when the click source reports
+  `editable:true` the text step is skipped (desc → id → `boundsInside`), because the field's
+  value is not stable identity. Clicks with no usable identity are skipped.
+- Consecutive `text` events for the same node (id + bounds) merge into one pending edit; the
+  pending `{"type":{"text":..., "sel"?:[...]}}` is flushed before the next click/app event or
+  at the end. The text selector is built from desc, then id, then `boundsInside` — never from
+  the edited value, so the step stays replayable. If none is available the step has no `sel`,
+  i.e. it types into the focused input.
+- Consecutive identical steps are collapsed.
+
+Without `-o`, the flow JSON goes to stdout and the start/finish notes go to stderr; with `-o FILE`,
+the file is written and `--json` prints `{"ok":true,"path":FILE,"steps":N}` while the start note
+stays on stderr. An empty recording is valid and yields a launch-only flow (or `steps:[]` without an active package);
+an unreachable bridge still exits 3.

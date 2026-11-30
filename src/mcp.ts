@@ -795,6 +795,8 @@ async function callTool(
       return outcome({
         ok: health.ok,
         version: health.version,
+        overlay: typeof health.overlay === "boolean" ? health.overlay : null,
+        foreground: typeof health.foreground === "boolean" ? health.foreground : null,
         uptimeMs: health.uptimeMs,
         service: { connected: health.agent.connected, ready: health.agent.ready },
         package: health.agent.pkg,

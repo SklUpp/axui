@@ -17,7 +17,11 @@ code, bytes`); trace I/O errors are stderr warnings only.
 
 Use `ax tree --interactive --json` for a pruned action map, `ax tree --json --since <hash>`
 for `unchanged:true` or a sid delta, and `ax batch --json '<steps>'` to run ordered
-`act`/`idle`/`swipe`/`key`/`tree` steps in one round trip.
+`act`/`idle`/`swipe`/`key`/`tree` steps (or `click`/`longClick`/`setText`/`scroll`/`check`/
+`uncheck`/`focus`/`imeEnter`/`paste`/`copy`/`cut` aliases) in one round trip. `ax current`
+reports the foreground pkg/activity, `ax clipboard [get|set <text>]` moves clipboard text,
+`ax gesture --path "x,y;x,y;..."` draws one stroke, and `ax record [-o flow.json]` turns
+live clicks and typing into a runnable flow.
 
 ## 2. Map first, then act
 

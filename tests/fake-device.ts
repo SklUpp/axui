@@ -29,6 +29,8 @@ export interface FakeState {
   treeSnapshots: Map<string, Map<string, string>>;
   actionCount: number;
   idleStable: boolean;
+  clipboard: string;
+  lastGesture: [number, number][] | null;
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -44,6 +46,8 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     treeSnapshots: new Map(),
     actionCount: 0,
     idleStable: true,
+    clipboard: "",
+    lastGesture: null,
     ...overrides,
   };
 }
@@ -495,6 +499,9 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       const raw = args.points;
       const points = Array.isArray(raw) ? raw : [];
       state.lastAction = `gesture:${points.length}`;
+      state.lastGesture = points
+        .filter((point): point is [number, number] => Array.isArray(point) && point.length >= 2)
+        .map((point) => [Number(point[0]), Number(point[1])]);
       return { ok: true, value: { ms: numOf(args, "ms") ?? 300 } };
     }
     case "key": {
@@ -520,7 +527,8 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       return { ok: true, value: { png: ONE_PX_PNG, width: 1, height: 1 } };
     case "clipboard": {
       const set = textOf(args, "set");
-      return { ok: true, value: { text: set ?? "" } };
+      if (set !== undefined) state.clipboard = set;
+      return { ok: true, value: { text: state.clipboard } };
     }
     case "apps":
       return { ok: true, value: { apps: [{ pkg: PKG, label: "Example" }, { pkg: SETTINGS, label: "Settings" }] } };
@@ -606,6 +614,20 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
             performed = true;
           }
         }
+      } else if (action === "setText") {
+        const text = textOf(args, "text");
+        if (text === undefined) {
+          return { ok: false, code: "bad_request", error: "text required" };
+        }
+        if (!node.editable) {
+          failure = "not editable";
+          failureCode = "not_found";
+        } else {
+          if (boolOf(args, "clear") === true) state.fields[node.id] = "";
+          state.fields[node.id] = text;
+          state.lastAction = `setText:${node.id}=${text}`;
+          performed = true;
+        }
       } else if (action === "imeEnter" || action === "paste" || action === "copy" || action === "cut" || action === "focus") {
         state.lastAction = action;
         performed = true;
@@ -672,6 +694,15 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
           stepResult = { ok: false, code: "bad_request", error: "step op required" };
         } else if (stepOp === "batch") {
           stepResult = { ok: false, code: "bad_request", error: "nested batch is not allowed" };
+        } else if (BATCH_ALIASES[stepOp] !== undefined) {
+          const badArg = Object.keys(stepArgs).find((name) => !aliasArgAllowed(stepOp, name));
+          if (badArg !== undefined) {
+            stepResult = { ok: false, code: "bad_request", error: `step op ${stepOp} does not accept arg ${badArg}` };
+          } else {
+            const mapped: Record<string, unknown> = { ...stepArgs, action: BATCH_ALIASES[stepOp] };
+            if (stepOp === "uncheck") mapped.checked = false;
+            stepResult = handleOp(state, "act", mapped);
+          }
         } else if (stepOp !== "act" && stepOp !== "idle" && stepOp !== "swipe" && stepOp !== "key" && stepOp !== "tree") {
           stepResult = { ok: false, code: "bad_request", error: `unknown step op ${stepOp}` };
         } else {
@@ -741,6 +772,62 @@ export function startFakeBridge(
     return e;
   };
 
+  const emitInput = (kind: Event['kind'], n: UiNode, text: string): void => {
+    emit(kind, {
+      text,
+      desc: n.desc,
+      id: n.id,
+      bounds: n.bounds,
+      cls: n.cls,
+      clickable: n.clickable,
+      editable: n.editable,
+    });
+  };
+
+  /** Mirrors the device: click/longClick/text events carry source-node fields. */
+  const emitInputFor = (
+    op: OpName,
+    args: Record<string, unknown>,
+    result: OpResult,
+    root: UiNode,
+  ): void => {
+    if (!result.ok || !result.value || typeof result.value !== "object") return;
+    const value = result.value as Record<string, unknown>;
+    if (op === "click") {
+      const clicked = value.clicked;
+      if (!clicked || typeof clicked !== "object") return;
+      const key = (clicked as Record<string, unknown>).key;
+      if (typeof key !== "string") return;
+      const n = byKey(root, key);
+      if (!n) return;
+      emitInput(args.long === true ? "longClick" : "click", n, n.text);
+      return;
+    }
+    if (op === "setText") {
+      const key = value.key;
+      if (typeof key !== "string") return;
+      const n = byKey(root, key);
+      if (!n) return;
+      emitInput("text", n, typeof value.text === "string" ? value.text : n.text);
+      return;
+    }
+    if (op === "act") {
+      const action = args.action;
+      const acted = value.acted;
+      if (typeof action !== "string" || !acted || typeof acted !== "object") return;
+      const key = (acted as Record<string, unknown>).key;
+      if (typeof key !== "string") return;
+      const n = byKey(root, key);
+      if (!n) return;
+      if (action === "click") emitInput("click", n, n.text);
+      else if (action === "longClick") emitInput("longClick", n, n.text);
+      else if (action === "setText") {
+        const text = typeof args.text === "string" ? args.text : n.text;
+        emitInput("text", n, text);
+      }
+    }
+  };
+
   const noticeUi = () => {
     const sig = signature(state);
     if (sig === lastSig) return;
@@ -784,6 +871,8 @@ export function startFakeBridge(
         const health: Health = {
           ok: true,
           version,
+          overlay: true,
+          foreground: true,
           uptimeMs: 1,
           agent: {
             connected: true,
@@ -830,7 +919,9 @@ export function startFakeBridge(
         if (op === "launch" && typeof args.pkg !== "string") {
           return json({ ok: false, code: "not_found", error: "package not launchable" }, 200);
         }
+        const beforeRoot = buildTree(state, false).root;
         const result = handleOp(state, op, args);
+        emitInputFor(op, args, result, beforeRoot);
         noticeUi();
         if (op === "click" && malformedClick && result.ok) {
           return json({ ...result, value: {}, ms: Date.now() - started });
@@ -851,6 +942,28 @@ export function startFakeBridge(
     },
   };
 }
+
+function aliasArgAllowed(op: string, name: string): boolean {
+  const nodeOnly = name === "key" || name === "sid" || name === "verify" || name === "idempotencyKey";
+  if (op === "click" || op === "longClick") return nodeOnly || name === "expect";
+  if (op === "setText") return nodeOnly || name === "expect" || name === "text" || name === "clear";
+  if (op === "scroll") return nodeOnly || name === "expect" || name === "direction";
+  return nodeOnly || name === "expect";
+}
+
+const BATCH_ALIASES: Record<string, string> = {
+  click: "click",
+  longClick: "longClick",
+  setText: "setText",
+  focus: "focus",
+  scroll: "scroll",
+  check: "check",
+  uncheck: "check",
+  imeEnter: "imeEnter",
+  paste: "paste",
+  copy: "copy",
+  cut: "cut",
+};
 
 const OP_NAMES: Record<OpName, true> = {
   ping: true,

@@ -134,7 +134,42 @@ check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.
 
 const schema = await cli(["schema"]);
 const schemaDoc = json<{ commands: unknown[] }>(schema.out);
-check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 26, `code=${schema.code}`);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 30, `code=${schema.code}`);
+
+const current = await cli(["current", "--json"]);
+const currentDoc = json<{ pkg: string; activity: string }>(current.out);
+check(
+  "current json",
+  current.code === 0 && currentDoc?.pkg === "com.example.app" && (currentDoc?.activity.length ?? 0) > 0,
+  `code=${current.code}`,
+);
+
+const clipSet = await cli(["clipboard", "set", "e2e clipboard", "--json"]);
+const clipGet = await cli(["clipboard", "get", "--json"]);
+const clipDoc = json<{ text: string }>(clipGet.out);
+check(
+  "clipboard round trip",
+  clipSet.code === 0 && clipGet.code === 0 && clipDoc?.text === "e2e clipboard",
+  `code=${clipGet.code}`,
+);
+
+const gestureRes = await cli(["gesture", "--path", "100,100;200,300;300,500", "--ms", "200", "--json"]);
+const gestureDoc = json<{ action: string; points: unknown[] }>(gestureRes.out);
+check(
+  "gesture json",
+  gestureRes.code === 0 && gestureDoc?.action === "gesture" && (gestureDoc?.points.length ?? 0) === 3,
+  `code=${gestureRes.code}`,
+);
+
+const recorded = await cli(["record", "--duration", "500", "--json"]);
+const recordedDoc = json<{ steps: { launch?: { app: string } }[] }>(recorded.out);
+check(
+  "record empty flow",
+  recorded.code === 0 &&
+    (recordedDoc?.steps.length ?? 0) === 1 &&
+    recordedDoc?.steps[0]?.launch?.app === "com.example.app",
+  `code=${recorded.code}`,
+);
 
 const idle = await cli(["idle", "--json", "--timeout", "1000", "--quiet", "100"]);
 const idleDoc = json<{ stable: boolean; hash: string }>(idle.out);

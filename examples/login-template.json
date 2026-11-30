@@ -1,0 +1,34 @@
+{
+  "name": "login-template",
+  "app": "com.example.app",
+  "vars": { "user": "bob", "password": "secret" },
+  "guards": [
+    { "sel": [{ "text": "Allow" }], "action": "click", "cooldownMs": 1000 },
+    { "sel": [{ "text": "Not now" }], "action": "click", "cooldownMs": 1000 }
+  ],
+  "steps": [
+    { "launch": { "app": "com.example.app", "timeoutMs": 15000 } },
+    { "waitGone": { "sel": [{ "text": "Loading" }], "timeoutMs": 15000 } },
+    { "waitFor": { "sel": [{ "text": "Sign in" }], "timeoutMs": 10000 } },
+    { "type": { "sel": [{ "id": "username" }], "text": "${user}", "clear": true } },
+    { "type": { "sel": [{ "id": "password" }], "text": "${password}", "clear": true } },
+    {
+      "click": {
+        "sel": [{ "text": "Login" }],
+        "verifyGone": [{ "text": "Sign in" }],
+        "timeoutMs": 10000
+      }
+    },
+    {
+      "retry": {
+        "attempts": 2,
+        "delayMs": 500,
+        "steps": [
+          { "assert": { "sel": [{ "textContains": "Welcome" }], "exists": true, "timeoutMs": 5000 } }
+        ]
+      }
+    },
+    { "setVar": { "name": "greeting", "sel": [{ "textContains": "Welcome" }], "field": "text" } },
+    { "log": "signed in: ${greeting}" }
+  ]
+}

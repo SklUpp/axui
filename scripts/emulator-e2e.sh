@@ -56,6 +56,10 @@ export AX_URL="$BASE" AX_TOKEN="$TOKEN" AX_CONFIG_DIR="$WORK/cfg"
 
 echo "== health / status"
 ax status >/dev/null
+HEALTH=$(curl -s -H "x-ax-token: $TOKEN" "$BASE/health")
+echo "$HEALTH" | jq -e '(.overlay | type) == "boolean" and (.foreground | type) == "boolean"' >/dev/null \
+  || fail "health lacks boolean overlay/foreground: $HEALTH"
+ax status 2>&1 | grep -q "overlay" || fail "status does not report overlay"
 ok "status"
 
 echo "== tree of the bridge app"
@@ -94,6 +98,14 @@ BATCH_JSON=$(jq -nc --arg k "$CLICK_KEY" \
 ax batch --json "$BATCH_JSON" >"$WORK/batch.out" || fail "batch failed: $(cat "$WORK/batch.out")"
 jq -e '.ok == true and (.results | length == 3) and ([.results[].ok] | all)' "$WORK/batch.out" >/dev/null \
   || fail "batch json: $(cat "$WORK/batch.out")"
+
+ALIAS_INPUT_KEY=$(ax tree --json | jq -r '[.root | recurse(.children[]?) | select(.desc == "selftest-input")][0].key')
+[ -n "$ALIAS_INPUT_KEY" ] && [ "$ALIAS_INPUT_KEY" != "null" ] || fail "selftest input key missing"
+ALIAS_JSON=$(jq -nc --arg c "$CLICK_KEY" --arg i "$ALIAS_INPUT_KEY" \
+  '{steps:[{op:"setText",args:{key:$i,text:"alias"}},{op:"click",args:{key:$c}}]}')
+ax batch --json "$ALIAS_JSON" >"$WORK/batch-alias.out" || fail "alias batch failed: $(cat "$WORK/batch-alias.out")"
+jq -e '.ok == true and ([.results[].ok] | all) and ([.results[].op] == ["setText","click"])' \
+  "$WORK/batch-alias.out" >/dev/null || fail "alias batch json: $(cat "$WORK/batch-alias.out")"
 sleep 1
 ax launch "$PKG" >/dev/null || fail "relaunch after batch failed"
 ok "batch"
@@ -176,7 +188,7 @@ ax tree --json --brief | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | leng
 ok "wait/brief"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 26' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 30' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
@@ -210,6 +222,26 @@ EOF
 ax flow run "$WORK/flow.json" --json >"$WORK/flow.jsonl" || fail "flow failed"
 grep -q '"step":"log"' "$WORK/flow.jsonl" || fail "flow did not finish"
 ok "flow"
+
+echo "== current, clipboard, gesture"
+ax launch "$PKG" >/dev/null || fail "launch for current failed"
+CUR=$(ax current --json) || fail "current failed"
+echo "$CUR" | jq -e '.pkg != "" and .activity != ""' >/dev/null || fail "current json: $CUR"
+ax clipboard set "ax e2e clipboard" --json >/dev/null || fail "clipboard set failed"
+CLIP=$(ax clipboard get --json) || fail "clipboard get failed"
+echo "$CLIP" | jq -e '.text == "ax e2e clipboard"' >/dev/null || fail "clipboard round trip: $CLIP"
+ax gesture --path "540,1700;540,1400;540,1100;540,900" --ms 400 >/dev/null || fail "gesture failed"
+ok "current/clipboard/gesture"
+
+echo "== record"
+ax record --duration 2500 -o "$WORK/rec.json" >"$WORK/rec.out" 2>"$WORK/rec.err" &
+REC_PID=$!
+sleep 1
+ax click "Open accessibility settings" >/dev/null || fail "record click failed"
+wait "$REC_PID" || fail "record exited non-zero: $(cat "$WORK/rec.err")"
+jq -e '(.steps[0].launch.app != null) and ([.steps[] | select(.click != null)] | length > 0)'   "$WORK/rec.json" >/dev/null || fail "recorded flow: $(cat "$WORK/rec.json")"
+ok "record"
+ax launch "$PKG" >/dev/null || fail "relaunch after record failed"
 
 echo "== scaffold"
 ax scaffold --json >"$WORK/scaffold.json" || fail "scaffold failed"

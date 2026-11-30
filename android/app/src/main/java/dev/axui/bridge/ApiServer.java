@@ -233,6 +233,8 @@ final class ApiServer {
         JSONObject out = Json.obj();
         Json.put(out, "ok", true);
         Json.put(out, "version", AxService.VERSION);
+        Json.put(out, "overlay", connected && current.overlayGranted());
+        Json.put(out, "foreground", connected && current.inForeground());
         Json.put(out, "uptimeMs", connected ? Math.max(0L, now - current.startedAt()) : 0L);
         Json.put(out, "agent", agent);
         exchange.sendJson(200, out);

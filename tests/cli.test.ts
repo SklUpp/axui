@@ -252,6 +252,241 @@ describe("ax CLI", () => {
     }
   });
 
+  test("current reports the foreground package and activity", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const json = await runCli(["current", "--json"], env);
+    expect(json.code).toBe(0);
+    expect(JSON.parse(json.stdout)).toEqual({ pkg: PKG, activity: `${PKG}/.Main` });
+
+    const human = await runCli(["current"], env);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toBe("");
+    expect(human.stderr).toContain(PKG);
+  });
+
+  test("clipboard set then get round-trips through the device", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const set = await runCli(["clipboard", "set", "hello clipboard", "--json"], env);
+    expect(set.code).toBe(0);
+    expect(obj(JSON.parse(set.stdout)).text).toBe("hello clipboard");
+    expect(fake.state.clipboard).toBe("hello clipboard");
+
+    const get = await runCli(["clipboard", "--json"], env);
+    expect(get.code).toBe(0);
+    expect(obj(JSON.parse(get.stdout)).text).toBe("hello clipboard");
+  });
+
+  test("gesture validates its path and sends integer points", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const ok = await runCli(["gesture", "--path", "10,20;30,40;50,60", "--ms", "250", "--json"], env);
+    expect(ok.code).toBe(0);
+    const doc = obj(JSON.parse(ok.stdout));
+    expect(doc.action).toBe("gesture");
+    expect(list(doc.points)).toEqual([[10, 20], [30, 40], [50, 60]]);
+    expect(fake.state.lastGesture).toEqual([[10, 20], [30, 40], [50, 60]]);
+
+    const onePoint = await runCli(["gesture", "--path", "10,20"], env);
+    expect(onePoint.code).toBe(2);
+    const fractional = await runCli(["gesture", "--path", "10.5,20;30,40"], env);
+    expect(fractional.code).toBe(2);
+    const badMs = await runCli(["gesture", "--path", "10,20;30,40", "--ms", "0"], env);
+    expect(badMs.code).toBe(2);
+  });
+
+  test("batch aliases setText and click through act", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const tree = await runCli(["tree", "--json"], env);
+    const root = obj(obj(JSON.parse(tree.stdout)).root);
+    const children = list(root.children).map(obj);
+    const username = children.find((child) => child.id === "username");
+    const login = children.find((child) => child.text === "Login");
+    expect(username).toBeDefined();
+    expect(login).toBeDefined();
+    if (!username || !login) throw new Error("login screen nodes missing");
+
+    const steps = [
+      { op: "setText", args: { key: String(username.key), text: "carol" } },
+      { op: "click", args: { key: String(login.key) } },
+    ];
+    const result = await runCli(["batch", "--json", JSON.stringify(steps)], env);
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout)).ok).toBe(true);
+    expect(fake.state.fields.username).toBe("carol");
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("recorded type+click flow replays on a fresh bridge", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const file = join(String(env.AX_CONFIG_DIR), "rec-flow.json");
+    const proc = Bun.spawn(
+      [process.execPath, CLI, "record", "--duration", "3000", "-o", file],
+      { env, stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      await readUntil(proc.stderr, "recording for");
+      const typed = await runCli(["type", "#username", "--text", "bob"], env);
+      expect(typed.code).toBe(0);
+      const clicked = await runCli(["click", "--text", "Login"], env);
+      expect(clicked.code).toBe(0);
+      const code = await Promise.race([
+        proc.exited,
+        new Promise<number>((_, reject) => {
+          setTimeout(() => {
+            proc.kill();
+            reject(new Error("record did not exit"));
+          }, 8000);
+        }),
+      ]);
+      expect(code).toBe(0);
+
+      const flow = obj(JSON.parse(readFileSync(file, "utf8")));
+      const steps = list(flow.steps).map(obj);
+      expect(steps[0]).toEqual({ launch: { app: PKG } });
+      expect(
+        steps.some((step) => {
+          if (step.click === undefined) return false;
+          const click = obj(step.click);
+          return click.long === undefined && click.sel !== undefined;
+        }),
+      ).toBe(true);
+      const typedStep = steps.find((step) => step.type !== undefined);
+      expect(typedStep).toBeDefined();
+      if (!typedStep) throw new Error("recorded flow has no type step");
+      const typeValue = obj(typedStep.type);
+      expect(typeValue.text).toBe("bob");
+      const typeSel = list(typeValue.sel).map(obj);
+      expect(typeSel.every((condition) => condition.text === undefined)).toBe(true);
+
+      // The regression: replay the recorded flow against a clean device state.
+      const fresh = await bridge();
+      const replay = await runCli(["flow", "run", file, "--json"], envFor(fresh));
+      expect(replay.code).toBe(0);
+      expect(fresh.state.screen).toBe("welcome");
+      expect(fresh.state.fields.username).toBe("bob");
+    } finally {
+      proc.kill();
+    }
+  }, 20000);
+
+  test("record keeps an event emitted right after subscription", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const file = join(String(env.AX_CONFIG_DIR), "rec-late.json");
+    const proc = Bun.spawn(
+      [process.execPath, CLI, "record", "--duration", "2500", "-o", file, "--json"],
+      { env, stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      const stdoutText = new Response(proc.stdout).text();
+      await readUntil(proc.stderr, "recording for");
+      const typed = await runCli(["type", "#username", "--text", "zed"], env);
+      expect(typed.code).toBe(0);
+      const code = await Promise.race([
+        proc.exited,
+        new Promise<number>((_, reject) => {
+          setTimeout(() => {
+            proc.kill();
+            reject(new Error("record did not exit"));
+          }, 8000);
+        }),
+      ]);
+      expect(code).toBe(0);
+      const doc = obj(JSON.parse(await stdoutText));
+      expect(doc.steps).toBeGreaterThanOrEqual(2);
+      const flow = obj(JSON.parse(readFileSync(file, "utf8")));
+      const typedSteps = list(flow.steps).map(obj).filter((step) => step.type !== undefined);
+      expect(typedSteps.length).toBe(1);
+      const typeValue = obj(typedSteps[0]?.type);
+      expect(typeValue.text).toBe("zed");
+    } finally {
+      proc.kill();
+    }
+  }, 20000);
+
+  test("recorded click on an editable node uses id, not its value", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const file = join(String(env.AX_CONFIG_DIR), "rec-editable.json");
+    const proc = Bun.spawn(
+      [process.execPath, CLI, "record", "--duration", "2500", "-o", file],
+      { env, stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      await readUntil(proc.stderr, "recording for");
+      const typed = await runCli(["type", "#username", "--text", "bob"], env);
+      expect(typed.code).toBe(0);
+      const clicked = await runCli(["click", "#username"], env);
+      expect(clicked.code).toBe(0);
+      const code = await Promise.race([
+        proc.exited,
+        new Promise<number>((_, reject) => {
+          setTimeout(() => {
+            proc.kill();
+            reject(new Error("record did not exit"));
+          }, 8000);
+        }),
+      ]);
+      expect(code).toBe(0);
+      const flow = obj(JSON.parse(readFileSync(file, "utf8")));
+      const clickStep = list(flow.steps).map(obj).find((step) => step.click !== undefined);
+      expect(clickStep).toBeDefined();
+      if (!clickStep) throw new Error("recorded flow has no click step");
+      const sel = list(obj(clickStep.click).sel).map(obj);
+      expect(sel.every((condition) => condition.text === undefined)).toBe(true);
+      expect(sel.some((condition) => condition.id === "username")).toBe(true);
+    } finally {
+      proc.kill();
+    }
+  }, 20000);
+
+  test("record -o writes the flow and an empty recording stays a launch-only flow", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const file = join(String(env.AX_CONFIG_DIR), "recorded.json");
+    const result = await runCli(["record", "-o", file, "--duration", "500", "--json"], env);
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.path).toBe(file);
+    expect(doc.steps).toBe(1);
+    const flow = obj(JSON.parse(readFileSync(file, "utf8")));
+    expect(list(flow.steps)).toEqual([{ launch: { app: PKG } }]);
+
+    const inline = await runCli(["record", "--duration", "500", "--json"], env);
+    expect(inline.code).toBe(0);
+    const flow2 = obj(JSON.parse(inline.stdout));
+    expect(list(flow2.steps)).toHaveLength(1);
+  }, 15000);
+
+  test("batch alias rejects args the mapped act would ignore", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const result = await runCli(
+      ["batch", "--json", JSON.stringify([{ op: "click", args: { key: "0.3", x: 1 } }])],
+      env,
+    );
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    const first = obj(list(doc.results)[0]);
+    expect(first.ok).toBe(false);
+    expect(first.code).toBe("bad_request");
+    expect(String(first.error)).toContain("does not accept arg x");
+
+    const missing = await runCli(
+      ["batch", "--json", JSON.stringify([{ op: "setText", args: { key: "0.1" } }])],
+      env,
+    );
+    expect(missing.code).toBe(1);
+    const missingFirst = obj(list(obj(JSON.parse(missing.stdout)).results)[0]);
+    expect(missingFirst.code).toBe("bad_request");
+    expect(String(missingFirst.error)).toBe("text required");
+  });
+
   test("unauthorized token exits 3 with an actionable message", async () => {
     const fake = await bridge();
     const result = await runCli(["tree"], envFor(fake, "ffffffffffffffff"));

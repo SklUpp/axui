@@ -580,3 +580,55 @@ function batchFromValue(value: unknown): BatchResult {
   if (rec.timedOut === true) result.timedOut = true;
   return result;
 }
+
+// --- recorder support: current app, clipboard, gesture ----------------------
+
+export interface CurrentApp {
+  pkg: string;
+  activity: string;
+}
+
+/** Reads the foreground package/activity from the accessibility service. */
+export async function currentApp(client: BridgeClient): Promise<CurrentApp> {
+  const res = await client.call("currentApp");
+  checkResult(res);
+  if (!res.value || typeof res.value !== "object") {
+    throw new OpError("bad_response", "currentApp op returned no value");
+  }
+  const rec = res.value as Record<string, unknown>;
+  if (typeof rec.pkg !== "string" || typeof rec.activity !== "string") {
+    throw new OpError("bad_response", "currentApp op returned a malformed value");
+  }
+  return { pkg: rec.pkg, activity: rec.activity };
+}
+
+export interface ClipboardOptions {
+  get?: boolean;
+  set?: string;
+}
+
+/** Reads the primary clip, or writes `set` and returns the resulting text. */
+export async function clipboard(client: BridgeClient, opts: ClipboardOptions = {}): Promise<string> {
+  const args: { get?: boolean; set?: string } = {};
+  if (opts.get === true) args.get = true;
+  if (opts.set !== undefined) args.set = opts.set;
+  const res = await client.call("clipboard", args);
+  checkResult(res);
+  if (!res.value || typeof res.value !== "object") {
+    throw new OpError("bad_response", "clipboard op returned no value");
+  }
+  const text = (res.value as Record<string, unknown>).text;
+  if (typeof text !== "string") throw new OpError("bad_response", "clipboard op returned no text");
+  return text;
+}
+
+/** Traces one continuous gesture through the given screen points. */
+export async function gesture(
+  client: BridgeClient,
+  points: [number, number][],
+  ms: number,
+): Promise<{ ms: number }> {
+  const res = await client.call("gesture", { points, ms });
+  checkResult(res);
+  return { ms };
+}

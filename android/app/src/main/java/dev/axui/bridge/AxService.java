@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Rect;
 import android.os.Build;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
@@ -22,6 +23,7 @@ public final class AxService extends AccessibilityService {
 
     private static final String TAG = "axbridge";
     private static final long UI_COALESCE_MS = 250L;
+    private static final long INPUT_DEDUPE_MS = 150L;
     private static final String CHANNEL_ID = "axbridge";
     private static final int NOTIFICATION_ID = 1;
 
@@ -32,7 +34,11 @@ public final class AxService extends AccessibilityService {
     private volatile String lastClassPkg = "";
     private volatile long lastSeen;
     private volatile long lastAccessibilityEventMs;
+    private volatile boolean foreground;
     private long startedAt;
+
+    private String lastInputKey = "";
+    private long lastInputAt;
 
     private Events events;
     private ApiServer server;
@@ -111,6 +117,15 @@ public final class AxService extends AccessibilityService {
             ring.add("app", app);
         }
 
+        int type = event.getEventType();
+        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+            emitInputEvent(ring, "click", event);
+        } else if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
+            emitInputEvent(ring, "longClick", event);
+        } else if (type == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            emitInputEvent(ring, "text", event);
+        }
+
         long now = System.currentTimeMillis();
         if (now - lastUiAt >= UI_COALESCE_MS) {
             lastUiAt = now;
@@ -124,6 +139,75 @@ public final class AxService extends AccessibilityService {
                 Json.put(ui, "cls", lastClass);
                 Json.put(ui, "hash", hash);
                 ring.add("ui", ui);
+            }
+        }
+    }
+
+    /**
+     * Adds a recorder event for a click/long-click/text change. Everything is
+     * copied off the source node before it is recycled; failures never escape.
+     */
+    private void emitInputEvent(Events ring, String kind, AccessibilityEvent event) {
+        AccessibilityNodeInfo source = null;
+        try {
+            try {
+                source = event.getSource();
+            } catch (RuntimeException e) {
+                return;
+            }
+            String text = source == null ? "" : UiTree.text(source.getText());
+            String desc = "";
+            String id = "";
+            String cls = UiTree.text(event.getClassName());
+            boolean clickable = false;
+            boolean editable = false;
+            Rect bounds = new Rect();
+            if (source != null) {
+                desc = UiTree.text(source.getContentDescription());
+                String resource = source.getViewIdResourceName();
+                id = resource == null ? "" : resource;
+                String nodeClass = UiTree.text(source.getClassName());
+                if (!nodeClass.isEmpty()) {
+                    cls = nodeClass;
+                }
+                clickable = source.isClickable();
+                editable = source.isEditable();
+                source.getBoundsInScreen(bounds);
+            }
+            if (text.isEmpty() && source == null) {
+                java.util.List<CharSequence> parts = event.getText();
+                if (parts != null && !parts.isEmpty() && parts.get(0) != null) {
+                    text = parts.get(0).toString();
+                }
+            }
+
+            long now = System.currentTimeMillis();
+            String dedupeKey = kind + "|" + text + "|" + id + "|"
+                    + bounds.left + "," + bounds.top + "," + bounds.right + "," + bounds.bottom;
+            if (dedupeKey.equals(lastInputKey) && now - lastInputAt < INPUT_DEDUPE_MS) {
+                return;
+            }
+            lastInputKey = dedupeKey;
+            lastInputAt = now;
+
+            JSONObject data = Json.obj();
+            Json.put(data, "text", text);
+            Json.put(data, "desc", desc);
+            Json.put(data, "id", id);
+            Json.put(data, "bounds", UiTree.boundsArray(bounds));
+            Json.put(data, "cls", cls);
+            Json.put(data, "clickable", clickable);
+            Json.put(data, "editable", editable);
+            ring.add(kind, data);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot emit " + kind + " event", e);
+        } finally {
+            if (source != null) {
+                try {
+                    source.recycle();
+                } catch (RuntimeException ignored) {
+                    // Already recycled by the framework.
+                }
             }
         }
     }
@@ -167,6 +251,7 @@ public final class AxService extends AccessibilityService {
                 manager.createNotificationChannel(channel);
             }
             startForeground(NOTIFICATION_ID, buildNotification());
+            foreground = true;
             Log.i(TAG, "foreground notification posted");
         } catch (RuntimeException e) {
             Log.e(TAG, "cannot enter foreground", e);
@@ -174,6 +259,7 @@ public final class AxService extends AccessibilityService {
     }
 
     private void exitForeground() {
+        foreground = false;
         try {
             stopForeground(STOP_FOREGROUND_REMOVE);
         } catch (RuntimeException e) {
@@ -240,6 +326,20 @@ public final class AxService extends AccessibilityService {
     /** Wall-clock time of the most recent accessibility event (idle detection). */
     long lastAccessibilityEventMs() {
         return lastAccessibilityEventMs;
+    }
+
+    /** True while the accessibility service holds its foreground notification. */
+    boolean inForeground() {
+        return foreground;
+    }
+
+    /** True when the system grants "Display over other apps" to this app. */
+    boolean overlayGranted() {
+        try {
+            return android.provider.Settings.canDrawOverlays(this);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     void touch() {

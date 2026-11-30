@@ -1,0 +1,12 @@
+{
+  "name": "bridge-selftest",
+  "app": "dev.axui.bridge",
+  "steps": [
+    { "launch": { "app": "dev.axui.bridge", "timeoutMs": 15000 } },
+    { "waitFor": { "sel": [{ "desc": "selftest-input" }], "timeoutMs": 10000 } },
+    { "type": { "sel": [{ "desc": "selftest-input" }], "text": "hello from ax", "clear": true } },
+    { "assert": { "sel": [{ "text": "hello from ax" }], "exists": true, "timeoutMs": 3000 } },
+    { "screenshot": { "path": "artifacts/bridge-selftest.png" } },
+    { "log": "self-test input shows the typed text" }
+  ]
+}

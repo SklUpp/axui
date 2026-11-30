@@ -91,7 +91,11 @@ warn on stderr and never fail the command.
 | `ax idle [--timeout 2000] [--quiet 300] [--json]` | Wait until the screen hash and event stream are quiet. |
 | `ax act [selector flags \| --key K \| --sid S] <action> [verify flags] [--json]` | One verified action (`click`, `scroll`, `check`, …) with built-in post-verification. |
 | `ax windows [--json]` | List accessibility windows and the active window id. |
-| `ax batch <json\|-> [--json]` | Run ordered device-side steps (`act`, `idle`, `swipe`, `key`, `tree`) in one round trip. |
+| `ax current [--json]` | Print the foreground package and activity. |
+| `ax clipboard [get \| set <text>] [--json]` | Read or replace the primary clipboard text. |
+| `ax gesture --path "x,y;x,y;..." [--ms 400] [--json]` | Trace one continuous gesture through screen points. |
+| `ax record [-o flow.json] [--duration 15000] [--json]` | Record clicks, long-clicks and typing into a flow. |
+| `ax batch <json\|-> [--json]` | Run ordered device-side steps (`act`, `idle`, `swipe`, `key`, `tree`, plus `click`/`setText`/`scroll`… aliases) in one round trip. |
 | `ax shot [-o file.png] [--json]` | Screenshot (best effort). |
 | `ax watch [--interval 400] [--json] [--count N]` | Stream `ui`/`app` events. |
 | `ax run <file.js> [-- args...]` | Run a Bun script with the UI API injected. |
@@ -165,5 +169,6 @@ human output stays on stderr. The recommended workflow — map the screen, pick 
 - [docs/SETUP.md](docs/SETUP.md) — device setup, MIUI, service lifecycle, security, build/install.
 - [docs/SCRIPTING.md](docs/SCRIPTING.md) — `ax run` scripts and the async UI API.
 - [docs/FLOW.md](docs/FLOW.md) — JSON flow files.
+- [examples/](examples/) — runnable flow examples: `bridge-selftest.json`, `login-template.json`.
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — common failures and checks.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — HTTP wire contract and CLI reference.

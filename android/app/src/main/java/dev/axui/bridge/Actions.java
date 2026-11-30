@@ -1111,6 +1111,22 @@ final class Actions {
                     failure = "scroll failed";
                 }
             }
+        } else if ("setText".equals(action)) {
+            String text = Json.optString(a, "text");
+            if (text == null) {
+                return Result.fail("bad_request", "text required", 400);
+            }
+            if (!node.isEditable()) {
+                failure = "not editable";
+                failureCode = "not_found";
+            } else {
+                if (Boolean.TRUE.equals(Json.optBool(a, "clear"))) {
+                    performSetText(node, "");
+                }
+                if (!performSetText(node, text)) {
+                    failure = "set text failed";
+                }
+            }
         } else if ("check".equals(action)) {
             if (!node.isCheckable()) {
                 failure = "not checkable";
@@ -1283,8 +1299,13 @@ final class Actions {
                 stepResult = Result.fail("bad_request", "step op required", 400);
             } else if ("batch".equals(stepOp)) {
                 stepResult = Result.fail("bad_request", "nested batch is not allowed", 400);
-            } else if (!isBatchStepOp(stepOp)) {
+            } else if (!isBatchStepOp(stepOp) && !isBatchAlias(stepOp)) {
                 stepResult = Result.fail("bad_request", "unknown step op " + stepOp, 400);
+            } else if (isBatchAlias(stepOp)) {
+                String argError = batchAliasArgError(stepOp, stepArgs);
+                stepResult = argError == null
+                        ? execute("act", batchAliasArgs(stepOp, stepArgs))
+                        : Result.fail("bad_request", argError, 400);
             } else {
                 stepResult = execute(stepOp, stepArgs);
             }
@@ -1322,6 +1343,95 @@ final class Actions {
     private static boolean isBatchStepOp(String op) {
         return "act".equals(op) || "idle".equals(op) || "swipe".equals(op)
                 || "key".equals(op) || "tree".equals(op);
+    }
+
+    /** Batch convenience ops that execute through `act` without duplicating logic. */
+    private static boolean isBatchAlias(String op) {
+        return "click".equals(op) || "longClick".equals(op) || "setText".equals(op)
+                || "focus".equals(op) || "scroll".equals(op) || "check".equals(op)
+                || "uncheck".equals(op) || "imeEnter".equals(op) || "paste".equals(op)
+                || "copy".equals(op) || "cut".equals(op);
+    }
+
+    /** Rejects alias args that the mapped act call would otherwise ignore. */
+    private static String batchAliasArgError(String op, JSONObject args) {
+        java.util.Iterator<String> keys = args.keys();
+        while (keys.hasNext()) {
+            String name = keys.next();
+            if (!batchAliasArgAllowed(op, name)) {
+                return "step op " + op + " does not accept arg " + name;
+            }
+        }
+        return null;
+    }
+
+    private static boolean batchAliasArgAllowed(String op, String name) {
+        if ("click".equals(op) || "longClick".equals(op)) {
+            return "key".equals(name) || "sid".equals(name) || "expect".equals(name)
+                    || "verify".equals(name) || "idempotencyKey".equals(name);
+        }
+        if ("setText".equals(op)) {
+            return "key".equals(name) || "sid".equals(name) || "expect".equals(name)
+                    || "verify".equals(name) || "idempotencyKey".equals(name)
+                    || "text".equals(name) || "clear".equals(name);
+        }
+        if ("scroll".equals(op)) {
+            return "key".equals(name) || "sid".equals(name) || "expect".equals(name)
+                    || "verify".equals(name) || "idempotencyKey".equals(name)
+                    || "direction".equals(name);
+        }
+        return "key".equals(name) || "sid".equals(name) || "expect".equals(name)
+                || "verify".equals(name) || "idempotencyKey".equals(name);
+    }
+
+    /** Builds the equivalent `act` args for a batch alias step. */
+    private static JSONObject batchAliasArgs(String op, JSONObject args) {
+        JSONObject act = Json.obj();
+        String key = Json.optString(args, "key");
+        if (key != null) {
+            Json.put(act, "key", key);
+        }
+        String sid = Json.optString(args, "sid");
+        if (sid != null) {
+            Json.put(act, "sid", sid);
+        }
+        JSONObject expect = Json.optObj(args, "expect");
+        if (expect != null) {
+            Json.put(act, "expect", expect);
+        }
+        String text = Json.optString(args, "text");
+        if (text != null) {
+            Json.put(act, "text", text);
+        }
+        Boolean clear = Json.optBool(args, "clear");
+        if (clear != null) {
+            Json.put(act, "clear", clear.booleanValue());
+        }
+        String direction = Json.optString(args, "direction");
+        if (direction != null) {
+            Json.put(act, "direction", direction);
+        }
+        JSONObject verify = Json.optObj(args, "verify");
+        if (verify != null) {
+            Json.put(act, "verify", verify);
+        }
+        String idem = Json.optString(args, "idempotencyKey");
+        if (idem != null) {
+            Json.put(act, "idempotencyKey", idem);
+        }
+        String action;
+        if ("longClick".equals(op)) {
+            action = "longClick";
+        } else if ("uncheck".equals(op)) {
+            action = "check";
+            Json.put(act, "checked", false);
+        } else if ("check".equals(op)) {
+            action = "check";
+        } else {
+            action = op;
+        }
+        Json.put(act, "action", action);
+        return act;
     }
 
     private static String windowTypeName(int type) {

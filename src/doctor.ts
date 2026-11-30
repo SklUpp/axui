@@ -52,6 +52,12 @@ export async function runDoctor(client: BridgeClient, cfg: Config, io: DoctorIo 
       );
       io.line("     hint  install the current axbridge APK (protocol v3)");
     }
+    if (health.overlay === false) {
+      io.line("warn overlay not granted; background launches may time out (MainActivity \"Allow launching apps\")");
+    }
+    if (health.foreground === false) {
+      io.line("warn foreground service is off; background activity launches may be blocked");
+    }
     const agent = health.agent;
     if (agent && agent.connected && agent.ready) {
       io.line(`ok   service connected, active package ${agent.pkg || "(none)"} (sdk ${agent.sdk})`);

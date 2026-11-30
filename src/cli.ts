@@ -12,6 +12,7 @@ import {
   numberList,
   splitArgv,
   UsageError,
+  VALUE_FLAGS,
   type ParsedArgv,
 } from "./args.ts";
 import { BridgeClient, BridgeError, clientFromEnv } from "./client.ts";
@@ -26,8 +27,11 @@ import {
   clickKey,
   clickSelector,
   clickXY,
+  clipboard,
+  currentApp,
   dumpTree,
   findBySid,
+  gesture,
   idle,
   launchApp,
   pressKey,
@@ -50,8 +54,12 @@ import type {
   ActResult,
   ActVerify,
   BatchStep,
+  Bounds,
   Clicked,
   Condition,
+  Event,
+  Flow,
+  FlowStep,
   KeyName,
   ScrollDirection,
   Selector,
@@ -78,6 +86,10 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax idle [--timeout 2000] [--quiet 300] [--json]
   ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
   ax windows [--json]
+  ax current [--json]                     foreground package and activity
+  ax clipboard [get | set <text>] [--json]
+  ax gesture --path "x,y;x,y;..." [--ms 400] [--json]
+  ax record [-o flow.json] [--duration 15000] [--json]  record input into a flow
   ax batch <json|-> [--json]              ordered device-side steps in one RTT
   ax shot [-o file.png] [--json]
   ax watch [--interval 400] [--json] [--count N]
@@ -186,6 +198,9 @@ async function cmdStatus(rest: string[]): Promise<number> {
   log(`service  ${agent.connected && agent.ready ? "ready" : "not ready"}`);
   log(`package  ${agent.pkg || "(none)"}`);
   log(`device   sdk ${agent.sdk}  ${agent.model || "(unknown)"}`);
+  const overlay = typeof health.overlay === "boolean" ? (health.overlay ? "granted" : "not granted") : "unknown";
+  const foreground = typeof health.foreground === "boolean" ? (health.foreground ? "on" : "off") : "unknown";
+  log(`overlay  ${overlay}  foreground ${foreground}`);
   return agent.connected && agent.ready ? 0 : 3;
 }
 
@@ -581,6 +596,226 @@ async function cmdWindows(rest: string[]): Promise<number> {
     for (const window of result.windows) {
       log(`${window.id} ${window.typeName} ${window.active ? "active" : "-"} ${window.pkg || "-"} ${window.title || "-"}`);
     }
+  }
+  return 0;
+}
+
+async function cmdCurrent(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("current takes no arguments");
+  const app = await currentApp(clientFromEnv());
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ pkg: app.pkg, activity: app.activity }) + "\n");
+  } else {
+    log(`${app.pkg || "(none)"} ${app.activity || ""}`.trimEnd());
+  }
+  return 0;
+}
+
+async function cmdClipboard(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  const mode = parsed.positionals[0] ?? "get";
+  const client = clientFromEnv();
+  let text: string;
+  if (mode === "get") {
+    if (parsed.positionals.length > 1) throw new UsageError("clipboard get takes no argument");
+    text = await clipboard(client, { get: true });
+    if (hasFlag(parsed.flags, "json")) out(JSON.stringify({ ok: true, text }) + "\n");
+    else log(text);
+  } else if (mode === "set") {
+    const value = parsed.positionals[1];
+    if (value === undefined || parsed.positionals.length > 2) throw new UsageError("clipboard set needs exactly one text argument");
+    text = await clipboard(client, { set: value });
+    if (hasFlag(parsed.flags, "json")) out(JSON.stringify({ ok: true, text }) + "\n");
+    else log(`clipboard set (${text.length} chars)`);
+  } else {
+    throw new UsageError("clipboard expects get or set <text>");
+  }
+  return 0;
+}
+
+/** Parses "x,y;x,y;..." into integer screen points. */
+function parseGesturePath(raw: string | undefined): [number, number][] {
+  if (raw === undefined || raw.trim() === "") throw new UsageError("gesture needs --path \"x,y;x,y;...\"");
+  const points: [number, number][] = [];
+  for (const part of raw.split(";")) {
+    const trimmed = part.trim();
+    if (trimmed === "") continue;
+    const pair = trimmed.split(",");
+    if (pair.length !== 2) throw new UsageError(`gesture point ${JSON.stringify(trimmed)} must be x,y`);
+    const x = Number(pair[0]);
+    const y = Number(pair[1]);
+    if (!Number.isInteger(x) || !Number.isInteger(y)) {
+      throw new UsageError(`gesture point ${JSON.stringify(trimmed)} must use integer coordinates`);
+    }
+    points.push([x, y]);
+  }
+  if (points.length < 2) throw new UsageError("gesture needs at least two points");
+  return points;
+}
+
+const GESTURE_VALUE_FLAGS: Readonly<Record<string, true>> = { ...VALUE_FLAGS, path: true };
+
+async function cmdGesture(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest, GESTURE_VALUE_FLAGS);
+  assertFlags(parsed.flags, ["path", "ms", "json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("gesture takes no positional arguments; use --path");
+  const points = parseGesturePath(flagValue(parsed.flags, "path"));
+  const ms = numberFlag(parsed.flags, "ms", 400) ?? 400;
+  if (!Number.isInteger(ms) || ms < 1 || ms > 10000) {
+    throw new UsageError("--ms must be an integer from 1 to 10000");
+  }
+  const result = await gesture(clientFromEnv(), points, ms);
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ ok: true, action: "gesture", points, ms: result.ms }) + "\n");
+  } else {
+    log(`gesture through ${points.length} points in ${ms}ms`);
+  }
+  return 0;
+}
+
+function eventBounds(value: unknown): Bounds | null {
+  if (!Array.isArray(value) || value.length !== 4) return null;
+  const nums = value.map((part) => (typeof part === "number" && Number.isFinite(part) ? Math.round(part) : NaN));
+  if (nums.some((part) => Number.isNaN(part))) return null;
+  return [nums[0] ?? 0, nums[1] ?? 0, nums[2] ?? 0, nums[3] ?? 0];
+}
+
+/** Click selector: strongest identity the event exposes, including text. */
+function recordSelector(data: Record<string, unknown>): Selector {
+  if (typeof data.text === "string" && data.text !== "") return [{ text: data.text }];
+  return stableSelector(data);
+}
+
+/**
+ * Text selector: never uses the edited value (it is not identity and would make
+ * the step unreplayable); desc/id/bounds only, else the focused input.
+ */
+function textSelector(data: Record<string, unknown>): Selector {
+  return stableSelector(data);
+}
+
+function stableSelector(data: Record<string, unknown>): Selector {
+  if (typeof data.desc === "string" && data.desc !== "") return [{ desc: data.desc }];
+  if (typeof data.id === "string" && data.id !== "") return [{ id: data.id }];
+  const bounds = eventBounds(data.bounds);
+  if (bounds) return [{ boundsInside: bounds }];
+  return [];
+}
+
+function eventText(data: Record<string, unknown>): string {
+  return typeof data.text === "string" ? data.text : "";
+}
+
+function eventSignature(data: Record<string, unknown>): string {
+  const id = typeof data.id === "string" ? data.id : "";
+  const bounds = eventBounds(data.bounds);
+  return id + "|" + (bounds ? bounds.join(",") : "");
+}
+
+/** Builds a flow from recorded accessibility input events. */
+const RECORD_VALUE_FLAGS: Readonly<Record<string, true>> = { ...VALUE_FLAGS, duration: true };
+
+async function cmdRecord(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest, RECORD_VALUE_FLAGS);
+  assertFlags(parsed.flags, ["o", "output", "duration", "json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("record takes no positional arguments");
+  const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o");
+  if (file === "") throw new UsageError("record: -o needs a file path");
+  const requested = numberFlag(parsed.flags, "duration", 15000) ?? 15000;
+  const duration = Math.min(120000, Math.max(500, Math.round(requested)));
+  const client = clientFromEnv();
+  const initial = await currentApp(client);
+
+  // Cutoff comes from the device clock, never the client clock: fetch the
+  // retained ring once, take its newest ts (0 when empty), then include only
+  // events at/after that instant.
+  const snapshot = await client.events(0, 0);
+  let cutoff = 0;
+  for (const event of snapshot.events) {
+    if (event.ts > cutoff) cutoff = event.ts;
+  }
+  let since = snapshot.next;
+
+  const steps: FlowStep[] = [];
+  let lastStep = "";
+  const push = (step: FlowStep): void => {
+    const encoded = JSON.stringify(step);
+    if (encoded === lastStep) return;
+    lastStep = encoded;
+    steps.push(step);
+  };
+
+  let currentPkg = initial.pkg;
+  if (initial.pkg !== "") push({ launch: { app: initial.pkg } });
+
+  let pending: { signature: string; text: string; sel: Selector } | null = null;
+  const flushText = (): void => {
+    if (!pending) return;
+    const text = pending.text;
+    push(pending.sel.length > 0 ? { type: { sel: pending.sel, text } } : { type: { text } });
+    pending = null;
+  };
+
+  const handle = (event: Event): void => {
+    if (event.kind === "app") {
+      const pkg = event.data.pkg;
+      if (typeof pkg === "string" && pkg !== "" && pkg !== currentPkg) {
+        flushText();
+        push({ launch: { app: pkg } });
+        currentPkg = pkg;
+      }
+      return;
+    }
+    if (event.kind === "text") {
+      if (event.data.editable === false) return;
+      const signature = eventSignature(event.data);
+      const text = eventText(event.data);
+      if (pending && pending.signature === signature) {
+        pending.text = text;
+        pending.sel = textSelector(event.data);
+      } else {
+        flushText();
+        pending = { signature, text, sel: textSelector(event.data) };
+      }
+      return;
+    }
+    if (event.kind === "click" || event.kind === "longClick") {
+      flushText();
+      // Editing targets are identified the same way as text events; clicking
+      // by their current value would not replay once the text changes.
+      const sel = event.data.editable === true ? textSelector(event.data) : recordSelector(event.data);
+      if (sel.length === 0) return;
+      push(event.kind === "longClick" ? { click: { sel, long: true } } : { click: { sel } });
+    }
+  };
+
+  log(`recording for ${duration}ms...`);
+  const deadline = Date.now() + duration;
+  while (Date.now() < deadline) {
+    const wait = Math.min(25000, Math.max(1, deadline - Date.now()));
+    const page = await client.events(since, wait);
+    since = page.next;
+    for (const event of page.events) {
+      if (event.ts < cutoff) continue;
+      handle(event);
+    }
+  }
+  flushText();
+
+  const flow: Flow = { name: "recorded", steps };
+  if (initial.pkg !== "") flow.app = initial.pkg;
+  const body = JSON.stringify(flow, null, 2) + "\n";
+  const json = hasFlag(parsed.flags, "json");
+  if (file !== undefined) {
+    writeFileSync(file, body);
+    if (json) out(JSON.stringify({ ok: true, path: file, steps: steps.length }) + "\n");
+    else log(`recorded ${steps.length} steps to ${file}`);
+  } else {
+    out(body);
+    log(`recorded ${steps.length} steps (${duration}ms)`);
   }
   return 0;
 }
@@ -1009,6 +1244,14 @@ async function main(argv: string[]): Promise<number> {
       return cmdAct(rest);
     case "windows":
       return cmdWindows(rest);
+    case "current":
+      return cmdCurrent(rest);
+    case "clipboard":
+      return cmdClipboard(rest);
+    case "gesture":
+      return cmdGesture(rest);
+    case "record":
+      return cmdRecord(rest);
     case "batch":
       return cmdBatch(rest);
     case "shot":

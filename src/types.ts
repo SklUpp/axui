@@ -124,7 +124,23 @@ export interface OpArgs {
   batch: BatchArgs;
 }
 
-export type BatchOp = "act" | "idle" | "swipe" | "key" | "tree";
+export type BatchOp =
+  | "act"
+  | "idle"
+  | "swipe"
+  | "key"
+  | "tree"
+  | "click"
+  | "longClick"
+  | "setText"
+  | "focus"
+  | "scroll"
+  | "check"
+  | "uncheck"
+  | "imeEnter"
+  | "paste"
+  | "copy"
+  | "cut";
 
 export interface BatchStep {
   op: BatchOp;
@@ -274,7 +290,7 @@ export interface AppInfo {
 
 export interface Event {
   id: number;
-  kind: 'ui' | 'app' | 'log' | 'hello';
+  kind: 'ui' | 'app' | 'log' | 'hello' | 'click' | 'longClick' | 'text';
   ts: number;
   data: Record<string, unknown>;
 }
@@ -282,6 +298,8 @@ export interface Event {
 export interface Health {
   ok: boolean;
   version: string;
+  overlay: boolean;
+  foreground: boolean;
   uptimeMs: number;
   agent: {
     connected: boolean;

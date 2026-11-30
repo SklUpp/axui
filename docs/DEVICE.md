@@ -31,6 +31,25 @@ pm list packages | grep dev.axui.bridge
 While the service is enabled the bridge listens on `127.0.0.1:9318`. Disabling the
 service (or force-stopping the app) closes the port.
 
+### Foreground service and overlay
+
+The accessibility service enters the foreground on connect and keeps a low-importance
+notification (`axbridge`, "Accessibility bridge connected") alive. The foreground
+notification is what keeps background activity launches permitted on modern Android;
+without it, `launch` from a system screen can be blocked. On Android 13+ the notification
+itself needs `POST_NOTIFICATIONS`; a denial hides it but does not stop the service.
+
+Separately, axbridge asks for **Display over other apps** (`SYSTEM_ALERT_WINDOW`) as an
+explicit background-activity-launch exemption. Tap **Allow launching apps** in the app,
+then enable axbridge in the system list. Without the grant, `launch` still retries,
+presses HOME and re-issues the intent, but may time out on some system screens. Without
+the foreground notification (service disabled or killed), the HTTP port is closed as
+well.
+
+`GET /health` reports both states as `overlay` and `foreground`; `ax status` prints them
+on one line and `ax doctor` warns when either is off. Neither is a hard failure — tapping
+and typing work without them — but `launch` reliability depends on both.
+
 ## 3. Pair and verify
 
 ```sh
