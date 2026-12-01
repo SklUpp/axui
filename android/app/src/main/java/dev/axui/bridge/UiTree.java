@@ -120,7 +120,7 @@ final class UiTree {
         }
         // Prefer the active root only when it belongs to an application window.
         // A transient system-UI window can be active while the app is focused.
-        if (isForeignRoot(root, ownPkg) && !isAccessibilityOverlayRoot(root, windows)
+        if (root != null && !isAccessibilityOverlayRoot(root, windows)
                 && isApplicationWindowRoot(root, windows)) {
             return root;
         }
@@ -134,7 +134,13 @@ final class UiTree {
                         continue;
                     }
                     AccessibilityNodeInfo candidate = window.getRoot();
-                    if (!isForeignRoot(candidate, ownPkg)) {
+                    if (candidate == null) {
+                        continue;
+                    }
+                    // The bridge's own overlay windows are excluded; its normal
+                    // application window is a valid target (self-inspection).
+                    boolean own = !isForeignRoot(candidate, ownPkg);
+                    if (own && window.getType() != AccessibilityWindowInfo.TYPE_APPLICATION) {
                         continue;
                     }
                     int rank;
