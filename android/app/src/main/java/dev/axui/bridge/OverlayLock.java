@@ -1,6 +1,5 @@
 package dev.axui.bridge;
 
-import android.accessibilityservice.AccessibilityService;
 import android.content.Context;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -33,7 +32,7 @@ final class OverlayLock {
     static final long MAX_TIMEOUT_MS = 600000L;
     static final String DEFAULT_MESSAGE = "Automation running";
 
-    private final AccessibilityService service;
+    private final AxService service;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable expire = new Runnable() {
         @Override
@@ -50,7 +49,7 @@ final class OverlayLock {
     private String message = "";
     private long expiresAt;
 
-    OverlayLock(AccessibilityService service) {
+    OverlayLock(AxService service) {
         this.service = service;
     }
 
