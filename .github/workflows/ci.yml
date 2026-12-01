@@ -3,7 +3,13 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
   workflow_dispatch:
 
 concurrency:
@@ -13,6 +19,7 @@ concurrency:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -25,6 +32,7 @@ jobs:
 
   apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -56,11 +64,13 @@ jobs:
           name: axbridge-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: ax-testapp-debug-apk
           path: android/testapp/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          retention-days: 7
 
   emulator:
     runs-on: ubuntu-latest
@@ -91,6 +101,7 @@ jobs:
           target: google_apis
           arch: x86_64
           disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
             adb install -r android/testapp/build/outputs/apk/debug/testapp-debug.apk
             adb shell am start -W -n dev.axui.testapp/.MainActivity
@@ -104,3 +115,4 @@ jobs:
           name: axui-bench-results
           path: bench/results.json
           if-no-files-found: warn
+          retention-days: 7
