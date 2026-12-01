@@ -29,6 +29,7 @@ import android.widget.Toast;
 public final class MainActivity extends Activity {
     private static final int CONNECTED = Color.rgb(27, 94, 32);
     private static final int DISCONNECTED = Color.rgb(183, 28, 28);
+    private static final int LOCKED = Color.rgb(230, 81, 0);
     private static final int MUTED = Color.rgb(97, 97, 97);
     private static final int REQUEST_NOTIFICATIONS = 1001;
 
@@ -45,6 +46,7 @@ public final class MainActivity extends Activity {
     private LinearLayout root;
     private TextView statusView;
     private TextView overlayView;
+    private TextView lockView;
     private TextView tokenView;
 
     @Override
@@ -119,6 +121,32 @@ public final class MainActivity extends Activity {
         overlayView = new TextView(this);
         overlayView.setTextSize(15f);
         add(overlayView, 8);
+
+        lockView = new TextView(this);
+        lockView.setTextSize(15f);
+        add(lockView, 8);
+
+        Button lockButton = new Button(this);
+        lockButton.setAllCaps(false);
+        lockButton.setText("Block input (1 min)");
+        lockButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                sendLockIntent(AxService.ACTION_LOCK_INPUT);
+            }
+        });
+        add(lockButton, 10);
+
+        Button unlockButton = new Button(this);
+        unlockButton.setAllCaps(false);
+        unlockButton.setText("Unlock input");
+        unlockButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                sendLockIntent(AxService.ACTION_UNLOCK_INPUT);
+            }
+        });
+        add(unlockButton, 6);
 
         TextView testLabel = new TextView(this);
         testLabel.setText("Test input");
@@ -210,7 +238,8 @@ public final class MainActivity extends Activity {
     }
 
     private void updateStatus() {
-        boolean connected = AxService.get() != null;
+        AxService service = AxService.get();
+        boolean connected = service != null;
         statusView.setText(connected ? R.string.status_on : R.string.status_off);
         statusView.setTextColor(connected ? CONNECTED : DISCONNECTED);
         String token = tokens.get();
@@ -220,6 +249,31 @@ public final class MainActivity extends Activity {
         boolean overlays = Settings.canDrawOverlays(this);
         overlayView.setText(overlays ? "Overlay: granted" : "Overlay: not granted");
         overlayView.setTextColor(overlays ? CONNECTED : DISCONNECTED);
+        boolean locked = connected && service.lockActive();
+        lockView.setText(locked ? "Input: locked" : "Input: not locked");
+        lockView.setTextColor(locked ? LOCKED : MUTED);
+    }
+
+    /**
+     * Sends an app-scoped, permission-guarded control broadcast to the running
+     * service. With the service off the button only shows a toast. A lock that
+     * the service refuses (for example no usable overlay) is only logged; the
+     * status line simply refreshes back to "Input: not locked".
+     */
+    private void sendLockIntent(String action) {
+        if (AxService.get() == null) {
+            Toast.makeText(this, "service not running", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent intent = new Intent(action);
+        intent.setPackage(getPackageName());
+        sendBroadcast(intent, AxService.CONTROL_PERMISSION);
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                updateStatus();
+            }
+        }, 200L);
     }
 
     private void copyToken() {

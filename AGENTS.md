@@ -186,6 +186,9 @@ low-level tools only when `ax_do` cannot express the intent.
   Back/Home all remain available. Node actions and node `scroll` keep working; `swipe`,
   `gesture`, `click --xy`, and click coordinate fallbacks fail with a `locked` error, and
   `do`/flow swipe goals fail fast with "gestures are unavailable while input is locked".
+  `lock` is answered off the op queue, so it is installed before the next action; the
+  notification's **Lock 1 min**/**Unlock** action and the same buttons on the app screen
+  are manual equivalents.
 
 ## 9. Verify your work
 

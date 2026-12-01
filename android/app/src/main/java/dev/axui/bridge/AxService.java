@@ -5,8 +5,10 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.graphics.Rect;
 import android.os.Build;
 import android.util.Log;
@@ -31,6 +33,15 @@ public final class AxService extends AccessibilityService {
     static final String ACTION_STOP = "dev.axui.bridge.STOP";
     /** Notification action: remove the input-lock overlay. */
     static final String ACTION_UNLOCK = "dev.axui.bridge.UNLOCK";
+    /** Notification action: lock input for one minute. */
+    static final String ACTION_LOCK = "dev.axui.bridge.LOCK";
+    /** App-scoped broadcast from MainActivity: lock input for one minute. */
+    static final String ACTION_LOCK_INPUT = "dev.axui.bridge.LOCK_INPUT";
+    /** App-scoped broadcast from MainActivity: remove the input lock. */
+    static final String ACTION_UNLOCK_INPUT = "dev.axui.bridge.UNLOCK_INPUT";
+    private static final long LOCK_ACTION_TIMEOUT_MS = 60000L;
+    /** Signature permission guarding the in-app control broadcasts. */
+    static final String CONTROL_PERMISSION = "dev.axui.bridge.permission.CONTROL";
 
     private static volatile AxService instance;
 
@@ -48,6 +59,9 @@ public final class AxService extends AccessibilityService {
     private Events events;
     private ApiServer server;
     private volatile OverlayLock overlayLock;
+    private BroadcastReceiver controlReceiver;
+    /** False once the service starts tearing down; blocks new overlays. */
+    private volatile boolean accepting = true;
 
     private long lastUiAt;
     private String lastUiSignature = "";
@@ -60,7 +74,9 @@ public final class AxService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        accepting = true;
         overlayLock = new OverlayLock(this);
+        registerControlReceiver();
         startedAt = System.currentTimeMillis();
         lastSeen = startedAt;
         lastAccessibilityEventMs = startedAt;
@@ -255,6 +271,8 @@ public final class AxService extends AccessibilityService {
                 if (lock != null) {
                     lock.remove();
                 }
+            } else if (ACTION_LOCK.equals(action)) {
+                applyLock(LOCK_ACTION_TIMEOUT_MS);
             } else if (ACTION_STOP.equals(action)) {
                 stopBridge();
             }
@@ -264,6 +282,8 @@ public final class AxService extends AccessibilityService {
 
     @Override
     public boolean onUnbind(Intent intent) {
+        accepting = false;
+        unregisterControlReceiver();
         removeOverlay();
         stopServer();
         if (instance == this) {
@@ -274,6 +294,8 @@ public final class AxService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        accepting = false;
+        unregisterControlReceiver();
         removeOverlay();
         stopServer();
         exitForeground();
@@ -325,6 +347,9 @@ public final class AxService extends AccessibilityService {
         Intent unlock = new Intent(this, AxService.class).setAction(ACTION_UNLOCK);
         PendingIntent unlockIntent = PendingIntent.getService(this, 2, unlock,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Intent lock = new Intent(this, AxService.class).setAction(ACTION_LOCK);
+        PendingIntent lockIntent = PendingIntent.getService(this, 3, lock,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("axbridge")
@@ -332,10 +357,10 @@ public final class AxService extends AccessibilityService {
                         ? "Input locked — automation running"
                         : "Accessibility bridge connected")
                 .setContentIntent(content);
-        if (locked) {
-            builder.addAction(new Notification.Action.Builder(
-                    android.R.drawable.ic_lock_lock, "Unlock", unlockIntent).build());
-        }
+        builder.addAction(new Notification.Action.Builder(
+                android.R.drawable.ic_lock_lock,
+                locked ? "Unlock" : "Lock 1 min",
+                locked ? unlockIntent : lockIntent).build());
         return builder
                 .addAction(new Notification.Action.Builder(
                         android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent).build())
@@ -345,6 +370,69 @@ public final class AxService extends AccessibilityService {
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setPriority(Notification.PRIORITY_LOW)
                 .build();
+    }
+
+    /**
+     * Listens for the in-app buttons. The receiver requires the signature-level
+     * {@link #CONTROL_PERMISSION} on every API (26+ overload with a broadcast
+     * permission) and additionally RECEIVER_NOT_EXPORTED on 33+, so neither an
+     * implicit broadcast nor another app can trigger a lock.
+     */
+    private void registerControlReceiver() {
+        if (controlReceiver != null) {
+            return;
+        }
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                String action = intent == null ? null : intent.getAction();
+                if (ACTION_LOCK_INPUT.equals(action)) {
+                    applyLock(LOCK_ACTION_TIMEOUT_MS);
+                } else if (ACTION_UNLOCK_INPUT.equals(action)) {
+                    removeOverlay();
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(ACTION_LOCK_INPUT);
+        filter.addAction(ACTION_UNLOCK_INPUT);
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(receiver, filter, CONTROL_PERMISSION, null,
+                        Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                registerReceiver(receiver, filter, CONTROL_PERMISSION, null);
+            }
+            controlReceiver = receiver;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot register the input-lock receiver", e);
+        }
+    }
+
+    private void unregisterControlReceiver() {
+        BroadcastReceiver receiver = controlReceiver;
+        controlReceiver = null;
+        if (receiver == null) {
+            return;
+        }
+        try {
+            unregisterReceiver(receiver);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot unregister the input-lock receiver", e);
+        }
+    }
+
+    /** Applies a timed lock; used by the notification and the app buttons. */
+    private void applyLock(long timeoutMs) {
+        OverlayLock lock = overlayLock;
+        if (lock == null || !accepting) {
+            return;
+        }
+        try {
+            lock.apply(Boolean.TRUE, "", timeoutMs);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot lock input", e);
+        }
     }
 
     private void stopServer() {
@@ -360,6 +448,7 @@ public final class AxService extends AccessibilityService {
      * notification, and turn the accessibility service off. Idempotent.
      */
     void stopBridge() {
+        accepting = false;
         removeOverlay();
         stopServer();
         exitForeground();
@@ -413,14 +502,23 @@ public final class AxService extends AccessibilityService {
 
     /**
      * Applies the input lock (`lock` op). `on` null reports the state.
-     * Throws UnsupportedOperationException when no overlay window type works.
+     * Throws UnsupportedOperationException when no overlay window type works
+     * and IllegalStateException while the service is tearing down.
      */
     JSONObject setLock(Boolean on, String message, long timeoutMs) {
         OverlayLock lock = overlayLock;
         if (lock == null) {
             throw new IllegalStateException("accessibility service is not connected");
         }
+        if (!accepting && Boolean.TRUE.equals(on)) {
+            throw new IllegalStateException("accessibility service is stopping");
+        }
         return lock.apply(on, message, timeoutMs);
+    }
+
+    /** True until the service starts tearing down (blocks orphan overlays). */
+    boolean accepting() {
+        return accepting;
     }
 
     /** Keeps the ongoing notification in sync with the overlay state. */

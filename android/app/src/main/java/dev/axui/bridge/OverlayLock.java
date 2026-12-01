@@ -41,13 +41,13 @@ final class OverlayLock {
         }
     };
 
-    private View view;
-    private TextView detail;
+    private volatile View view;
+    private volatile TextView detail;
     private WindowManager manager;
-    private String overlayType;
+    private volatile String overlayType;
     private volatile boolean locked;
-    private String message = "";
-    private long expiresAt;
+    private volatile String message = "";
+    private volatile long expiresAt;
 
     OverlayLock(AxService service) {
         this.service = service;
@@ -60,8 +60,16 @@ final class OverlayLock {
     /**
      * Applies a lock state. `on` null reports the current state without changing
      * anything. Throws UnsupportedOperationException when no overlay type works.
+     *
+     * Every mutation (create, refresh, remove) is serialized on the main thread:
+     * a non-main caller posts and waits for it, so a refresh cannot race a
+     * removeLocked and `locked:true` always means the overlay is installed.
+     * A refresh of a visible lock does no window work.
      */
     JSONObject apply(final Boolean on, final String text, final long timeoutMs) {
+        if (on == null) {
+            return state();
+        }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return applyMain(on, text, timeoutMs);
         }
@@ -82,7 +90,8 @@ final class OverlayLock {
         });
         try {
             if (!latch.await(5000L, TimeUnit.MILLISECONDS)) {
-                throw new IllegalStateException("overlay window manager did not respond");
+                throw new IllegalStateException(
+                        "overlay window manager did not respond within 5000 ms");
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -116,31 +125,45 @@ final class OverlayLock {
             return state();
         }
         if (on.booleanValue()) {
-            message = text == null ? "" : text;
-            long timeout = timeoutMs < 1L ? DEFAULT_TIMEOUT_MS : Math.min(timeoutMs, MAX_TIMEOUT_MS);
+            if (!service.accepting()) {
+                throw new IllegalStateException("accessibility service is stopping");
+            }
+            String next = text == null ? "" : text;
+            long timeout = normalizeTimeout(timeoutMs);
+            boolean wasLocked = locked;
+            message = next;
             if (view == null) {
                 ensureOverlay();
             } else if (detail != null) {
-                detail.setText(message);
-                detail.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
+                detail.setText(next);
+                detail.setVisibility(next.isEmpty() ? View.GONE : View.VISIBLE);
             }
-            locked = true;
             expiresAt = System.currentTimeMillis() + timeout;
+            locked = true;
             main.removeCallbacks(expire);
             main.postDelayed(expire, timeout);
-            service.onLockChanged(true);
+            if (!wasLocked) {
+                service.onLockChanged(true);
+            }
         } else {
             removeLocked();
         }
         return state();
     }
 
+    private static long normalizeTimeout(long timeoutMs) {
+        return timeoutMs < 1L ? DEFAULT_TIMEOUT_MS : Math.min(timeoutMs, MAX_TIMEOUT_MS);
+    }
+
     private JSONObject state() {
+        boolean nowLocked = locked;
+        String type = overlayType;
+        long expiry = expiresAt;
         JSONObject out = Json.obj();
-        Json.put(out, "locked", locked);
-        Json.put(out, "overlay", locked ? overlayType : JSONObject.NULL);
-        if (locked) {
-            Json.put(out, "expiresAt", expiresAt);
+        Json.put(out, "locked", nowLocked);
+        Json.put(out, "overlay", nowLocked ? type : JSONObject.NULL);
+        if (nowLocked) {
+            Json.put(out, "expiresAt", expiry);
         }
         return out;
     }
@@ -184,10 +207,13 @@ final class OverlayLock {
                         | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
         params.gravity = Gravity.TOP | Gravity.START;
+        // addView returns only after the window manager accepted the view; the
+        // caller's latch waits for this method, so a successful lock response
+        // means the overlay is installed, not merely requested.
         windows.addView(root, params);
         manager = windows;
-        view = root;
         overlayType = name;
+        view = root;
     }
 
     private FrameLayout buildView() {
@@ -261,12 +287,14 @@ final class OverlayLock {
 
     private void removeLocked() {
         boolean wasLocked = locked;
+        // Publish the unlocked state before clearing the window fields so a
+        // concurrent state()/isLocked() never sees locked:true with no overlay.
+        locked = false;
         main.removeCallbacks(expire);
         View current = view;
         view = null;
         detail = null;
         overlayType = null;
-        locked = false;
         expiresAt = 0L;
         if (current != null && manager != null) {
             try {

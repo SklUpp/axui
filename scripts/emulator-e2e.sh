@@ -275,14 +275,17 @@ ax scaffold -o "$WORK/scaffold-file.json" >/dev/null || fail "scaffold -o failed
 ok "scaffold"
 
 echo "== input lock"
-ax lock on --message "e2e" --timeout 60000 --json \
-  | jq -e '.locked == true and (.overlay == "accessibility" or .overlay == "application") and (.expiresAt | type) == "number"' >/dev/null \
+# One call must report the overlay as already locked: lock is answered off the
+# op queue, so it cannot land after a queued launch/batch.
+ax lock on --message "e2e" --timeout 60000 --json >"$WORK/lock-on.json" \
   || fail "lock on"
-ax lock --json | jq -e '.locked == true' >/dev/null || fail "lock status while locked"
-# Accessibility node actions must keep working under the overlay.
+jq -e '.locked == true and (.overlay == "accessibility" or .overlay == "application") and (.expiresAt | type) == "number"' \
+  "$WORK/lock-on.json" >/dev/null || fail "lock on status: $(cat "$WORK/lock-on.json")"
+# Accessibility node actions must keep working immediately under the overlay.
 ax act --text "Open accessibility settings" --click --json \
   | jq -e '.ok == true and .verified == true' >/dev/null \
   || { ax lock off >/dev/null 2>&1 || true; fail "node action failed while locked"; }
+ax lock --json | jq -e '.locked == true' >/dev/null || fail "lock status while locked"
 if ax swipe 540 1800 540 600 --json >"$WORK/locked-swipe.json" 2>"$WORK/locked-swipe.err"; then
   ax lock off >/dev/null 2>&1 || true
   fail "swipe was accepted while locked"

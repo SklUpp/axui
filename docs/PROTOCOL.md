@@ -42,12 +42,14 @@ The server runs only while the service is enabled: it is started in `onServiceCo
 `onUnbind`/`onDestroy`, so a listening port implies a live accessibility bridge.
 
 `/cmd` executes on a dedicated single-thread executor (so ops are serialized); `idle` runs on its own
-executor so a settling wait cannot block mutating ops. `disable` is answered before the queue (so a
-wedged long op cannot block shutdown), then ~100 ms later the server socket closes, the foreground
-notification is removed, and the accessibility service turns itself off (`disableSelf()`); the port is
-gone afterwards, so a repeated call fails as unreachable. `ms` is server-side duration. `timeoutMs` (default
-10000, max 60000) bounds the wait; on expiry `504 {"ok":false,"code":"timeout"}`. Versions below 0.2.0
-do not know the `idle`/`act`/`windows` ops and answer `bad_request` `unknown op`.
+executor so a settling wait cannot block mutating ops. `disable` and `lock` are answered before the
+queue (so a wedged long op cannot block shutdown, and a lock cannot land after the actions it was
+meant to cover). `disable` answers immediately; ~100 ms later the server socket closes, the
+foreground notification is removed, and the accessibility service turns itself off
+(`disableSelf()`); the port is gone afterwards, so a repeated call fails as unreachable. `ms` is
+server-side duration. `timeoutMs` (default 10000, max 60000) bounds the wait; on expiry
+`504 {"ok":false,"code":"timeout"}`. Versions below 0.2.0 do not know the `idle`/`act`/`windows`
+ops and answer `bad_request` `unknown op`.
 
 `/events`: ring buffer of the last 200 events. `since` is exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.
@@ -235,6 +237,16 @@ Protocol v3 additionally uses the `device_error` detail `unsupported_action` (AP
   window type actually used: `TYPE_ACCESSIBILITY_OVERLAY` first, then
   `TYPE_APPLICATION_OVERLAY` when `Display over other apps` is granted. Neither available →
   `code:"unsupported"`.
+- `lock` never queues behind the op executor: it runs on the request thread. All overlay
+  mutations (create, refresh, remove) serialize on the main thread, and the response is
+  written after the window manager accepted the overlay, so `locked:true` means the
+  overlay is installed (a queued `launch`/`batch` cannot delay it). Repeating `on:true`
+  while locked does no window work: it re-checks the overlay on main, bumps
+  `expiresAt`/`message`, and returns synchronously. The request-level `timeoutMs` does
+  not bound this path; it is bounded by a 5 s main-thread wait, whose expiry answers
+  `code:"device_error"` with "overlay window manager did not respond within 5000 ms".
+  While the service is tearing down, a new lock answers `code:"device_error"` with
+  "accessibility service is stopping" instead of installing an orphan overlay.
 - `on:false` removes the overlay; removal is idempotent and returns
   `{locked:false, overlay:null}`.
 - Omitting `on` reports the current state without changing it.
@@ -249,9 +261,16 @@ Protocol v3 additionally uses the `device_error` detail `unsupported_action` (AP
   locked". A locked node click first retries `ACTION_CLICK` on the nearest clickable
   ancestor before giving up.
 - The ongoing notification reads "Input locked — automation running" and carries an
-  **Unlock** action (`ACTION_UNLOCK`) next to the existing **Stop** action; unlock restores
-  the normal text. The overlay also has an **Unlock** button. Hardware Back/Home are not
-  intercepted.
+  **Unlock** action (`ACTION_UNLOCK`) next to the existing **Stop** action; while unlocked
+  the same slot is **Lock 1 min** (`ACTION_LOCK`, 60000 ms). Unlock restores the normal
+  text. The overlay also has an **Unlock** button. Hardware Back/Home are not intercepted.
+- The axbridge app screen exposes **Block input (1 min)** and **Unlock input** plus an
+  "Input: locked/not locked" line. They send the app-scoped broadcasts
+  `dev.axui.bridge.LOCK_INPUT` / `dev.axui.bridge.UNLOCK_INPUT` (`setPackage`) guarded by
+  the signature-level `dev.axui.bridge.permission.CONTROL`; the receiver is registered
+  `RECEIVER_NOT_EXPORTED` on API 33+. With the service off the buttons only toast
+  "service not running"; a refused lock is only logged and the status line returns to
+  "Input: not locked".
 
 `ax lock` exits 0 with one JSON document (`--json`) or a stderr note; a device refusal is
 exit 1 and an unreachable bridge exit 3. `ax do --lock` and `ax flow run --lock` lock before

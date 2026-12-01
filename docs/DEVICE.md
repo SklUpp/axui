@@ -73,6 +73,17 @@ back to the `SYSTEM_ALERT_WINDOW` application overlay; if neither is accepted th
 with `unsupported`. `ax do --lock` and `ax flow run --lock` wrap a run the same way and
 unlock in a `finally` (including errors and SIGINT/SIGTERM).
 
+- **Immediate.** `lock` is answered off the device-op queue, like `disable`: the response
+  is written only after the window manager has accepted the overlay, so `locked:true` in
+  that one response means the overlay is already installed. A queued `launch` or `batch`
+  can never make the lock land after the first actions. Repeating `lock on` while locked
+  serializes on the main thread only to re-check the overlay, does no window work, and
+  just bumps `expiresAt` (and the message).
+- **Manual triggers:** the ongoing notification's action reads **Lock 1 min** while
+  unlocked and **Unlock** while locked (next to **Stop**); the axbridge app screen has
+  **Block input (1 min)** and **Unlock input** buttons with an "Input: locked/not locked"
+  line. The app buttons send an app-scoped broadcast to the service and show "service not
+  running" instead of crashing when the service is off.
 - **Emergency unlock paths:** the overlay's **Unlock** button, the notification's
   **Unlock** action, `ax lock off` from Termux, or hardware Back/Home (the overlay is not
   focusable and does not grab the system keys). The overlay also auto-expires after
@@ -150,7 +161,8 @@ ax run login.js
   OEM builds still refuse. `ax shot` returns `unsupported`/`permission` otherwise.
 - **Clipboard**: reading on API 29+ without window focus may return an empty string.
 - **One command in flight.** Device ops run on a single executor; a long `launch` blocks
-  other commands until it finishes or times out.
+  other commands until it finishes or times out. `lock` (like `disable`) is answered off
+  that queue, and `idle` has its own executor.
 - **`expect` guard is strict.** A keyed click re-checks `text`/`id`/`cls`/`bounds`; if the
   layout moved, the CLI re-dumps and retries (exit 1 after `--timeout`).
 - **Bounded HTTP pool (32 connections).** Many simultaneous `/events` long-polls can

@@ -329,6 +329,17 @@ final class ApiServer {
         JSONObject args = Json.optObj(body, "args");
         final JSONObject finalArgs = args != null ? args : Json.obj();
 
+        if ("lock".equals(op)) {
+            // Answered on the request thread, never queued: OverlayLock marshals
+            // the window work to main and waits for it, so the overlay exists
+            // before this response is written. A queued launch/batch can never
+            // delay the lock (same reasoning as `disable`).
+            Actions.Result result = actions.execute(op, finalArgs);
+            exchange.sendJson(result.status,
+                    Actions.toJson(result, System.currentTimeMillis() - started));
+            return;
+        }
+
         Integer requested = Json.optInt(body, "timeoutMs");
         long timeout = requested == null ? DEFAULT_TIMEOUT_MS : requested.longValue();
         if (timeout < 1L) {
