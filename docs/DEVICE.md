@@ -171,6 +171,12 @@ ax script login.js
   `/events/stream` streams have independent caps of 8 each. Overflow answers
   `503 {"code":"busy"}` and never takes the port down. One watcher is fine. Connections are
   keep-alive (idle 15 s, at most 100 requests each), so a normal CLI run reuses one socket.
+- **Screenshot crop.** `ax screenshot --crop x,y,w,h` crops the raw display bitmap before
+  `--scale`; the output is a real PNG of that crop, `screen` keeps the full display size, and
+  `--json` adds the applied `crop`. Bounds are device pixels and must fit the capture; an
+  out-of-range rectangle fails with `bad_request` instead of being clamped. Pass one
+  comma-separated value; spaces after commas are allowed (`--crop "1, 2, 3, 4"`), separate
+  tokens are not.
 - **Rotation and screenshot geometry.** `tree.screen`/`density` come from
   `WindowManager.getCurrentWindowMetrics()` (API 30+) or `DisplayMetrics`; the display key is
   part of the tree hash, so a rotation/fold invalidates `--since`. `ax screenshot` reports its

@@ -493,8 +493,17 @@ export async function launchApp(
   return { pkg, ms };
 }
 
+/** Crop rectangle in raw display bitmap pixels; applied before scaling. */
+export interface CropRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface ScreenshotOptions {
   scale?: number;
+  crop?: CropRect;
   signal?: AbortSignal;
 }
 
@@ -505,15 +514,41 @@ export interface ScreenshotInfo {
   scale: number;
   /** Unscaled display bitmap size reported by the device. */
   screen?: { width: number; height: number };
+  /** Applied crop bounds, present only when a crop was requested. */
+  crop?: CropRect;
+}
+
+function checkedCrop(crop: CropRect): CropRect {
+  const fields: Array<[string, number]> = [
+    ["x", crop.x],
+    ["y", crop.y],
+    ["width", crop.width],
+    ["height", crop.height],
+  ];
+  for (const [name, value] of fields) {
+    if (!Number.isInteger(value)) throw new OpError("bad_request", `crop ${name} must be an integer`);
+  }
+  if (crop.x < 0 || crop.y < 0) throw new OpError("bad_request", "crop x and y must be >= 0");
+  if (crop.width <= 0 || crop.height <= 0) {
+    throw new OpError("bad_request", "crop width and height must be > 0");
+  }
+  for (const [name, value] of fields) {
+    if (value > 2147483647) throw new OpError("bad_request", `crop ${name} exceeds 2147483647`);
+  }
+  return { x: crop.x, y: crop.y, width: crop.width, height: crop.height };
 }
 
 export async function screenshot(
   client: BridgeClient,
   opts: ScreenshotOptions = {},
 ): Promise<ScreenshotInfo> {
+  const args: Record<string, unknown> = {};
+  if (opts.scale !== undefined) args.scale = opts.scale;
+  const requestedCrop = opts.crop === undefined ? undefined : checkedCrop(opts.crop);
+  if (requestedCrop !== undefined) args.crop = requestedCrop;
   const res = await client.call(
     "screenshot",
-    opts.scale === undefined ? {} : { scale: opts.scale },
+    args,
     15000,
     opts.signal === undefined ? undefined : { signal: opts.signal },
   );
@@ -551,6 +586,20 @@ export async function screenshot(
     if (typeof rec.width === "number" && typeof rec.height === "number") {
       info.screen = { width: rec.width, height: rec.height };
     }
+  }
+  if (requestedCrop !== undefined) {
+    const raw = value.crop;
+    const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : undefined;
+    if (
+      rec === undefined ||
+      typeof rec.x !== "number" ||
+      typeof rec.y !== "number" ||
+      typeof rec.width !== "number" ||
+      typeof rec.height !== "number"
+    ) {
+      throw new OpError("bad_response", "screenshot op did not report the applied crop bounds");
+    }
+    info.crop = { x: rec.x, y: rec.y, width: rec.width, height: rec.height };
   }
   return info;
 }

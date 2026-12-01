@@ -110,8 +110,8 @@ describe("ax flow", () => {
     const bytes = readFileSync(png);
     expect(bytes.length).toBeGreaterThan(50);
     expect([...bytes.subarray(0, 8)]).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-    expect(bytes.readUInt32BE(16)).toBe(1);
-    expect(bytes.readUInt32BE(20)).toBe(1);
+    expect(bytes.readUInt32BE(16)).toBe(bridge.state.display.width);
+    expect(bytes.readUInt32BE(20)).toBe(bridge.state.display.height);
   });
 
   test("types into the focused input when sel/key are omitted", async () => {

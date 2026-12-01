@@ -40,7 +40,7 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
 | `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm` |
 | `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm` |
-| `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `path` |
+| `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch`, `list`, or `current`                                 | state-changing on launch, not idempotent | `op`, `app` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`                           | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
 | `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm` |
@@ -193,7 +193,10 @@ Cancellation does not produce a response, and an unknown tool name is a JSON-RPC
 
 With `path`, the PNG is written there and `structuredContent.path` is set; this only
 touches the local file, never device state. `scale`
-(0 < scale <= 1) asks the bridge for a scaled capture; the bridge may ignore it. The
+(0 < scale <= 1) asks the bridge for a scaled capture; the bridge may ignore it. `crop`
+(`{x,y,width,height}`, device pixels) crops the raw bitmap before scaling and adds the
+applied bounds to both text and `structuredContent`; out-of-range bounds fail with
+`bad_request`. The
 payload is validated as a PNG and capped at 12 MB of base64; no base64 is ever printed
 to stderr.
 

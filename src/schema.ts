@@ -214,12 +214,17 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "screenshot",
       summary: "Capture a screenshot to a PNG file.",
-      usage: "ax screenshot [-o file.png] [--scale 1] [--json]",
+      usage: "ax screenshot [-o file.png] [--scale 1] [--crop x,y,w,h] [--json]",
       mutates: false,
       flags: [
         { name: "o", type: "string" },
         { name: "output", type: "string" },
         { name: "scale", type: "number", default: 1, note: "0 < scale <= 1" },
+        {
+          name: "crop",
+          type: "string",
+          note: "one comma-separated x,y,width,height in raw display pixels, before scaling; spaces after commas allowed",
+        },
         JSON_FLAG,
       ],
       output: "both",

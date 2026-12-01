@@ -32,6 +32,10 @@ function list(value: unknown): unknown[] {
   return value;
 }
 
+function pngSize(bytes: Buffer): { width: number; height: number } {
+  return { width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) };
+}
+
 async function runCli(args: string[], env: Record<string, string | undefined>): Promise<CliResult> {
   const proc = Bun.spawn([process.execPath, CLI, ...args], { env, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([
@@ -549,6 +553,128 @@ describe("ax CLI", () => {
 
     const bad = await runCli(["screenshot", "--scale", "1.5"], env);
     expect(bad.code).toBe(2);
+  });
+
+  test("shot --crop writes a real cropped PNG and reports its bounds", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const target = join(String(env.AX_CONFIG_DIR), "cropped.png");
+    const result = await runCli(["screenshot", "-o", target, "--crop", "10,20,300,400", "--json"], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.width).toBe(300);
+    expect(doc.height).toBe(400);
+    expect(obj(doc.crop)).toEqual({ x: 10, y: 20, width: 300, height: 400 });
+    const png = readFileSync(target);
+    expect(pngSize(png)).toEqual({ width: 300, height: 400 });
+    expect(doc.bytes).toBe(png.length);
+  });
+
+  test("shot --crop is applied before --scale", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const target = join(String(env.AX_CONFIG_DIR), "cropped-scaled.png");
+    const result = await runCli(
+      ["screenshot", "-o", target, "--crop", "0,0,300,400", "--scale", "0.5", "--json"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.width).toBe(150);
+    expect(doc.height).toBe(200);
+    expect(doc.scale).toBe(0.5);
+    expect(obj(doc.crop)).toEqual({ x: 0, y: 0, width: 300, height: 400 });
+    expect(pngSize(readFileSync(target))).toEqual({ width: 150, height: 200 });
+  });
+
+  test("shot --crop rejects malformed and out-of-bounds rectangles", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    for (const crop of ["1.5,0,10,10", "0,0,0,10", "-5,0,10,10", "0,0,10"]) {
+      const result = await runCli(["screenshot", "--crop", crop], env);
+      expect(result.code).toBe(2);
+    }
+    const outside = await runCli(["screenshot", "--crop", "1070,0,100,10"], env);
+    expect(outside.code).toBe(1);
+    expect(outside.stderr).toContain("bad_request");
+    expect(outside.stderr).toContain("exceeds");
+    const overflow = await runCli(["screenshot", "--crop", "2147483647,0,1,1"], env);
+    expect(overflow.code).toBe(1);
+    expect(overflow.stderr).toContain("bad_request");
+  });
+
+  test("shot --crop handles 1x1, scaled 1px and full-display crops", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const one = join(String(env.AX_CONFIG_DIR), "one.png");
+    const tiny = await runCli(["screenshot", "-o", one, "--crop", "5,6,1,1", "--json"], env);
+    expect(tiny.code).toBe(0);
+    const tinyDoc = obj(JSON.parse(tiny.stdout));
+    expect(tinyDoc.width).toBe(1);
+    expect(tinyDoc.height).toBe(1);
+    expect(pngSize(readFileSync(one))).toEqual({ width: 1, height: 1 });
+
+    const scaled = join(String(env.AX_CONFIG_DIR), "one-scaled.png");
+    const scaledShot = await runCli(
+      ["screenshot", "-o", scaled, "--crop", "0,0,1,1", "--scale", "0.1", "--json"],
+      env,
+    );
+    expect(scaledShot.code).toBe(0);
+    const scaledDoc = obj(JSON.parse(scaledShot.stdout));
+    expect(scaledDoc.width).toBe(1);
+    expect(scaledDoc.height).toBe(1);
+    expect(pngSize(readFileSync(scaled))).toEqual({ width: 1, height: 1 });
+
+    const full = join(String(env.AX_CONFIG_DIR), "full-crop.png");
+    const fullShot = await runCli(
+      ["screenshot", "-o", full, "--crop", "0,0,1080,2400", "--json"],
+      env,
+    );
+    expect(fullShot.code).toBe(0);
+    const fullDoc = obj(JSON.parse(fullShot.stdout));
+    expect(fullDoc.width).toBe(1080);
+    expect(fullDoc.height).toBe(2400);
+    expect(obj(fullDoc.crop)).toEqual({ x: 0, y: 0, width: 1080, height: 2400 });
+    expect(pngSize(readFileSync(full))).toEqual({ width: 1080, height: 2400 });
+  });
+
+  test("shot without --crop keeps the full display and omits crop", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const target = join(String(env.AX_CONFIG_DIR), "unchanged.png");
+    const result = await runCli(["screenshot", "-o", target, "--json"], env);
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.width).toBe(1080);
+    expect(doc.height).toBe(2400);
+    expect(doc.crop).toBeUndefined();
+    expect(pngSize(readFileSync(target))).toEqual({ width: 1080, height: 2400 });
+  });
+
+  test("shot --crop accepts spaces after commas, not whitespace-separated tokens", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const spaced = await runCli(["screenshot", "--crop", "1, 2, 3, 4", "--json"], env);
+    expect(spaced.code).toBe(0);
+    const doc = obj(JSON.parse(spaced.stdout));
+    expect(obj(doc.crop)).toEqual({ x: 1, y: 2, width: 3, height: 4 });
+    const tokens = await runCli(["screenshot", "--crop", "1", "2", "3", "4"], env);
+    expect(tokens.code).toBe(2);
+  });
+
+  test("bridge rejects non-object crop instead of silently using the full frame", async () => {
+    const fake = await bridge();
+    for (const crop of [[], "10,10,10,10", null]) {
+      const res = await fetch(fake.url + "/cmd", {
+        method: "POST",
+        headers: { "x-ax-token": fake.token, "content-type": "application/json" },
+        body: JSON.stringify({ op: "screenshot", args: { crop } }),
+      });
+      const doc = obj(await res.json());
+      expect(doc.ok).toBe(false);
+      expect(doc.code).toBe("bad_request");
+    }
   });
 
   test("status and doctor emit one JSON document with human notes on stderr", async () => {

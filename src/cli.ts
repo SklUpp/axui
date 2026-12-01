@@ -48,6 +48,7 @@ import {
   windows,
   withLock,
   type ClickedResult,
+  type CropRect,
 } from "./ops.ts";
 import { diffTrees, nodeLabel, renderTree } from "./render.ts";
 import { analyzeScreen, renderAnalyze } from "./analyze.ts";
@@ -94,7 +95,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
   ax script <file.js> [args...]
-  ax screenshot [-o file.png] [--scale 0<s<=1] [--json]
+  ax screenshot [-o file.png] [--scale 0<s<=1] [--crop x,y,w,h] [--json]
   ax open <pkg|label> [--timeout 10000] [--json]  start app and wait until its window is active
   ax apps [--json]                         launchable packages
   ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
@@ -1370,7 +1371,7 @@ async function cmdAct(rest: string[]): Promise<number> {
 
 async function cmdScreenshot(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["o", "output", "scale", "json"]);
+  assertFlags(parsed.flags, ["o", "output", "scale", "crop", "json"]);
   if (parsed.positionals.length > 0) throw new UsageError("screenshot takes no positional arguments");
   const scaleRaw = flagValue(parsed.flags, "scale");
   let scale: number | undefined;
@@ -1380,8 +1381,23 @@ async function cmdScreenshot(rest: string[]): Promise<number> {
       throw new UsageError("--scale must be a number in (0,1]");
     }
   }
+  const cropRaw = flagValue(parsed.flags, "crop");
+  let crop: CropRect | undefined;
+  if (cropRaw !== undefined) {
+    const [x, y, width, height] = numberList(cropRaw, "crop", 4);
+    if (![x, y, width, height].every((value) => Number.isInteger(value))) {
+      throw new UsageError("--crop needs integer x,y,width,height");
+    }
+    if (x < 0 || y < 0 || width <= 0 || height <= 0) {
+      throw new UsageError("--crop x,y must be >= 0 and width,height > 0");
+    }
+    crop = { x, y, width, height };
+  }
   const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o") ?? `axshot-${Date.now()}.png`;
-  const shot = await screenshot(clientFromEnv(), scale === undefined ? {} : { scale });
+  const shot = await screenshot(clientFromEnv(), {
+    ...(scale === undefined ? {} : { scale }),
+    ...(crop === undefined ? {} : { crop }),
+  });
   const bytes = Buffer.from(shot.png, "base64");
   writeFileSync(file, bytes);
   if (hasFlag(parsed.flags, "json")) {
@@ -1394,6 +1410,7 @@ async function cmdScreenshot(rest: string[]): Promise<number> {
         width: shot.width,
         height: shot.height,
         scale: shot.scale,
+        ...(shot.crop === undefined ? {} : { crop: shot.crop }),
       }) + "\n",
     );
   } else {

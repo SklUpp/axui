@@ -189,7 +189,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `key` | `{name}` | `{name}` |
 | `launch` | `{pkg, timeoutMs?}` | `{pkg, ms}` |
 | `currentApp` | `{}` | `{pkg, activity}` |
-| `screenshot` | `{scale?}` | `{png, width, height, screen:{width,height}}` (best effort, needs API 30+ and service capability) |
+| `screenshot` | `{scale?, crop?:{x,y,width,height}}` | `{png, width, height, screen:{width,height}, crop?}` (best effort, needs API 30+ and service capability) |
 | `clipboard` | `{get?, set?}` | `{text}` |
 | `apps` | `{}` | `{apps:[{pkg, label}]}` |
 | `idle` | `{timeoutMs?, quietMs?}` | `{stable, hash, waitedMs}` |
@@ -200,6 +200,16 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `lock` | `{on?, message?, timeoutMs?}` | `{locked, overlay, expiresAt?}` — `on` omitted reports the state; see §4.3 |
 
 `key` names: `back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown`.
+
+`screenshot` crop is in raw display bitmap pixels (the same space as `screen`) and is applied
+before `scale`: the bridge crops the display bitmap, then scales the crop. `screen` always
+reports the full display, `width`/`height` describe the encoded PNG after crop and scale, and
+`crop` is echoed only when requested. All four values must be integers, `x,y >= 0`,
+`width,height > 0`, and the rectangle must fit inside the captured bitmap; anything else is
+`bad_request`, never silently clamped. The bridge also rejects a present `crop` that is not an
+object (array, string, null) with `bad_request`; only an absent `crop` means the full frame.
+CLI `--crop` takes one comma-separated argument, `x,y,w,h`; spaces after the commas are allowed
+(`--crop "1, 2, 3, 4"`), but whitespace-separated tokens are not accepted.
 
 `click` with `key` requires the node to exist and match `expect`; it performs `ACTION_CLICK` on the node,
 falling back to a centre-point gesture when the action reports failure. `click` with `x,y` is a raw tap.
@@ -350,7 +360,7 @@ ax flow run <flow.json> [--lock] [--var k=v ...] [--within <selector>] [--journa
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
 ax script <file.js> [args...]
-ax screenshot [-o file.png] [--scale 1] [--json]
+ax screenshot [-o file.png] [--scale 1] [--crop x,y,w,h] [--json]
 ax open <pkg|label> [--timeout 10000]  start app and wait until its window is active
 ax apps [--json]                         launchable packages
 ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input

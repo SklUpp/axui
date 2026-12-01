@@ -2,6 +2,7 @@
  * Deterministic fake Android screen so CLI/flow tests run without a phone.
  */
 import { createHash } from "node:crypto";
+import { deflateSync } from "node:zlib";
 import type {
   Bounds,
   Event,
@@ -916,16 +917,51 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
     }
     case "currentApp":
       return { ok: true, value: { pkg: state.pkg, activity: `${state.pkg}/.Main` } };
-    case "screenshot":
+    case "screenshot": {
+      const rawWidth = state.display.width;
+      const rawHeight = state.display.height;
+      let x = 0;
+      let y = 0;
+      let width = rawWidth;
+      let height = rawHeight;
+      const cropArg = args.crop;
+      if (cropArg !== undefined) {
+        if (!cropArg || typeof cropArg !== "object" || Array.isArray(cropArg)) {
+          return { ok: false, code: "bad_request", error: "crop must be an object" };
+        }
+        const rec = cropArg as Record<string, unknown>;
+        const parts = [rec.x, rec.y, rec.width, rec.height];
+        if (!parts.every((part) => typeof part === "number" && Number.isInteger(part))) {
+          return { ok: false, code: "bad_request", error: "crop needs integer x, y, width and height" };
+        }
+        x = rec.x as number;
+        y = rec.y as number;
+        width = rec.width as number;
+        height = rec.height as number;
+        if (x < 0 || y < 0 || width <= 0 || height <= 0) {
+          return { ok: false, code: "bad_request", error: "crop x,y must be >= 0 and width,height > 0" };
+        }
+        if (x + width > rawWidth || y + height > rawHeight) {
+          return { ok: false, code: "bad_request", error: "crop exceeds the screenshot" };
+        }
+      }
+      const scale = numOf(args, "scale") ?? 1;
+      if (!(scale > 0) || !(scale <= 1)) {
+        return { ok: false, code: "bad_request", error: "scale must be in (0,1]" };
+      }
+      const outWidth = scale < 1 ? Math.max(1, Math.round(width * scale)) : width;
+      const outHeight = scale < 1 ? Math.max(1, Math.round(height * scale)) : height;
       return {
         ok: true,
         value: {
-          png: ONE_PX_PNG,
-          width: 1,
-          height: 1,
-          screen: { width: state.display.width, height: state.display.height },
+          png: screenshotPng(outWidth, outHeight),
+          width: outWidth,
+          height: outHeight,
+          screen: { width: rawWidth, height: rawHeight },
+          ...(cropArg === undefined ? {} : { crop: { x, y, width, height } }),
         },
       };
+    }
     case "clipboard": {
       const set = textOf(args, "set");
       if (set !== undefined) state.clipboard = set;
@@ -1168,8 +1204,43 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
   }
 }
 
-const ONE_PX_PNG =
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type: string, data: Buffer): Buffer {
+  const out = Buffer.alloc(12 + data.length);
+  out.writeUInt32BE(data.length, 0);
+  out.write(type, 4, 4, "ascii");
+  data.copy(out, 8);
+  out.writeUInt32BE(crc32(out.subarray(4, 8 + data.length)), 8 + data.length);
+  return out;
+}
+
+/** Solid gray 8-bit PNG, so tests can assert the real output geometry. */
+function screenshotPng(width: number, height: number): string {
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 0; // grayscale
+  const row = Buffer.alloc(1 + width);
+  row.fill(0x44, 1);
+  const raw = Buffer.alloc(height * row.length);
+  for (let py = 0; py < height; py++) row.copy(raw, py * row.length);
+  const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  return Buffer.concat([
+    signature,
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw)),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]).toString("base64");
+}
 
 export function signature(state: FakeState): string {
   return JSON.stringify([state.pkg, state.screen, state.fields, state.focusedKey, state.toast]);

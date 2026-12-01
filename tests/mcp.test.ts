@@ -567,6 +567,24 @@ describe("ax mcp server", () => {
     const badScale = await toolError(28, "ax_screenshot", { scale: 1.5 });
     expect(badScale.code).toBe("bad_request");
 
+    const cropped = obj(
+      (await callToolResult(126, "ax_screenshot", { crop: { x: 10, y: 20, width: 30, height: 40 } }))
+        .structuredContent,
+    );
+    expect(cropped.width).toBe(30);
+    expect(cropped.height).toBe(40);
+    expect(obj(cropped.crop)).toEqual({ x: 10, y: 20, width: 30, height: 40 });
+    const badCrop = await toolError(127, "ax_screenshot", { crop: { x: -1, y: 0, width: 10, height: 10 } });
+    expect(badCrop.code).toBe("bad_request");
+    const outsideCrop = await toolError(128, "ax_screenshot", {
+      crop: { x: 1070, y: 0, width: 100, height: 10 },
+    });
+    expect(outsideCrop.code).toBe("bad_request");
+    const hugeCrop = await toolError(129, "ax_screenshot", {
+      crop: { x: 2147483648, y: 0, width: 1, height: 1 },
+    });
+    expect(hugeCrop.code).toBe("bad_request");
+
     // --- app ---------------------------------------------------------------
     const apps = obj((await callToolResult(29, "ax_app", { op: "list" })).structuredContent);
     const items = list(apps.items).map(obj);

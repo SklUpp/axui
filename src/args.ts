@@ -48,6 +48,7 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   max: true,
   var: true,
   scale: true,
+  crop: true,
   scroll: true,
   "verify-text": true,
   "verify-pkg": true,

@@ -25,6 +25,7 @@ import {
   treeQuery,
   typeText,
   waitForSelector,
+  type CropRect,
 } from "./ops.ts";
 import { AxSelect } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
@@ -303,6 +304,16 @@ const DO_SCHEMA = objectSchema(
   ["ok", "steps", "warnings"],
 );
 
+const CROP_SCHEMA = objectSchema(
+  {
+    x: { type: "integer", minimum: 0, maximum: 2147483647 },
+    y: { type: "integer", minimum: 0, maximum: 2147483647 },
+    width: { type: "integer", minimum: 1, maximum: 2147483647 },
+    height: { type: "integer", minimum: 1, maximum: 2147483647 },
+  },
+  ["x", "y", "width", "height"],
+);
+
 const SHOT_SCHEMA = objectSchema(
   {
     width: INTEGER,
@@ -310,6 +321,7 @@ const SHOT_SCHEMA = objectSchema(
     scale: NUMBER,
     bytes: INTEGER,
     path: STRING,
+    crop: CROP_SCHEMA,
   },
   ["width", "height", "scale", "bytes"],
 );
@@ -446,6 +458,7 @@ const TOOLS: ToolDef[] = [
       "Pass path to also save it. Use it only when an image is actually needed.",
     inputSchema: objectSchema({
       scale: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+      crop: CROP_SCHEMA,
       path: STRING,
     }),
     outputSchema: SHOT_SCHEMA,
@@ -1395,7 +1408,31 @@ async function callTool(
         }
         scale = rawScale;
       }
-      const shot = await screenshot(client, scale === undefined ? { signal } : { scale, signal });
+      const rawCrop = args.crop;
+      let crop: CropRect | undefined;
+      if (rawCrop !== undefined) {
+        if (!rawCrop || typeof rawCrop !== "object" || Array.isArray(rawCrop)) {
+          throw new OpError("bad_request", "crop must be an object with integer x, y, width and height");
+        }
+        const rec = rawCrop as Record<string, unknown>;
+        const parts = [rec.x, rec.y, rec.width, rec.height];
+        if (!parts.every((part): part is number => typeof part === "number" && Number.isInteger(part))) {
+          throw new OpError("bad_request", "crop needs integer x, y, width and height");
+        }
+        const [x, y, width, height] = parts;
+        if (x < 0 || y < 0 || width < 1 || height < 1) {
+          throw new OpError("bad_request", "crop x,y must be >= 0 and width,height > 0");
+        }
+        if (parts.some((part) => part > 2147483647)) {
+          throw new OpError("bad_request", "crop values exceed 2147483647");
+        }
+        crop = { x, y, width, height };
+      }
+      const shot = await screenshot(client, {
+        ...(scale === undefined ? {} : { scale }),
+        ...(crop === undefined ? {} : { crop }),
+        signal,
+      });
       const bytes = Buffer.from(shot.png, "base64");
       const path = strArg(args, "path");
       if (path !== undefined) writeFileSync(path, bytes);
@@ -1408,6 +1445,7 @@ async function callTool(
         bytes: bytes.length,
       };
       if (path !== undefined) value.path = path;
+      if (shot.crop !== undefined) value.crop = shot.crop;
       return {
         value,
         content: [
