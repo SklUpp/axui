@@ -1455,6 +1455,19 @@ async function cmdWatch(rest: string[]): Promise<number> {
       return done();
     }
     if (event === null) return false;
+    // Input events carry their own payload; they need no tree diff.
+    if (event.kind !== "ui" && event.kind !== "app") {
+      if (event.kind !== "configuration") {
+        changes++;
+        if (json) out(JSON.stringify({ ts: event.ts, kind: event.kind, event }) + "\n");
+        else {
+          const data = event.data;
+          const label = data.text ?? data.desc ?? data.pkg ?? "";
+          log(`${event.kind} ${String(label)}`.trim());
+        }
+        return done();
+      }
+    }
     if (event.kind === "configuration") {
       // Geometry changed: the previous tree and any `since` hash are invalid.
       changes++;
@@ -1502,7 +1515,7 @@ async function cmdWatch(rest: string[]): Promise<number> {
           continue;
         }
         since = item.id;
-        if (item.kind !== "ui" && item.kind !== "app" && item.kind !== "configuration") continue;
+
         // Rate-limit bursts; this is not a per-poll delay.
         if (debounceMs > 0) await sleep(debounceMs);
         if (await apply(item, null)) return 0;
@@ -1524,7 +1537,7 @@ async function cmdWatch(rest: string[]): Promise<number> {
           continue;
         }
         for (const event of page.events) {
-          if (event.kind !== "ui" && event.kind !== "app" && event.kind !== "configuration") continue;
+
           if (await apply(event, null)) return 0;
         }
       }

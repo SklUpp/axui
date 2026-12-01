@@ -210,7 +210,7 @@ describe("ax CLI", () => {
     expect(readFileSync(target).length).toBeGreaterThan(0);
   });
 
-  test("watch --json --count 1 reports the change after a click", async () => {
+  test("watch --json --count 1 reports the click event", async () => {
     const fake = await bridge();
     const env = envFor(fake);
     const typed = await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
@@ -243,12 +243,9 @@ describe("ax CLI", () => {
       const lines = stdout.trim().split("\n").filter(Boolean);
       expect(lines).toHaveLength(1);
       const record = obj(JSON.parse(lines[0] ?? ""));
-      expect(record.kind).toBe("ui");
-      expect(obj(record.event).kind).toBe("ui");
-      const added = record.added === undefined ? [] : list(record.added);
-      const removed = record.removed === undefined ? [] : list(record.removed);
-      const changed = record.changed === undefined ? [] : list(record.changed);
-      expect(added.length + removed.length + changed.length).toBeGreaterThan(0);
+      expect(record.kind).toBe("click");
+      expect(obj(record.event).kind).toBe("click");
+      expect(obj(obj(record.event).data).text).toBe("Login");
     } finally {
       proc.kill();
     }

@@ -163,8 +163,30 @@ test("watch falls back to long-poll when the stream is absent", async () => {
     expect(clicked.code).toBe(0);
     expect(await proc.exited).toBe(0);
     const record = obj(JSON.parse((await stdoutText).trim()));
-    expect(record.kind).toBe("ui");
-    expect(obj(record.event).kind).toBe("ui");
+    expect(record.kind).toBe("click");
+    expect(obj(record.event).kind).toBe("click");
+  } finally {
+    proc.kill();
+  }
+});
+
+test("watch passes through input events without a tree change", async () => {
+  const bridge = fake({ sseHeartbeatMs: 40 });
+  const env = envFor(bridge);
+  const proc = Bun.spawn([process.execPath, CLI, "watch", "--json", "--count", "1"], {
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    const stdoutText = new Response(proc.stdout).text();
+    await readUntil(proc.stderr.getReader(), "watching");
+    bridge.emit("click", { text: "Login", id: "login", bounds: [0, 0, 10, 10] });
+    expect(await proc.exited).toBe(0);
+    const record = obj(JSON.parse((await stdoutText).trim()));
+    expect(record.kind).toBe("click");
+    expect(obj(record.event).kind).toBe("click");
+    expect(obj(obj(record.event).data).text).toBe("Login");
   } finally {
     proc.kill();
   }

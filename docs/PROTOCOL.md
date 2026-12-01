@@ -73,7 +73,7 @@ always recorded. While idle (no active client/HUD/lock), window events are skipp
 not consume event ids, so the ring stays contiguous and no gap is reported. `since` is
 exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.
-Event: `{"id":1,"kind":"ui|app|log|hello|click|longClick|text|configuration","ts":1700000000000,"data":{...}}`.
+Event: `{"id":1,"kind":"ui|app|hello|click|longClick|text|configuration","ts":1700000000000,"data":{...}}`.
 The bridge emits at most one `ui` event per 250 ms (coalesced) with
 `{"pkg":"...","cls":"...","hash":"<fnv of visible text>"}`, plus `hello` on service connect,
 `app` when the foreground package changes, and `configuration` when the display geometry or
