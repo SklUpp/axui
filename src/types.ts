@@ -39,6 +39,8 @@ export interface TreeInfo {
   activity: string;
   screen: { width: number; height: number };
   rotation: number;
+  /** Display density scale; part of the hash so rotation/resize invalidates `since`. */
+  density: number;
   ts: number;
   /** 16-hex hash of the full canonical traversal; changes when the screen changes. */
   hash: string;
@@ -306,12 +308,29 @@ export interface AppInfo {
   label: string;
 }
 
+/** Raw `screenshot` op value. `screen` is the unscaled display bitmap size. */
+export interface ScreenshotValue {
+  png: string;
+  width: number;
+  height: number;
+  screen?: { width: number; height: number };
+}
+
 export interface Event {
   id: number;
-  kind: 'ui' | 'app' | 'log' | 'hello' | 'click' | 'longClick' | 'text';
+  kind: 'ui' | 'app' | 'log' | 'hello' | 'click' | 'longClick' | 'text' | 'configuration';
   ts: number;
   data: Record<string, unknown>;
 }
+
+/** Emitted on the SSE stream when `since` predates the retained ring. */
+export interface EventGap {
+  gap: true;
+  oldest: number;
+  next: number;
+}
+
+export type EventStreamItem = Event | EventGap;
 
 export interface Health {
   ok: boolean;
@@ -319,6 +338,10 @@ export interface Health {
   overlay: boolean;
   foreground: boolean;
   uptimeMs: number;
+  /** Open HTTP connections (keep-alive included). */
+  clients: number;
+  /** Wall-clock ms of the last accepted request. */
+  lastClientAt: number;
   agent: {
     connected: boolean;
     ready: boolean;

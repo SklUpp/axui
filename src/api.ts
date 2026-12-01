@@ -7,6 +7,7 @@ import type {
   Condition,
   Expect,
   KeyName,
+  ScreenshotValue,
   Selector,
   TreeInfo,
   UiNode,
@@ -47,12 +48,6 @@ export const POLL_MS = 120;
 export interface FindOptions {
   tree?: TreeInfo;
   limit?: number;
-}
-
-export interface ScreenshotValue {
-  png: string;
-  width: number;
-  height: number;
 }
 
 export interface CurrentApp {

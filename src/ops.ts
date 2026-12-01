@@ -503,6 +503,8 @@ export interface ScreenshotInfo {
   width?: number;
   height?: number;
   scale: number;
+  /** Unscaled display bitmap size reported by the device. */
+  screen?: { width: number; height: number };
 }
 
 export async function screenshot(
@@ -543,6 +545,13 @@ export async function screenshot(
   };
   if (typeof value.width === "number") info.width = value.width;
   if (typeof value.height === "number") info.height = value.height;
+  const screen = value.screen;
+  if (screen && typeof screen === "object" && !Array.isArray(screen)) {
+    const rec = screen as Record<string, unknown>;
+    if (typeof rec.width === "number" && typeof rec.height === "number") {
+      info.screen = { width: rec.width, height: rec.height };
+    }
+  }
   return info;
 }
 

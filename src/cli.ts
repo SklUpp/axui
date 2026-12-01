@@ -1407,6 +1407,7 @@ async function cmdWatch(rest: string[]): Promise<number> {
   const json = hasFlag(parsed.flags, "json");
   const client = clientFromEnv();
 
+  // Start after the retained ring so a fresh watcher does not replay history.
   let since = 0;
   for (;;) {
     const page = await client.events(since, 0);
@@ -1414,42 +1415,98 @@ async function cmdWatch(rest: string[]): Promise<number> {
     if (page.events.length === 0) break;
   }
   let tree = await dumpTree(client);
+  let changes = 0;
+  const done = (): boolean => count !== undefined && changes >= count;
+  // Stream bursts are coalesced briefly; `--interval` is the long-poll fallback cadence.
+  const debounceMs = Math.min(interval, 50);
+
+  /** Re-dumps after one event; returns true when --count is reached. */
+  const apply = async (event: Event | null, gap: { oldest: number; next: number } | null): Promise<boolean> => {
+    const before = tree;
+    const next = await dumpTree(client);
+    tree = next;
+    if (gap !== null) {
+      changes++;
+      if (json) out(JSON.stringify({ ts: Date.now(), kind: "gap", gap }) + "\n");
+      else log(`events lost; bridge retains ids from ${gap.oldest}`);
+      return done();
+    }
+    if (event === null) return false;
+    if (event.kind === "configuration") {
+      // Geometry changed: the previous tree and any `since` hash are invalid.
+      changes++;
+      if (json) {
+        out(JSON.stringify({ ts: event.ts, kind: "configuration", event, configuration: event.data }) + "\n");
+      } else {
+        const data = event.data;
+        const width = typeof data.width === "number" ? data.width : "?";
+        const height = typeof data.height === "number" ? data.height : "?";
+        log(`configuration ${width}x${height} rotation=${String(data.rotation)} density=${String(data.density)} fold=${String(data.fold)}`);
+      }
+      return done();
+    }
+    const diff = diffTrees(before, next);
+    if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0) return false;
+    if (json) {
+      const payload: Record<string, unknown> = { ts: event.ts, kind: event.kind, event };
+      if (diff.added.length > 0) payload.added = diff.added;
+      if (diff.removed.length > 0) payload.removed = diff.removed;
+      if (diff.changed.length > 0) payload.changed = diff.changed;
+      out(JSON.stringify(payload) + "\n");
+    } else {
+      for (const node of diff.added) log(`+ ${node.key} ${nodeLabel(node)}`);
+      for (const node of diff.removed) log(`- ${node.key} ${nodeLabel(node)}`);
+      for (const change of diff.changed) log(`~ ${change.key} ${change.before} -> ${change.after}`);
+    }
+    changes++;
+    return done();
+  };
 
   const onSigint = (): void => {
     process.exit(0);
   };
   process.on("SIGINT", onSigint);
   try {
-    log(`watching (since ${since}, interval ${interval}ms)`);
-    let changes = 0;
-    for (;;) {
-      const page = await client.events(since, 25000);
-      since = page.next;
-      if (page.events.length === 0) {
-        await sleep(interval);
-        continue;
-      }
-      for (const event of page.events) {
-        if (event.kind !== "ui" && event.kind !== "app") continue;
-        const next = await dumpTree(client);
-        const diff = diffTrees(tree, next);
-        tree = next;
-        if (diff.added.length === 0 && diff.removed.length === 0 && diff.changed.length === 0) continue;
-        if (json) {
-          const payload: Record<string, unknown> = { ts: event.ts, kind: event.kind, event };
-          if (diff.added.length > 0) payload.added = diff.added;
-          if (diff.removed.length > 0) payload.removed = diff.removed;
-          if (diff.changed.length > 0) payload.changed = diff.changed;
-          out(JSON.stringify(payload) + "\n");
-        } else {
-          for (const node of diff.added) log(`+ ${node.key} ${nodeLabel(node)}`);
-          for (const node of diff.removed) log(`- ${node.key} ${nodeLabel(node)}`);
-          for (const change of diff.changed) log(`~ ${change.key} ${change.before} -> ${change.after}`);
+    log(`watching (since ${since}, interval ${interval}ms, stream)`);
+    try {
+      const onReconnect = (attempt: number): void => {
+        log(`event stream disconnected; reconnecting (attempt ${attempt})`);
+      };
+      for await (const item of client.streamEvents(since, { onReconnect })) {
+        if ("gap" in item) {
+          since = item.next;
+          if (await apply(null, item)) return 0;
+          continue;
         }
-        changes++;
-        if (count !== undefined && changes >= count) return 0;
+        since = item.id;
+        if (item.kind !== "ui" && item.kind !== "app" && item.kind !== "configuration") continue;
+        // Rate-limit bursts; this is not a per-poll delay.
+        if (debounceMs > 0) await sleep(debounceMs);
+        if (await apply(item, null)) return 0;
+      }
+      // An aborted stream is the only clean exit; fall back for anything else.
+    } catch (err) {
+      if (
+        !(err instanceof BridgeError) ||
+        (err.code !== "no_bridge" && err.code !== "unreachable" && err.code !== "bad_response")
+      ) {
+        throw err;
+      }
+      log(`event stream unavailable (${err.code}); using long-poll`);
+      for (;;) {
+        const page = await client.events(since, 25000);
+        since = page.next;
+        if (page.events.length === 0) {
+          await sleep(interval);
+          continue;
+        }
+        for (const event of page.events) {
+          if (event.kind !== "ui" && event.kind !== "app" && event.kind !== "configuration") continue;
+          if (await apply(event, null)) return 0;
+        }
       }
     }
+    return 0;
   } finally {
     process.off("SIGINT", onSigint);
   }

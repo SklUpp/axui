@@ -42,6 +42,7 @@ export interface FakeState {
   lock: { message: string; expiresAt: number; overlay: "accessibility" | "application" } | null;
   lockFails: boolean;
   delayedNode: { text: string; readyAt: number } | null;
+  display: { width: number; height: number; rotation: number; density: number; fold: string };
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -69,6 +70,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     lock: null,
     lockFails: false,
     delayedNode: null,
+    display: { width: 1080, height: 2400, rotation: 0, density: 2.75, fold: "unknown" },
     ...overrides,
   };
 }
@@ -108,8 +110,6 @@ function indexNode(n: UiNode, pkg: string, key: string, depth: number): void {
     indexNode(c, pkg, key === "" ? String(i) : `${key}.${i}`, depth + 1);
   });
 }
-
-const SCREEN = { width: 1080, height: 2400 };
 
 function loginScreen(state: FakeState): UiNode {
   return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
@@ -269,7 +269,11 @@ function nodeSid(n: UiNode): string {
   return sha1(`${n.pkg}|${n.cls}|${n.id}|${n.text}|${n.desc}|${b[0]}|${b[1]}|${b[2]}|${b[3]}`, 12);
 }
 
-function treeHash(root: UiNode): string {
+function displayKey(display: FakeState["display"]): string {
+  return `${display.width}x${display.height}@${display.rotation}:${display.density}`;
+}
+
+function treeHash(display: FakeState["display"], root: UiNode): string {
   const parts: string[] = [];
   const walk = (n: UiNode): void => {
     const b = n.bounds;
@@ -292,7 +296,7 @@ function treeHash(root: UiNode): string {
     n.children.forEach(walk);
   };
   walk(root);
-  return sha1(parts.join("\u0001"), 16);
+  return sha1(displayKey(display) + "\u0001" + parts.join("\u0001"), 16);
 }
 
 function actionsFor(n: UiNode): string[] {
@@ -333,13 +337,14 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
     n.children.forEach(mark);
   };
   mark(root);
-  const hash = state.emptyHash ? "" : treeHash(root);
+  const hash = state.emptyHash ? "" : treeHash(state.display, root);
   if (visibleOnly) prune(root);
   return {
     pkg: state.pkg,
     activity: `${state.pkg}/.Main`,
-    screen: SCREEN,
-    rotation: 0,
+    screen: { width: state.display.width, height: state.display.height },
+    rotation: state.display.rotation,
+    density: state.display.density,
     ts: Date.now(),
     hash,
     root,
@@ -717,7 +722,15 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
     case "currentApp":
       return { ok: true, value: { pkg: state.pkg, activity: `${state.pkg}/.Main` } };
     case "screenshot":
-      return { ok: true, value: { png: ONE_PX_PNG, width: 1, height: 1 } };
+      return {
+        ok: true,
+        value: {
+          png: ONE_PX_PNG,
+          width: 1,
+          height: 1,
+          screen: { width: state.display.width, height: state.display.height },
+        },
+      };
     case "clipboard": {
       const set = textOf(args, "set");
       if (set !== undefined) state.clipboard = set;
@@ -726,7 +739,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
     case "apps":
       return { ok: true, value: { apps: [{ pkg: PKG, label: "Example" }, { pkg: SETTINGS, label: "Settings" }] } };
     case "idle": {
-      const hash = treeHash(tree.root);
+      const hash = treeHash(state.display, tree.root);
       const timeoutMs = numOf(args, "timeoutMs") ?? 2000;
       const quietMs = numOf(args, "quietMs") ?? 300;
       const waitedMs = state.idleStable ? quietMs : timeoutMs;
@@ -753,7 +766,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
                     focused: false,
                     pkg: SERVICE_PKG,
                     title: "",
-                    bounds: [0, 0, SCREEN.width, SCREEN.height],
+                    bounds: [0, 0, state.display.width, state.display.height],
                   },
                 ]
               : []),
@@ -765,7 +778,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
               focused: true,
               pkg: state.pkg,
               title: "",
-              bounds: [0, 0, SCREEN.width, SCREEN.height],
+              bounds: [0, 0, state.display.width, state.display.height],
             },
           ],
         },
@@ -885,7 +898,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
           byCoord: false,
         },
         verified,
-        observed: { pkg: state.pkg, activity: `${state.pkg}/.Main`, hash: treeHash(after.root) },
+        observed: { pkg: state.pkg, activity: `${state.pkg}/.Main`, hash: treeHash(state.display, after.root) },
         ms: 1,
       };
       if (idem !== undefined) state.idempotency.set(idem, value);
@@ -973,24 +986,38 @@ export interface FakeBridge {
   stop(): void;
   state: FakeState;
   events: Event[];
+  /** Total `/events/stream` connections accepted (test observable). */
+  streamConnections: number;
+  emit(kind: Event["kind"], data: Record<string, unknown>): Event;
+  /** Simulates a rotation/resize and emits the matching configuration event. */
+  rotate(width: number, height: number, rotation: number, density?: number, fold?: string): Event;
+}
+
+export interface FakeBridgeOptions {
+  token?: string;
+  malformedClick?: boolean;
+  version?: string;
+  legacyOps?: boolean;
+  emptyHash?: boolean;
+  uiDelayMs?: number;
+  sseDisabled?: boolean;
+  sseHeartbeatMs?: number;
+  /** Close a stream after this many data frames (reconnect test hook). */
+  sseDropAfter?: number;
 }
 
 /** Starts an HTTP server that behaves like the axbridge app. */
-export function startFakeBridge(
-  opts: {
-    token?: string;
-    malformedClick?: boolean;
-    version?: string;
-    legacyOps?: boolean;
-    emptyHash?: boolean;
-    uiDelayMs?: number;
-  } = {},
-): FakeBridge {
+export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
   const token = opts.token ?? TOKEN;
   const malformedClick = opts.malformedClick === true;
   const version = opts.version ?? "0.3.0";
   const legacyOps = opts.legacyOps === true;
   const state = createFakeState({ emptyHash: opts.emptyHash === true, uiDelayMs: opts.uiDelayMs ?? 0 });
+  const sseDisabled = opts.sseDisabled === true;
+  const sseHeartbeatMs = Math.max(10, opts.sseHeartbeatMs ?? 15000);
+  const sseDropAfter = opts.sseDropAfter ?? 0;
+  let activeStreams = 0;
+  let streamConnections = 0;
   const events: Event[] = [];
   const waiters = new Set<() => void>();
   let nextId = 1;
@@ -1116,6 +1143,8 @@ export function startFakeBridge(
           overlay: true,
           foreground: true,
           uptimeMs: 1,
+          clients: 1,
+          lastClientAt: Date.now(),
           agent: {
             connected: true,
             ready: true,
@@ -1130,6 +1159,89 @@ export function startFakeBridge(
       if (url.pathname === "/tree" && req.method === "GET") {
         const visibleOnly = url.searchParams.get("visibleOnly") !== "false";
         return json({ ok: true, value: buildTree(state, visibleOnly), ms: 1 });
+      }
+      if (url.pathname === "/events/stream" && req.method === "GET") {
+        if (sseDisabled) {
+          return json({ ok: false, code: "not_found", error: "no event stream" }, 404);
+        }
+        if (activeStreams >= 8) {
+          return json({ ok: false, code: "busy", error: "too many event streams" }, 503);
+        }
+        activeStreams++;
+        streamConnections++;
+        let cursor = Number(url.searchParams.get("since") ?? "0");
+        if (!Number.isFinite(cursor)) cursor = 0;
+        const encoder = new TextEncoder();
+        let closed = false;
+        let sent = 0;
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const send = (text: string): void => {
+              if (closed) return;
+              controller.enqueue(encoder.encode(text));
+            };
+            void (async () => {
+              try {
+                for (;;) {
+                  if (closed) return;
+                  const oldest = events.length > 0 ? events[0].id : 0;
+                  const newest = events.length > 0 ? events[events.length - 1].id : 0;
+                  if (cursor > newest) {
+                    const next = oldest <= 1 ? 0 : oldest - 1;
+                    send(`data: ${JSON.stringify({ gap: true, oldest, next })}\n\n`);
+                    cursor = next;
+                    continue;
+                  }
+                  if (cursor > 0 && oldest > 1 && cursor < oldest - 1) {
+                    send(`data: ${JSON.stringify({ gap: true, oldest, next: oldest - 1 })}\n\n`);
+                    cursor = oldest - 1;
+                    continue;
+                  }
+                  const found = await waitForEvents(cursor, sseHeartbeatMs);
+                  if (closed) return;
+                  if (found.length === 0) {
+                    send(": heartbeat\n\n");
+                    continue;
+                  }
+                  for (const event of found) {
+                    send(`data: ${JSON.stringify(event)}\n\n`);
+                    cursor = event.id;
+                    sent++;
+                    if (sseDropAfter > 0 && sent >= sseDropAfter) {
+                      closed = true;
+                      activeStreams--;
+                      controller.close();
+                      return;
+                    }
+                  }
+                }
+              } catch {
+                // The client went away; cancel() owns the counter.
+              } finally {
+                if (!closed) {
+                  closed = true;
+                  activeStreams--;
+                  try {
+                    controller.close();
+                  } catch {
+                    // Already closed by cancel().
+                  }
+                }
+              }
+            })();
+          },
+          cancel() {
+            if (!closed) {
+              closed = true;
+              activeStreams--;
+            }
+            for (const wake of waiters) wake();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+        });
       }
       if (url.pathname === "/events" && req.method === "GET") {
         const since = Number(url.searchParams.get("since") ?? "0");
@@ -1189,6 +1301,20 @@ export function startFakeBridge(
     token,
     state,
     events,
+    get streamConnections() {
+      return streamConnections;
+    },
+    emit,
+    rotate(width: number, height: number, rotation: number, density?: number, fold?: string) {
+      state.display = {
+        width,
+        height,
+        rotation,
+        density: density ?? state.display.density,
+        fold: fold ?? state.display.fold,
+      };
+      return emit("configuration", { ...state.display });
+    },
     stop() {
       if (stopped) return;
       stopped = true;

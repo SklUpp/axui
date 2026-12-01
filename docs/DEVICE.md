@@ -130,7 +130,7 @@ keys/text used below.
 | 8 | `ax act key --name back` / `ax act key --name home` | navigation works |
 | 9 | `ax open com.android.settings` | settings window becomes active, `ax inspect --full --json` pkg matches |
 | 10 | `ax screenshot -o /sdcard/Download/shot.png` | PNG file, correct screen (API 30+ only) |
-| 11 | `ax watch --json --count 3` (interact meanwhile) | JSONL `ui`/`app` events |
+| 11 | `ax watch --json --count 3` (interact/rotate meanwhile) | JSONL `ui`/`app`/`configuration` events |
 | 12 | `ax apps` | launchable packages with labels |
 | 13 | `ax script script.js` | script's `await text(...).click()` acts on the device |
 | 14 | `ax flow run flow.json --json` | one JSON line per step, all `ok:true` |
@@ -167,8 +167,15 @@ ax script login.js
   executor.
 - **`expect` guard is strict.** A keyed click re-checks `text`/`id`/`cls`/`bounds`; if the
   layout moved, the CLI re-dumps and retries (exit 1 after `--timeout`).
-- **Bounded HTTP pool (32 connections).** Many simultaneous `/events` long-polls can
-  starve new requests; one watcher is fine.
+- **Bounded HTTP pools.** Up to 32 connections are served; `/events` long-polls and
+  `/events/stream` streams have independent caps of 8 each. Overflow answers
+  `503 {"code":"busy"}` and never takes the port down. One watcher is fine. Connections are
+  keep-alive (idle 15 s, at most 100 requests each), so a normal CLI run reuses one socket.
+- **Rotation and screenshot geometry.** `tree.screen`/`density` come from
+  `WindowManager.getCurrentWindowMetrics()` (API 30+) or `DisplayMetrics`; the display key is
+  part of the tree hash, so a rotation/fold invalidates `--since`. `ax screenshot` reports its
+  own bitmap `width`/`height` plus `screen` with the unscaled display size — it is not the tree
+  geometry.
 - **MIUI/HyperOS**: battery saver and "autostart" restrictions can kill the service or
   revoke accessibility after a reboot; re-check with `ax status`.
 - **Debug-signed APK.** Fine for personal use; rebuild/keystore it for distribution.

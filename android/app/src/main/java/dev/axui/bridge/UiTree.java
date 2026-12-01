@@ -1,12 +1,8 @@
 package dev.axui.bridge;
 
 import android.accessibilityservice.AccessibilityService;
-import android.content.Context;
 import android.graphics.Rect;
-import android.hardware.display.DisplayManager;
 import android.os.Build;
-import android.util.DisplayMetrics;
-import android.view.Display;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
@@ -52,20 +48,13 @@ final class UiTree {
         Json.put(tree, "pkg", pkg);
         Json.put(tree, "activity", activity(pkg, cls));
 
-        int width = 0;
-        int height = 0;
-        try {
-            DisplayMetrics metrics = service.getResources().getDisplayMetrics();
-            width = metrics.widthPixels;
-            height = metrics.heightPixels;
-        } catch (RuntimeException ignored) {
-            // Keep zeroes when metrics are unavailable.
-        }
+        DisplayState display = DisplayState.read(service);
         JSONObject screen = Json.obj();
-        Json.put(screen, "width", width);
-        Json.put(screen, "height", height);
+        Json.put(screen, "width", display.width);
+        Json.put(screen, "height", display.height);
         Json.put(tree, "screen", screen);
-        Json.put(tree, "rotation", rotation(service));
+        Json.put(tree, "rotation", display.rotation);
+        Json.put(tree, "density", display.density);
         Json.put(tree, "ts", System.currentTimeMillis());
 
         int limit = maxDepth < 0 ? Integer.MAX_VALUE : maxDepth;
@@ -81,7 +70,7 @@ final class UiTree {
             }
         }
         Json.put(tree, "root", rootJson);
-        Json.put(tree, "hash", hash(root));
+        Json.put(tree, "hash", hash(root, display));
         return tree;
     }
 
@@ -471,14 +460,19 @@ final class UiTree {
                 text(node.getContentDescription()), bounds);
     }
 
-    /** Root hash: first 16 hex chars of SHA-1 over a canonical pre-order traversal. */
-    static String hash(AccessibilityNodeInfo root) {
+    /**
+     * Root hash: first 16 hex chars of SHA-1 over the display key plus a
+     * canonical pre-order traversal. Geometry state is part of the hash so a
+     * rotation/resize can never answer `since` with `unchanged`.
+     */
+    static String hash(AccessibilityNodeInfo root, DisplayState display) {
+        String key = display == null ? "" : display.key() + '\u0001';
         if (root == null) {
-            return sha1("", 16);
+            return sha1(key, 16);
         }
         StringBuilder out = new StringBuilder();
         canonical(root, "0", 0, out, new int[]{MAX_NODES});
-        return sha1(out.toString(), 16);
+        return sha1(key + out, 16);
     }
 
     private static void canonical(AccessibilityNodeInfo n, String key, int depth,
@@ -833,21 +827,5 @@ final class UiTree {
             return cls;
         }
         return pkg + "/" + cls;
-    }
-
-    private static int rotation(AccessibilityService service) {
-        try {
-            DisplayManager manager =
-                    (DisplayManager) service.getSystemService(Context.DISPLAY_SERVICE);
-            if (manager != null) {
-                Display display = manager.getDisplay(Display.DEFAULT_DISPLAY);
-                if (display != null) {
-                    return display.getRotation();
-                }
-            }
-        } catch (RuntimeException ignored) {
-            // Fall back to 0 below.
-        }
-        return 0;
     }
 }

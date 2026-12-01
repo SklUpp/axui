@@ -5,13 +5,14 @@ import org.json.JSONObject;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 
-/** Minimal HTTP/1.1 request parser and response writer. One exchange per connection. */
+/** Minimal HTTP/1.1 request parser and response writer. One or more exchanges per connection. */
 final class HttpExchange {
     private static final int MAX_LINE = 8192;
     private static final int MAX_HEADERS = 65536;
@@ -25,30 +26,49 @@ final class HttpExchange {
     private final Map<String, String> headers;
     private final byte[] body;
     private final OutputStream out;
+    private final Socket socket;
+    private boolean keepAlive;
 
     private HttpExchange(String method, String path, Map<String, String> query,
-                         Map<String, String> headers, byte[] body, OutputStream out) {
+                         Map<String, String> headers, byte[] body, OutputStream out,
+                         Socket socket, boolean keepAlive) {
         this.method = method;
         this.path = path;
         this.query = query;
         this.headers = headers;
         this.body = body;
         this.out = out;
+        this.socket = socket;
+        this.keepAlive = keepAlive;
     }
 
-    static HttpExchange read(InputStream in, OutputStream out) throws IOException {
-        long deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS;
+    /**
+     * Reads one request. Returns null on a clean EOF before any request byte
+     * (the connection is then closed without a response). The first line may
+     * wait up to `idleMs`; once it arrives the rest of the request is bounded
+     * by {@link #REQUEST_DEADLINE_MS}.
+     */
+    static HttpExchange read(InputStream in, OutputStream out, Socket socket, long idleMs)
+            throws IOException {
         int[] consumed = new int[1];
-        String requestLine = readLine(in, deadline, consumed);
-        if (requestLine == null || requestLine.isEmpty()) {
+        String requestLine = readLine(in, System.currentTimeMillis() + idleMs, consumed);
+        if (requestLine == null) {
+            return null;
+        }
+        if (requestLine.isEmpty()) {
             throw new IOException("empty request line");
         }
+        // Headers/body get the normal budget; a silent header stall must not
+        // keep the worker for the whole idle-connection window.
+        socket.setSoTimeout((int) REQUEST_DEADLINE_MS);
+        long deadline = System.currentTimeMillis() + REQUEST_DEADLINE_MS;
         String[] parts = requestLine.split(" ");
         if (parts.length < 2 || parts[0].isEmpty() || parts[1].isEmpty()) {
             throw new IOException("malformed request line");
         }
         String method = parts[0];
         String target = parts[1];
+        String version = parts.length > 2 ? parts[2] : "HTTP/1.1";
 
         Map<String, String> headers = new HashMap<>();
         int headerBytes = 0;
@@ -106,7 +126,16 @@ final class HttpExchange {
         if (question >= 0) {
             parseQuery(target.substring(question + 1), query);
         }
-        return new HttpExchange(method, path, query, headers, body, out);
+
+        String connection = headers.get("connection");
+        boolean http11 = !"HTTP/1.0".equalsIgnoreCase(version);
+        boolean close = connection != null
+                && connection.toLowerCase(Locale.US).contains("close");
+        boolean keepAlive = http11
+                ? !close
+                : connection != null
+                && connection.toLowerCase(Locale.US).contains("keep-alive");
+        return new HttpExchange(method, path, query, headers, body, out, socket, keepAlive);
     }
 
     String method() {
@@ -115,6 +144,10 @@ final class HttpExchange {
 
     String path() {
         return path;
+    }
+
+    Socket socket() {
+        return socket;
     }
 
     String query(String name) {
@@ -133,13 +166,56 @@ final class HttpExchange {
         }
     }
 
+    boolean keepAlive() {
+        return keepAlive;
+    }
+
+    /** Forces `connection: close` on the next response (request limit reached). */
+    void markClose() {
+        keepAlive = false;
+    }
+
     void sendJson(int status, JSONObject json) throws IOException {
         sendJson(status, json.toString());
     }
 
     void sendJson(int status, String json) throws IOException {
         byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
-        write(out, status, bytes);
+        write(out, status, bytes, keepAlive);
+    }
+
+    /** Writes the chunked `text/event-stream` response head. */
+    void startEventStream() throws IOException {
+        String head = "HTTP/1.1 200 OK\r\n"
+                + "content-type: text/event-stream; charset=utf-8\r\n"
+                + "cache-control: no-cache\r\n"
+                + "connection: close\r\n"
+                + "transfer-encoding: chunked\r\n"
+                + "\r\n";
+        out.write(head.getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
+    /** Writes one chunk of an event-stream response. */
+    void writeEventChunk(String text) throws IOException {
+        if (text.isEmpty()) {
+            return;
+        }
+        byte[] bytes = text.getBytes(StandardCharsets.UTF_8);
+        out.write((Integer.toHexString(bytes.length) + "\r\n").getBytes(StandardCharsets.US_ASCII));
+        out.write(bytes);
+        out.write("\r\n".getBytes(StandardCharsets.US_ASCII));
+        out.flush();
+    }
+
+    /** Ends the chunked body; best effort because the peer may be gone. */
+    void endEventStream() {
+        try {
+            out.write("0\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+            out.flush();
+        } catch (IOException ignored) {
+            // Peer disconnected mid-stream.
+        }
     }
 
     static void sendError(OutputStream out, int status, String code, String error) {
@@ -148,17 +224,18 @@ final class HttpExchange {
         Json.put(json, "code", code);
         Json.put(json, "error", error);
         try {
-            write(out, status, json.toString().getBytes(StandardCharsets.UTF_8));
+            write(out, status, json.toString().getBytes(StandardCharsets.UTF_8), false);
         } catch (IOException ignored) {
             // The peer is gone; nothing useful to do.
         }
     }
 
-    private static void write(OutputStream out, int status, byte[] body) throws IOException {
+    private static void write(OutputStream out, int status, byte[] body, boolean keepAlive)
+            throws IOException {
         String head = "HTTP/1.1 " + status + " " + reason(status) + "\r\n"
                 + "content-type: application/json; charset=utf-8\r\n"
                 + "content-length: " + body.length + "\r\n"
-                + "connection: close\r\n"
+                + "connection: " + (keepAlive ? "keep-alive" : "close") + "\r\n"
                 + "\r\n";
         out.write(head.getBytes(StandardCharsets.US_ASCII));
         out.write(body);
@@ -179,6 +256,8 @@ final class HttpExchange {
                 return "Conflict";
             case 500:
                 return "Internal Server Error";
+            case 503:
+                return "Service Unavailable";
             case 504:
                 return "Gateway Timeout";
             default:

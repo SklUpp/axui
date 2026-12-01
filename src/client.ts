@@ -1,6 +1,6 @@
 import { appendFileSync } from "node:fs";
 import { loadConfig, type Config } from "./config.ts";
-import type { CommandResult, Event, Health, OpArgs, OpName } from "./types.ts";
+import type { CommandResult, Event, EventStreamItem, Health, OpArgs, OpName } from "./types.ts";
 
 export class BridgeError extends Error {
   constructor(
@@ -16,6 +16,12 @@ export class BridgeError extends Error {
 export interface EventPage {
   events: Event[];
   next: number;
+}
+
+export interface StreamEventsOptions {
+  signal?: AbortSignal;
+  /** Called after a working stream drops, before the backoff retry. */
+  onReconnect?: (attempt: number) => void;
 }
 
 /**
@@ -113,6 +119,117 @@ export class BridgeClient {
     return { events, next };
   }
 
+  /**
+   * Server-sent event stream. Parses SSE frames, reconnects from the last seen
+   * id with exponential backoff, and yields a gap notice when the retained ring
+   * no longer covers `since`. Throws `no_bridge`/`unreachable` on the first
+   * connection so the caller can fall back to long-polling.
+   */
+  async *streamEvents(since: number, opts: StreamEventsOptions = {}): AsyncGenerator<EventStreamItem> {
+    const { signal } = opts;
+    let cursor = Math.max(0, since);
+    let connected = false;
+    let backoff = 400;
+    let reconnects = 0;
+    for (;;) {
+      if (signal?.aborted) return;
+      const controller = new AbortController();
+      const onAbort = (): void => controller.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      let failure: BridgeError | null = null;
+      try {
+        const res = await fetch(
+          `${this.cfg.url}/events/stream?since=${encodeURIComponent(String(cursor))}`,
+          {
+            method: "GET",
+            headers: { "x-ax-token": this.cfg.token, accept: "text/event-stream" },
+            signal: controller.signal,
+          },
+        );
+        if (res.status === 401) {
+          throw new BridgeError("bridge rejected the token", "unauthorized", 401);
+        }
+        if (res.status === 404) {
+          throw new BridgeError("axbridge has no /events/stream endpoint", "no_bridge", 404);
+        }
+        if (res.status === 503) {
+          throw new BridgeError("bridge is busy", "busy", 503);
+        }
+        if (!res.ok || !res.body) {
+          throw new BridgeError(`unexpected /events/stream response (${res.status})`, "bad_response", res.status);
+        }
+        connected = true;
+        backoff = 400;
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffered = "";
+        let data: string[] = [];
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffered += decoder.decode(value, { stream: true });
+          let newline = buffered.indexOf("\n");
+          while (newline >= 0) {
+            let line = buffered.slice(0, newline);
+            buffered = buffered.slice(newline + 1);
+            newline = buffered.indexOf("\n");
+            if (line.endsWith("\r")) line = line.slice(0, -1);
+            if (line === "") {
+              if (data.length > 0) {
+                const item = parseStreamItem(data.join("\n"));
+                data = [];
+                if (item) {
+                  cursor = "gap" in item ? item.next : item.id;
+                  yield item;
+                }
+              }
+              continue;
+            }
+            if (line.startsWith(":")) continue;
+            if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
+          }
+        }
+      } catch (err) {
+        if (signal?.aborted) return;
+        if (err instanceof BridgeError) {
+          if (err.code === "unauthorized" || err.code === "no_bridge") throw err;
+          failure = err;
+        } else {
+          const message = err instanceof Error ? err.message : String(err);
+          failure = new BridgeError(
+            `cannot reach axbridge at ${this.cfg.url} (${message})`,
+            "unreachable",
+            0,
+          );
+        }
+        if (failure !== null && !connected && failure.code !== "busy") throw failure;
+      } finally {
+        signal?.removeEventListener("abort", onAbort);
+        // Also runs when the consumer closes the generator mid-stream: aborting
+        // the body reader is what lets `watch --count` reach process exit.
+        controller.abort();
+      }
+      if (connected) {
+        opts.onReconnect?.(++reconnects);
+      }
+      const wait = backoff;
+      backoff = Math.min(backoff * 2, 5000);
+      const slept = await new Promise<boolean>((resolve) => {
+        if (signal?.aborted) {
+          resolve(false);
+          return;
+        }
+        const onAbort = (): void => resolve(false);
+        setTimeout(() => {
+          signal?.removeEventListener("abort", onAbort);
+          resolve(true);
+        }, wait);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (!slept) return;
+    }
+  }
+
   private async request(
     path: string,
     init: RequestInit,
@@ -160,4 +277,30 @@ export class BridgeClient {
 export function clientFromEnv(overrides: Partial<Config> = {}): BridgeClient {
   const cfg = loadConfig();
   return new BridgeClient({ ...cfg, ...overrides });
+}
+
+function parseStreamItem(payload: string): EventStreamItem | null {
+  let value: unknown;
+  try {
+    value = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (!value || typeof value !== "object") return null;
+  const rec = value as Record<string, unknown>;
+  if (rec.gap === true) {
+    if (typeof rec.oldest !== "number" || typeof rec.next !== "number") return null;
+    return { gap: true, oldest: rec.oldest, next: rec.next };
+  }
+  if (typeof rec.id !== "number" || typeof rec.kind !== "string" || typeof rec.ts !== "number") {
+    return null;
+  }
+  const data = rec.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  return {
+    id: rec.id,
+    kind: rec.kind as Event["kind"],
+    ts: rec.ts,
+    data: data as Record<string, unknown>,
+  };
 }

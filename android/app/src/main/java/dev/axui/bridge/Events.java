@@ -41,6 +41,43 @@ final class Events {
         return event;
     }
 
+    /** Oldest retained id, or 0 while the ring is empty. */
+    synchronized long oldestId() {
+        Item first = items.peekFirst();
+        return first == null ? 0L : first.id;
+    }
+
+    /**
+     * Returns a `{gap:true, oldest, next}` notice when `since` predates the
+     * retained ring, or when it comes from a previous service life (event ids
+     * reset to 1). `next` is the cursor to resume from.
+     */
+    synchronized JSONObject gap(long since) {
+        long oldest = oldestId();
+        long newest = nextId - 1L;
+        if (since > newest) {
+            // The cursor is ahead of this ring; replay what the new life kept.
+            return notice(oldest, oldest <= 1L ? 0L : oldest - 1L);
+        }
+        if (since <= 0L || oldest <= 1L || since >= oldest - 1L) {
+            return null;
+        }
+        return notice(oldest, oldest - 1L);
+    }
+
+    private static JSONObject notice(long oldest, long next) {
+        JSONObject out = Json.obj();
+        Json.put(out, "gap", true);
+        Json.put(out, "oldest", oldest);
+        Json.put(out, "next", next);
+        return out;
+    }
+
+    /** Wakes every long-poll/stream wait, e.g. when the server stops. */
+    synchronized void wakeAll() {
+        notifyAll();
+    }
+
     /**
      * Returns events with id > since. When none are available and waitMs > 0,
      * holds the calling thread until an event arrives or the wait expires

@@ -9,9 +9,14 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.res.Configuration;
 import android.graphics.Rect;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
+import android.view.Display;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
@@ -57,6 +62,9 @@ public final class AxService extends AccessibilityService {
     private long lastInputAt;
 
     private Events events;
+    private DisplayManager displayManager;
+    private DisplayManager.DisplayListener displayListener;
+    private volatile String lastConfigSignature = "";
     private ApiServer server;
     private volatile OverlayLock overlayLock;
     private BroadcastReceiver controlReceiver;
@@ -82,6 +90,7 @@ public final class AxService extends AccessibilityService {
         lastAccessibilityEventMs = startedAt;
         lastUiAt = 0L;
         lastUiSignature = "";
+        lastConfigSignature = "";
 
         enterForeground();
 
@@ -99,6 +108,7 @@ public final class AxService extends AccessibilityService {
         Json.put(hello, "model", Build.MODEL == null ? "" : Build.MODEL);
         Json.put(hello, "ready", true);
         ring.add("hello", hello);
+        registerDisplayListener();
 
         try {
             ApiServer api = new ApiServer(this, new TokenStore(this).get(), ring);
@@ -108,6 +118,83 @@ public final class AxService extends AccessibilityService {
         } catch (Exception e) {
             Log.e(TAG, "cannot start API server", e);
         }
+    }
+
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        emitConfiguration();
+    }
+
+    /**
+     * Watches the display for rotation/resize changes that arrive without a
+     * configuration change (e.g. a foldable posture switch).
+     */
+    private void registerDisplayListener() {
+        if (displayListener != null) {
+            return;
+        }
+        DisplayManager manager =
+                (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (manager == null) {
+            return;
+        }
+        DisplayManager.DisplayListener listener = new DisplayManager.DisplayListener() {
+            @Override
+            public void onDisplayAdded(int displayId) {
+                // No event: adding a display does not change the bridge display.
+            }
+
+            @Override
+            public void onDisplayRemoved(int displayId) {
+                // No event: the default display cannot be removed.
+            }
+
+            @Override
+            public void onDisplayChanged(int displayId) {
+                if (displayId == Display.DEFAULT_DISPLAY) {
+                    emitConfiguration();
+                }
+            }
+        };
+        try {
+            manager.registerDisplayListener(listener, new Handler(Looper.getMainLooper()));
+            displayManager = manager;
+            displayListener = listener;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot watch display changes", e);
+        }
+    }
+
+    private void unregisterDisplayListener() {
+        DisplayManager manager = displayManager;
+        DisplayManager.DisplayListener listener = displayListener;
+        displayManager = null;
+        displayListener = null;
+        if (manager == null || listener == null) {
+            return;
+        }
+        try {
+            manager.unregisterDisplayListener(listener);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot stop watching display changes", e);
+        }
+    }
+
+    /** Emits one `configuration` event per distinct geometry/posture. */
+    private void emitConfiguration() {
+        Events ring = events;
+        if (ring == null) {
+            return;
+        }
+        DisplayState display = DisplayState.read(this);
+        String fold = DisplayState.fold(this);
+        String signature = display.key() + "|" + fold;
+        if (signature.equals(lastConfigSignature)) {
+            return;
+        }
+        lastConfigSignature = signature;
+        ring.add("configuration", display.configuration(this));
     }
 
     @Override
@@ -284,6 +371,7 @@ public final class AxService extends AccessibilityService {
     public boolean onUnbind(Intent intent) {
         accepting = false;
         unregisterControlReceiver();
+        unregisterDisplayListener();
         removeOverlay();
         stopServer();
         if (instance == this) {
@@ -296,6 +384,7 @@ public final class AxService extends AccessibilityService {
     public void onDestroy() {
         accepting = false;
         unregisterControlReceiver();
+        unregisterDisplayListener();
         removeOverlay();
         stopServer();
         exitForeground();

@@ -110,6 +110,7 @@ check(
   "watch jsonl",
   (await watch.exited) === 0 && watchOut.split("\n").some((line) => line.includes('"kind":"ui"')),
 );
+check("watch used the event stream", bridge.streamConnections > 0, `streams=${bridge.streamConnections}`);
 
 const cliShot = await cli(["screenshot", "-o", join(dir, "cli-shot.png")]);
 check("shot", cliShot.code === 0 && (await Bun.file(join(dir, "cli-shot.png")).exists()));

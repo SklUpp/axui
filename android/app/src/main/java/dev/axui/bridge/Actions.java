@@ -900,6 +900,12 @@ final class Actions {
             Json.put(value, "png", png);
             Json.put(value, "width", output.getWidth());
             Json.put(value, "height", output.getHeight());
+            // The bitmap's own geometry, before scaling; tree.screen describes
+            // the accessibility window and can differ (insets, rotation timing).
+            JSONObject screen = Json.obj();
+            Json.put(screen, "width", bitmap.getWidth());
+            Json.put(screen, "height", bitmap.getHeight());
+            Json.put(value, "screen", screen);
             return Result.ok(value);
         } catch (RuntimeException e) {
             return Result.fail("device_error", message(e));
@@ -1022,7 +1028,7 @@ final class Actions {
         long stableSince = started;
         for (;;) {
             AccessibilityNodeInfo root = activeRoot();
-            String hash = root == null ? "" : UiTree.hash(root);
+            String hash = root == null ? "" : UiTree.hash(root, DisplayState.read(service));
             long now = System.currentTimeMillis();
             if (!have || !hash.equals(lastHash)) {
                 lastHash = hash;
@@ -1539,7 +1545,7 @@ final class Actions {
         JSONObject out = Json.obj();
         Json.put(out, "pkg", pkg);
         Json.put(out, "activity", UiTree.activity(pkg, service.activityHint(pkg)));
-        Json.put(out, "hash", root == null ? "" : UiTree.hash(root));
+        Json.put(out, "hash", root == null ? "" : UiTree.hash(root, DisplayState.read(service)));
         return out;
     }
 

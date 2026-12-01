@@ -28,16 +28,20 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 | GET | `/health` | — | `Health` |
 | POST | `/cmd` | `{op, args?, timeoutMs?}` | `{ok, value?, error?, code?, ms}` |
 | GET | `/events?since=<id>&wait=25000` | — | `{events:[Event], next}` |
+| GET | `/events/stream?since=<id>` | — | `text/event-stream` (chunked JSON lines) |
 | GET | `/tree?depth=&visibleOnly=&includeActions=` | — | `TreeInfo` (shorthand for `/cmd` `tree`) |
 
 `*/health`:
 
 ```json
-{"ok":true,"version":"0.3.0","overlay":true,"foreground":true,"uptimeMs":12345,"agent":{
+{"ok":true,"version":"0.3.0","overlay":true,"foreground":true,"uptimeMs":12345,
+ "clients":1,"lastClientAt":1700000000000,"agent":{
   "connected":true,"ready":true,"pkg":"com.example.app","sdk":31,"model":"2109119DG","lastSeen":1700000000000}}
 ```
 
-`overlay` is `Settings.canDrawOverlays` (the background-activity-launch exemption) and
+`clients` is the number of open HTTP connections (keep-alive connections count once) and
+`lastClientAt` is the wall-clock ms of the most recent request. `overlay` is
+`Settings.canDrawOverlays` (the background-activity-launch exemption) and
 `foreground` is true while the service holds its foreground notification; both are false when
 the service is not connected. `connected`/`ready` are true when the AccessibilityService is
 bound. `pkg` is the active package.
@@ -55,18 +59,43 @@ server-side duration. `timeoutMs` (default 10000, max 60000) bounds the wait; on
 will not run later, while an op that is already running may still finish. Versions below
 0.2.0 do not know the `idle`/`act`/`windows` ops and answer `bad_request` `unknown op`.
 
+HTTP/1.1 is persistent: after a response the same connection serves the next request
+(sequential, no pipelining) until it has been idle for 15 s or has served 100 requests.
+Malformed or oversized requests answer `400` and close. `/events/stream` responses are
+chunked and always close. `/cmd`, `/tree`, `/health` and `/events` keep the connection alive
+when the request allows it (`connection: close` is honoured).
+
 `/events`: ring buffer of the last 200 events. `since` is exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.
-Event: `{"id":1,"kind":"ui|app|log|hello|click|longClick|text","ts":1700000000000,"data":{...}}`.
+Event: `{"id":1,"kind":"ui|app|log|hello|click|longClick|text|configuration","ts":1700000000000,"data":{...}}`.
 The bridge emits at most one `ui` event per 250 ms (coalesced) with
-`{"pkg":"...","cls":"...","hash":"<fnv of visible text>"}`, plus `hello` on service connect and
-`app` when the foreground package changes.
+`{"pkg":"...","cls":"...","hash":"<fnv of visible text>"}`, plus `hello` on service connect,
+`app` when the foreground package changes, and `configuration` when the display geometry or
+activity configuration changes:
+`{"width":1080,"height":2400,"rotation":0,"density":2.75,"fold":"unknown|foldable"}`.
+`fold` is best effort (API 30+ hinge-sensor feature check) and `unknown` otherwise.
+
+`/events/stream?since=N` is the push form of `/events`:
+- `200 text/event-stream`, chunked. Every event is one SSE frame: `data: {"id":...}\n\n`.
+  A comment `: heartbeat\n\n` is written when the ring has been quiet for 15 s.
+- If `since` predates the retained ring (or comes from a previous service life, where ids reset
+  to 1 and the cursor is ahead of the ring), the next frame is
+  `data: {"gap":true,"oldest":<id>,"next":<id>}`; `next` is the cursor to resume from
+  (`oldest - 1`, or `0` for an empty new ring). The check is repeated after each wait, so a ring
+  that wraps while the stream is parked still reports the loss. `since=0` means "everything
+  retained" and is not a gap.
+- Same `x-ax-token` auth. Streams and long-polls have independent caps (8 each); overflow answers
+  `503 {"ok":false,"code":"busy"}` without affecting commands. The long-poll endpoint stays for
+  old clients and embedding; new clients (including `ax watch`) prefer the stream, coalesce bursts
+  for at most 50 ms, and fall back on `404`/network failure. `--interval` is the long-poll fallback
+  cadence. A dropped stream logs a reconnect notice to stderr (stdout stays JSONL) and a
+  `configuration` event re-dumps the tree and resets the watcher baseline.
 
 ## 2. Tree node (`tree` value)
 
 ```json
 {"pkg":"com.example.app","activity":"com.example.app/.Main","screen":{"width":1080,"height":2400},
- "rotation":0,"ts":1700000000000,"hash":"a1b2c3d4e5f60718",
+ "rotation":0,"density":2.75,"ts":1700000000000,"hash":"a1b2c3d4e5f60718",
  "root":{"key":"0","idx":0,"depth":0,"sid":"a1b2c3d4e5f6","cls":"android.widget.FrameLayout","id":"","text":"","desc":"",
          "pkg":"com.example.app","bounds":[0,0,1080,2400],"clickable":false,"longClickable":false,
          "scrollable":false,"editable":false,"checkable":false,"checked":false,"selected":false,
@@ -76,12 +105,15 @@ The bridge emits at most one `ui` event per 250 ms (coalesced) with
 - `key` = dot-joined `idx` path from the root ("0.2.1"). Re-resolved on the device before acting.
 - `sid` = first 12 hex chars of SHA-1 over `pkg|cls|id|text|desc|left|top|right|bottom`. Stable
   across dumps while those fields match, so an agent can act on the same node after the tree shifts.
-- `hash` (tree root) = first 16 hex chars of SHA-1 over a canonical pre-order traversal of the **full**
-  tree (invisible subtrees included, so a hidden change still moves the hash). Each node contributes
-  `key|cls|id|text|desc|left,top,right,bottom|clickable|editable|checked|enabled|visible|focused`;
+- `screen` comes from `WindowManager.getCurrentWindowMetrics()` on API 30+ and `DisplayMetrics`
+  before that (or when the window manager cannot answer). `density` is the display density scale.
+- `hash` (tree root) = first 16 hex chars of SHA-1 over the display key plus a canonical pre-order
+  traversal of the **full** tree (invisible subtrees included, so a hidden change still moves the hash).
+  The display key is `widthxheight@rotation:density` and is followed by one `\u0001`. Each node
+  contributes `key|cls|id|text|desc|left,top,right,bottom|clickable|editable|checked|enabled|visible|focused`;
   consecutive node records are joined by exactly one `\u0001` (no leading/trailing separator). Booleans
-  are `true`/`false`; absent strings are empty. Equal hash ⇒ the same structure, text, geometry, enabled
-  and focus state.
+  are `true`/`false`; absent strings are empty. Equal hash ⇒ the same display geometry, structure, text,
+  enabled and focus state, so a rotation/resize/fold can never answer `since` with `unchanged`.
 - `focused` = `AccessibilityNodeInfo.isFocused()`.
 - `interactiveOnly:true` keeps only nodes with `clickable || longClickable || editable || scrollable`
   plus the ancestor chain needed to reach them (the root is always kept). `hash` is still computed on
@@ -137,7 +169,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `key` | `{name}` | `{name}` |
 | `launch` | `{pkg, timeoutMs?}` | `{pkg, ms}` |
 | `currentApp` | `{}` | `{pkg, activity}` |
-| `screenshot` | `{scale?}` | `{png, width, height}` (best effort, needs API 30+ and service capability) |
+| `screenshot` | `{scale?}` | `{png, width, height, screen:{width,height}}` (best effort, needs API 30+ and service capability) |
 | `clipboard` | `{get?, set?}` | `{text}` |
 | `apps` | `{}` | `{apps:[{pkg, label}]}` |
 | `idle` | `{timeoutMs?, quietMs?}` | `{stable, hash, waitedMs}` |
@@ -301,7 +333,7 @@ ax open <pkg|label> [--timeout 10000]  start app and wait until its window is ac
 ax apps [--json]                         launchable packages
 ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
 ax disable [--json]                      shut the bridge down (stop switch)
-ax watch [--interval 400] [--count N] [--json]
+ax watch [--interval 400] [--count N] [--json]   stream events (falls back to long-poll)
 ax clipboard [get | set <text>] [--json]
 ax shell
 ax schema

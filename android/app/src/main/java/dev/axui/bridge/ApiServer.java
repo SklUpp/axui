@@ -16,17 +16,23 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
+import java.net.SocketTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.Collections;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Loopback HTTP/1.1 server bound strictly to 127.0.0.1:9318. */
 final class ApiServer {
@@ -34,6 +40,13 @@ final class ApiServer {
     private static final long MAX_TIMEOUT_MS = 60000L;
     private static final int MAX_CONNECTIONS = 32;
     private static final int HANDLER_SO_TIMEOUT_MS = 35000;
+    /** A connection with no request bytes for this long is closed. */
+    private static final int IDLE_TIMEOUT_MS = 15000;
+    private static final int MAX_KEEPALIVE_REQUESTS = 100;
+    /** Long-lived responses get their own cap so they cannot exhaust the workers. */
+    private static final int STREAM_SLOTS = 8;
+    private static final int LONG_POLL_SLOTS = 8;
+    private static final long STREAM_HEARTBEAT_MS = 15000L;
 
     private final AxService service;
     private final String token;
@@ -48,6 +61,12 @@ final class ApiServer {
     // idle waits for the screen to settle; it must not queue behind (or block)
     // mutating ops on the shared executor.
     private final ExecutorService idleOps = Executors.newSingleThreadExecutor();
+    private final Semaphore streamSlots = new Semaphore(STREAM_SLOTS);
+    private final Semaphore longPollSlots = new Semaphore(LONG_POLL_SLOTS);
+    private final Set<Socket> streamSockets =
+            Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
+    private final AtomicInteger clients = new AtomicInteger();
+    private volatile long lastClientAt;
 
     private volatile ServerSocket socket;
     private volatile boolean running;
@@ -87,6 +106,10 @@ final class ApiServer {
                 // Already closed.
             }
         }
+        events.wakeAll();
+        for (Socket stream : streamSockets) {
+            closeQuietly(stream);
+        }
         io.shutdownNow();
         ops.shutdownNow();
         idleOps.shutdownNow();
@@ -109,9 +132,9 @@ final class ApiServer {
                 }
                 continue;
             }
+            clients.incrementAndGet();
+            lastClientAt = System.currentTimeMillis();
             try {
-                // Request reads are bounded by both this socket timeout and the
-                // wall-clock deadline inside HttpExchange.
                 client.setSoTimeout((int) HttpExchange.REQUEST_DEADLINE_MS);
                 io.execute(new Runnable() {
                     @Override
@@ -120,8 +143,10 @@ final class ApiServer {
                     }
                 });
             } catch (RejectedExecutionException e) {
+                clients.decrementAndGet();
                 closeQuietly(client);
             } catch (IOException e) {
+                clients.decrementAndGet();
                 closeQuietly(client);
             }
         }
@@ -135,32 +160,61 @@ final class ApiServer {
         }
     }
 
+    /** Serves sequential requests on one connection until idle, error or the request cap. */
     private void handle(Socket client) {
         OutputStream out = null;
         try {
             InputStream in = new BufferedInputStream(client.getInputStream());
             out = client.getOutputStream();
-            HttpExchange exchange;
-            try {
-                exchange = HttpExchange.read(in, out);
-            } catch (IOException e) {
-                HttpExchange.sendError(out, 400, "bad_request", "malformed request");
-                return;
-            }
-            // Reads are done; restore the normal socket timeout for the handler.
-            client.setSoTimeout(HANDLER_SO_TIMEOUT_MS);
-            try {
-                route(exchange);
-            } catch (RuntimeException e) {
+            int requests = 0;
+            while (running) {
+                // An idle keep-alive connection must not hold a worker forever.
+                client.setSoTimeout(IDLE_TIMEOUT_MS);
+                HttpExchange exchange;
                 try {
-                    exchange.sendJson(500, error("device_error", "internal error"));
-                } catch (IOException ignored) {
-                    // Peer disconnected.
+                    exchange = HttpExchange.read(in, out, client, IDLE_TIMEOUT_MS);
+                } catch (SocketTimeoutException e) {
+                    break;
+                } catch (IOException e) {
+                    HttpExchange.sendError(out, 400, "bad_request", "malformed request");
+                    break;
+                }
+                if (exchange == null) {
+                    break;
+                }
+                requests++;
+                if (requests >= MAX_KEEPALIVE_REQUESTS) {
+                    exchange.markClose();
+                }
+                lastClientAt = System.currentTimeMillis();
+                // Reads are done; restore the normal socket timeout for the handler.
+                client.setSoTimeout(HANDLER_SO_TIMEOUT_MS);
+                boolean reusable;
+                try {
+                    reusable = route(exchange);
+                } catch (RuntimeException e) {
+                    reusable = false;
+                    try {
+                        exchange.sendJson(500, error("device_error", "internal error"));
+                    } catch (IOException ignored) {
+                        // Peer disconnected.
+                    }
+                }
+                if (!reusable || !exchange.keepAlive()) {
+                    break;
                 }
             }
         } catch (Exception ignored) {
             // Peer disconnected or the exchange failed.
         } finally {
+            clients.decrementAndGet();
+            try {
+                if (out != null) {
+                    out.flush();
+                }
+            } catch (IOException ignored) {
+                // Peer already gone.
+            }
             try {
                 client.close();
             } catch (IOException ignored) {
@@ -169,34 +223,48 @@ final class ApiServer {
         }
     }
 
-    private void route(HttpExchange exchange) throws IOException {
+    /** Returns true when the connection may be reused for another request. */
+    private boolean route(HttpExchange exchange) throws IOException {
         if (!tokenMatches(token, exchange.header("x-ax-token"))) {
             exchange.sendJson(401, error("unauthorized", "bad token"));
-            return;
+            return true;
         }
         String method = exchange.method();
         String path = exchange.path();
         if ("GET".equals(method) && "/".equals(path)) {
             info(exchange);
-            return;
+            return true;
         }
         if ("GET".equals(method) && "/health".equals(path)) {
             health(exchange);
-            return;
+            return true;
         }
         if ("GET".equals(method) && "/tree".equals(path)) {
             tree(exchange);
-            return;
+            return true;
+        }
+        if ("GET".equals(method) && "/events/stream".equals(path)) {
+            eventStream(exchange);
+            return false;
         }
         if ("GET".equals(method) && "/events".equals(path)) {
-            eventPage(exchange);
-            return;
+            if (longPollSlots.tryAcquire()) {
+                try {
+                    eventPage(exchange);
+                } finally {
+                    longPollSlots.release();
+                }
+            } else {
+                exchange.sendJson(503, error("busy", "too many event long-polls"));
+            }
+            return true;
         }
         if ("POST".equals(method) && "/cmd".equals(path)) {
             command(exchange);
-            return;
+            return true;
         }
         exchange.sendJson(404, error("not_found", "unknown path"));
+        return true;
     }
 
     private static JSONObject error(String code, String message) {
@@ -238,6 +306,8 @@ final class ApiServer {
         Json.put(out, "overlay", connected && current.overlayGranted());
         Json.put(out, "foreground", connected && current.inForeground());
         Json.put(out, "uptimeMs", connected ? Math.max(0L, now - current.startedAt()) : 0L);
+        Json.put(out, "clients", clients.get());
+        Json.put(out, "lastClientAt", lastClientAt);
         Json.put(out, "agent", agent);
         exchange.sendJson(200, out);
     }
@@ -283,6 +353,61 @@ final class ApiServer {
         long since = parseLong(exchange.query("since"), 0L);
         long wait = parseLong(exchange.query("wait"), 0L);
         exchange.sendJson(200, events.page(since, wait));
+    }
+
+    /**
+     * Server-sent event stream: chunked JSON lines, one event per `data:` line,
+     * heartbeat comment when the ring is quiet. Ends only on disconnect/stop.
+     */
+    private void eventStream(HttpExchange exchange) throws IOException {
+        if (!streamSlots.tryAcquire()) {
+            exchange.sendJson(503, error("busy", "too many event streams"));
+            return;
+        }
+        Socket streamSocket = exchange.socket();
+        streamSockets.add(streamSocket);
+        boolean started = false;
+        try {
+            exchange.startEventStream();
+            started = true;
+            long since = Math.max(0L, parseLong(exchange.query("since"), 0L));
+            while (running) {
+                JSONObject gap = events.gap(since);
+                if (gap != null) {
+                    exchange.writeEventChunk("data: " + gap.toString() + "\n\n");
+                    since = gap.optLong("next", since);
+                }
+                JSONObject page = events.page(since, STREAM_HEARTBEAT_MS);
+                // The ring can wrap while page() waits; re-check before writing
+                // the batch so dropped ids are reported, not silently skipped.
+                JSONObject lateGap = events.gap(since);
+                if (lateGap != null) {
+                    exchange.writeEventChunk("data: " + lateGap.toString() + "\n\n");
+                    since = lateGap.optLong("next", since);
+                }
+                JSONArray found = page.optJSONArray("events");
+                if (found == null || found.length() == 0) {
+                    if (lateGap == null) {
+                        exchange.writeEventChunk(": heartbeat\n\n");
+                    }
+                    continue;
+                }
+                for (int i = 0; i < found.length(); i++) {
+                    JSONObject event = found.optJSONObject(i);
+                    if (event == null) {
+                        continue;
+                    }
+                    exchange.writeEventChunk("data: " + event.toString() + "\n\n");
+                    since = event.optLong("id", since);
+                }
+            }
+        } finally {
+            streamSockets.remove(streamSocket);
+            streamSlots.release();
+            if (started) {
+                exchange.endEventStream();
+            }
+        }
     }
 
     private void command(HttpExchange exchange) throws IOException {
