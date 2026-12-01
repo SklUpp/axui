@@ -648,16 +648,42 @@ async function swipeWithin(ctx: Ctx, anchor: UiNode, direction: "up" | "left"): 
   }
 }
 
+/** Nearest scrollable node containing the anchor bounds. */
+async function scrollerAround(ctx: Ctx, text: string): Promise<UiNode> {
+  const current = await tree(ctx);
+  const nodes = allNodes(current.root);
+  const anchor = nodes.find((node) => node.text === text);
+  assert(anchor && anchor.bounds, `nested anchor ${JSON.stringify(text)} is not visible`);
+  const bounds = anchor.bounds!;
+  const scroll = nodes
+    .filter((node) => {
+      const b = node.bounds;
+      return node.scrollable === true && b !== undefined && b[0] <= bounds[0] && b[1] <= bounds[1] && b[2] >= bounds[2] && b[3] >= bounds[3];
+    })
+    .sort((a, b) => {
+      const ab = a.bounds!;
+      const bb = b.bounds!;
+      return (ab[2] - ab[0]) * (ab[3] - ab[1]) - (bb[2] - bb[0]) * (bb[3] - bb[1]);
+    })[0];
+  assert(scroll && scroll.key, `no scrollable ancestor around ${JSON.stringify(text)}`);
+  return scroll;
+}
+
+async function scrollNode(ctx: Ctx, node: UiNode, direction: string): Promise<void> {
+  assert(node.key, "scrollable node has no key");
+  await ctx.ax(["act", "scroll", "--node", node.key, "--direction", direction, "--json"], { timeoutMs: 8000 });
+}
+
 /** Inner vertical scroll until the horizontal list is on screen. */
 async function revealNestedRow(ctx: Ctx): Promise<void> {
   for (let attempt = 0; attempt < 8; attempt++) {
     if (await findExists(ctx, ["--text-regex", "^Nested item [0-9]+$"])) return;
     const rows = await findNodes(ctx, ["--text-regex", "^Nested row [0-9]+$"]);
     assert(rows.length > 0, "nested fixture rows are not visible");
-    const last = rows[rows.length - 1];
-    assert(last, "nested fixture rows are not visible");
-    await swipeWithin(ctx, last, "up");
+    const scroller = await scrollerAround(ctx, rows[rows.length - 1]!.text!);
+    await scrollNode(ctx, scroller, "down");
   }
+  if (await findExists(ctx, ["--text-regex", "^Nested item [0-9]+$"])) return;
   const current = await tree(ctx);
   const nestedDiag = allNodes(current.root)
     .filter((node) => (node.text ?? "").startsWith("Nested") || node.scrollable === true)
@@ -675,9 +701,8 @@ async function revealAndClickNestedTarget(ctx: Ctx): Promise<void> {
     }
     const items = await findNodes(ctx, ["--text-regex", "^Nested item [0-9]+$"]);
     assert(items.length > 0, "horizontal nested list shows no visible items");
-    const first = items[0];
-    assert(first, "horizontal nested list shows no visible items");
-    await swipeWithin(ctx, first, "left");
+    const scroller = await scrollerAround(ctx, items[0]!.text!);
+    await scrollNode(ctx, scroller, "right");
   }
   if (await findExists(ctx, ["--text", "Nested target"])) {
     await clickText(ctx, "^Nested target$");
