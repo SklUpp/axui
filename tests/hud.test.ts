@@ -62,10 +62,23 @@ afterEach(() => {
 });
 
 describe("ax HUD", () => {
-  test("auto --app shows and removes the HUD, then clears abort", async () => {
+  test("auto --app does not show the HUD without --hud or --lock", async () => {
     const fake = await bridge();
     const result = await runCli(
       ["auto", "open com.example.app", "--app", "com.example.app", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(fake.state.hudShows).toBe(0);
+    expect(fake.state.abortPolls).toBe(0);
+  });
+
+  test("auto --hud shows and removes the HUD, then clears abort", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["auto", "open com.example.app", "--app", "com.example.app", "--hud", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(0);
@@ -105,24 +118,20 @@ describe("ax HUD", () => {
     expect(fake.state.aborted).toBe(false);
   });
 
-  test("flow run --app shows the HUD and --no-hud disables it", async () => {
+  test("flow run shows the HUD only with --hud or --lock", async () => {
     const fake = await bridge();
     const env = envFor(fake);
     const file = join(String(env.AX_CONFIG_DIR), "hud-flow.json");
     writeFileSync(file, JSON.stringify({ steps: [{ waitFor: { sel: [{ text: "Login" }], timeoutMs: 2000 } }] }));
 
-    const shown = await runCli(["flow", "run", file, "--app", "com.example.app", "--json"], env);
+    const hiddenDefault = await runCli(["flow", "run", file, "--app", "com.example.app", "--json"], env);
+    expect(hiddenDefault.code).toBe(0);
+    expect(fake.state.hudShows).toBe(0);
+
+    const shown = await runCli(["flow", "run", file, "--app", "com.example.app", "--hud", "--json"], env);
     expect(shown.code).toBe(0);
     expect(fake.state.hudShows).toBeGreaterThan(0);
     expect(fake.state.hud).toBeNull();
-
-    fake.state.hudShows = 0;
-    const hidden = await runCli(
-      ["flow", "run", file, "--app", "com.example.app", "--no-hud", "--json"],
-      env,
-    );
-    expect(hidden.code).toBe(0);
-    expect(fake.state.hudShows).toBe(0);
   });
 
   test("flow abort stops the run and removes the HUD", async () => {
@@ -134,7 +143,7 @@ describe("ax HUD", () => {
       file,
       JSON.stringify({ steps: [{ sleep: 1200 }, { click: { sel: [{ text: "Login" }] } }] }),
     );
-    const result = await runCli(["flow", "run", file, "--app", "com.example.app", "--json"], env);
+    const result = await runCli(["flow", "run", file, "--app", "com.example.app", "--hud", "--json"], env);
     expect(result.code).toBe(1);
     expect(result.stdout).toContain('"code":"aborted"');
     expect(result.stderr).toContain("aborted by user");
@@ -235,7 +244,7 @@ describe("ax HUD", () => {
       const env = envFor(fake);
       const file = flowFile(env, `${name}.json`, steps);
       const started = Date.now();
-      const result = await runCli(["flow", "run", file, "--app", "com.example.app", "--json"], env);
+      const result = await runCli(["flow", "run", file, "--app", "com.example.app", "--hud", "--json"], env);
       expect(result.code).toBe(1);
       expect(result.stdout).toContain('"code":"aborted"');
       expect(result.stderr).toContain("aborted by user");
@@ -264,7 +273,7 @@ describe("ax HUD", () => {
     fake.state.abortAfterMs = 150;
     const env = envFor(fake);
     const file = flowFile(env, "hud-fails.json", [{ sleep: 2000 }]);
-    const result = await runCli(["flow", "run", file, "--app", "com.example.app", "--json"], env);
+    const result = await runCli(["flow", "run", file, "--app", "com.example.app", "--hud", "--json"], env);
     expect(result.code).toBe(1);
     expect(result.stdout).toContain('"code":"aborted"');
     expect(fake.state.abortPolls).toBeGreaterThan(0);

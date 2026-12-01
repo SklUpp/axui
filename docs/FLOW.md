@@ -6,11 +6,11 @@ A flow is a JSON file of declarative steps, run without writing code:
 ax flow run login.json
 ax flow run login.json --json
 ax flow run login.json --var user=alice --var pass=secret
-ax flow run login.json --app com.example.app   # launch first, HUD on
+ax flow run login.json --app com.example.app --hud   # launch first, HUD on
 ```
 
 `--app <pkg|label>` launches the app (or resolves a label) before the first step, so the
-flow can start from a cold screen without a `launch` step. `--hud` shows the floating
+flow can start from a cold screen without a `launch` step. Plain `--app` does not show an overlay; `--hud` shows the floating
 `ax: <status>` bar with **Abort**; it defaults on with `--app` or `--lock` and is disabled
 by `--no-hud`. The bar is removed after every run, including failures and SIGINT/SIGTERM.
 

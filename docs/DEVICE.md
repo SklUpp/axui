@@ -109,7 +109,7 @@ unlock in a `finally` (including errors and SIGINT/SIGTERM).
 `ax auto --app` and `ax flow run --app` show a small floating bar at the top of the
 screen: `ax: <status>` plus an **Abort** button. It appears after the app launch, follows
 each step (`step i/n: action target`), and is removed when the run ends, fails, is
-aborted, or the service stops. `--hud` also enables it for a run without `--app`;
+aborted, or the service stops. `--hud` enables it for a run; plain `--app` runs do not show an overlay.
 `--no-hud` turns it off. `--lock` implies the HUD.
 
 The HUD is separate from the input lock: it occupies only its own wrapped bounds, so taps

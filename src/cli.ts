@@ -1658,8 +1658,8 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   const app = flagValue(parsed.flags, "app");
   if (app === "") throw new UsageError("--app needs a package or label");
   const lock = hasFlag(parsed.flags, "lock");
-  const hud = !hasFlag(parsed.flags, "no-hud")
-    && (hasFlag(parsed.flags, "hud") || app !== undefined || lock);
+  // The HUD is opt-in: a short --app run must not flash an overlay.
+  const hud = !hasFlag(parsed.flags, "no-hud") && (hasFlag(parsed.flags, "hud") || lock);
   const opts: FlowOptions = {
     json: hasFlag(parsed.flags, "json"),
     vars,
@@ -1783,9 +1783,8 @@ async function cmdAuto(rest: string[]): Promise<number> {
   const lock = hasFlag(parsed.flags, "lock");
   const dryRun = hasFlag(parsed.flags, "dry-run");
   if (lock && dryRun) log("lock: skipped during --dry-run");
-  const hud = !dryRun
-    && !hasFlag(parsed.flags, "no-hud")
-    && (hasFlag(parsed.flags, "hud") || app !== undefined || lock);
+  // The HUD is opt-in: a short --app run must not flash an overlay.
+  const hud = !dryRun && !hasFlag(parsed.flags, "no-hud") && (hasFlag(parsed.flags, "hud") || lock);
   const client = clientFromEnv();
   const run = (): Promise<DoResult> => runDo(client, {
     goal,
