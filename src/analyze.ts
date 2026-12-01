@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgeClient } from "./client.ts";
 import { dumpTree } from "./ops.ts";
+import { roleOf } from "./screen.ts";
 import { AxSelect } from "./select.ts";
-import type { Bounds, Condition, Flow, Selector, TreeInfo, UiNode } from "./types.ts";
+import type { Bounds, Condition, Flow, Role, Selector, TreeInfo, UiNode } from "./types.ts";
 
 export type PlanAction = "click" | "type" | "long" | "scroll" | "none";
 export type CandidateKind = "id" | "desc" | "text" | "clsText" | "boundsInside";
@@ -17,6 +18,8 @@ export interface AnalyzeOptions {
   query?: string;
   depth?: number;
   all?: boolean;
+  /** Compute role+anchor `relativeHints` (default true; callers that ignore them pass false). */
+  hints?: boolean;
 }
 
 export interface SelectorCandidate {
@@ -29,6 +32,7 @@ export interface SelectorCandidate {
 export interface NodeRef {
   key: string;
   cls: string;
+  role: Role;
   label: string;
   bounds: Bounds;
 }
@@ -46,6 +50,7 @@ export interface MatchInfo {
   key: string;
   sid: string;
   cls: string;
+  role: Role;
   id: string;
   text: string;
   desc: string;
@@ -60,6 +65,8 @@ export interface MatchInfo {
   actionHint: PlanAction;
   targetKey: string;
   warnings: string[];
+  /** Role + relative-anchor selectors suggested when the target has no id/desc. */
+  relativeHints: Selector[];
 }
 
 export interface ClassCount {
@@ -116,7 +123,7 @@ function walk(root: UiNode, ancestors: UiNode[] = [], depth = 0): WalkEntry[] {
 }
 
 function nodeRef(node: UiNode): NodeRef {
-  return { key: node.key, cls: node.cls, label: labelOf(node), bounds: node.bounds };
+  return { key: node.key, cls: node.cls, role: roleOf(node), label: labelOf(node), bounds: node.bounds };
 }
 
 function countMatches(root: UiNode, sel: Selector): number {
@@ -205,6 +212,67 @@ function relatedCandidates(
 function recommendForTarget(root: UiNode, target: UiNode, matched: UiNode): Recommendation {
   const base = candidatesFor(root, target);
   return recommendCandidates([...base, ...relatedCandidates(root, target, matched, base)]);
+}
+
+type RelationSide = "rightOf" | "leftOf" | "above" | "below";
+
+function centerOfBounds(b: Bounds): [number, number] {
+  return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
+}
+
+function anchorCondition(node: UiNode): Condition | null {
+  if (node.id) return { id: node.id };
+  if (node.desc) return { desc: node.desc };
+  if (node.text) return { text: node.text };
+  return null;
+}
+
+function relationSide(target: UiNode, anchor: UiNode): RelationSide | null {
+  const [tx, ty] = centerOfBounds(target.bounds);
+  const [ax, ay] = centerOfBounds(anchor.bounds);
+  const dx = tx - ax;
+  const dy = ty - ay;
+  if (dx === 0 && dy === 0) return null;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx > 0 ? "rightOf" : "leftOf";
+  return dy > 0 ? "below" : "above";
+}
+
+function hintSelector(target: UiNode, anchor: Condition, side: RelationSide): Selector {
+  const condition: Condition = { role: roleOf(target) };
+  if (side === "rightOf") condition.rightOf = anchor;
+  else if (side === "leftOf") condition.leftOf = anchor;
+  else if (side === "above") condition.above = anchor;
+  else condition.below = anchor;
+  return [condition];
+}
+
+/** Unique role+anchor selectors for a target that has no id/desc of its own. */
+function relativeHintsFor(root: UiNode, target: UiNode): Selector[] {
+  if (target.id || target.desc) return [];
+  const [tx, ty] = centerOfBounds(target.bounds);
+  const anchors = walk(root)
+    .filter((entry) => entry.node !== target && anchorCondition(entry.node) !== null)
+    .sort((a, b) => {
+      const [ax, ay] = centerOfBounds(a.node.bounds);
+      const [bx, by] = centerOfBounds(b.node.bounds);
+      return (ax - tx) ** 2 + (ay - ty) ** 2 - ((bx - tx) ** 2 + (by - ty) ** 2);
+    })
+    .slice(0, 12);
+  const hints: Selector[] = [];
+  for (const entry of anchors) {
+    const anchor = anchorCondition(entry.node);
+    if (!anchor) continue;
+    const side = relationSide(target, entry.node);
+    if (!side) continue;
+    const selector = hintSelector(target, anchor, side);
+    const found = AxSelect.find(root, selector, { limit: 2 });
+    if (found.length === 1 && found[0]?.node === target) {
+      const key = JSON.stringify(selector);
+      if (!hints.some((existing) => JSON.stringify(existing) === key)) hints.push(selector);
+      if (hints.length >= 2) break;
+    }
+  }
+  return hints;
 }
 
 function actionHintFor(node: UiNode): PlanAction {
@@ -356,6 +424,7 @@ export function analyzeTree(tree: TreeInfo, opts: AnalyzeOptions = {}): AnalyzeR
         key: node.key,
         sid: node.sid,
         cls: node.cls,
+        role: roleOf(node),
         id: node.id,
         text: node.text,
         desc: node.desc,
@@ -377,6 +446,7 @@ export function analyzeTree(tree: TreeInfo, opts: AnalyzeOptions = {}): AnalyzeR
         actionHint: hint,
         targetKey: target.node.key,
         warnings: [...target.warnings, ...recommendation.warnings],
+        relativeHints: opts.hints === false ? [] : relativeHintsFor(tree.root, target.node),
       });
     }
   }
@@ -489,6 +559,7 @@ export function renderAnalyze(result: AnalyzeResult): string {
     if (match.ancestors.length > 0) {
       lines.push(`  path ${match.ancestors.map(refLine).join(" > ")}`);
     }
+    for (const hint of match.relativeHints) lines.push(`  hint ${JSON.stringify(hint)}`);
     for (const warning of match.warnings) lines.push(`  warning: ${warning}`);
   }
   return lines.join("\n") + "\n";

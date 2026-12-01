@@ -62,6 +62,35 @@ export interface TreeUnchanged {
   hash: string;
 }
 
+/** Normalized accessibility role derived from class/id/desc (never guessed from arbitrary text). */
+export type Role =
+  | "button"
+  | "edit"
+  | "check"
+  | "radio"
+  | "switch"
+  | "tab"
+  | "list"
+  | "listitem"
+  | "text"
+  | "image"
+  | "dialog"
+  | "toolbar"
+  | "webview"
+  | "unknown";
+
+/**
+ * Geometry neighbor anchor. A plain condition (`{text:"Email"}`), a selector
+ * (`[{text:"Email"},{desc:"Email"}]`, groups ORed) or an object with `margin`
+ * (px tolerance on the perpendicular axis) and optionally an explicit `anchor`.
+ */
+export interface RelationObject extends Condition {
+  margin?: number;
+  anchor?: Selector | Condition;
+}
+
+export type Relation = Condition | Selector | RelationObject;
+
 /** All present fields are ANDed. */
 export interface Condition {
   text?: string;
@@ -76,6 +105,15 @@ export interface Condition {
   cls?: string;
   clsContains?: string;
   pkg?: string;
+  /** Normalized role; `unknown` matches nodes the role map cannot classify. */
+  role?: Role;
+  /** Candidate is right/left/above/below a matching anchor (center comparison). */
+  rightOf?: Relation;
+  leftOf?: Relation;
+  above?: Relation;
+  below?: Relation;
+  /** Any ancestor matches this selector (nearest-first). */
+  within?: Selector | Condition;
   clickable?: boolean;
   longClickable?: boolean;
   scrollable?: boolean;

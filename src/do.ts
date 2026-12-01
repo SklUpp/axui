@@ -537,7 +537,7 @@ async function locate(
   let scrolls = 0;
   let tree = await dumpTree(client);
   for (;;) {
-    const analysis = analyzeTree(tree, { query });
+    const analysis = analyzeTree(tree, { query, hints: false });
     const resolved = resolveCandidates(tree, {
       query,
       action,
@@ -818,7 +818,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             tree = tree ?? (await dumpTree(client));
             if (within !== undefined) assertScope(tree, within);
             const currentTree = tree;
-            const analysis = analyzeTree(currentTree, { query });
+            const analysis = analyzeTree(currentTree, { query, hints: false });
             const action = segment.action === "long" ? "long" : segment.action;
             const attempt = analysis.matches
               .map((match) => actionable(currentTree, match, action))

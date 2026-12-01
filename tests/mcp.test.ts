@@ -372,6 +372,8 @@ describe("ax mcp server", () => {
     const login = nodes.find((node) => node.key === "0.3");
     expect(login?.label).toBe("Login");
     expect(login?.role).toBe("button");
+    const username = nodes.find((node) => node.key === "0.1");
+    expect(username?.role).toBe("edit");
     expect(String(login?.sid)).toHaveLength(12);
     expect(list(login?.flags)).toContain("clickable");
     expect(observed.total).toBeGreaterThanOrEqual(nodes.length);

@@ -66,10 +66,11 @@ Exactly **one** action key per step, plus optional `"id"`, `"onFail"`,
 | `log` | string — print a log line to stdout. |
 
 `sel` is a `Selector`: an array of conditions, all conditions ANDed. An empty selector
-matches everything. Conditions use the same fields as the CLI selectors
-(`text`, `textContains`, `textMatches`, `id`, `desc`, `cls`, `pkg`, boolean flags,
-`bounds*`, `depth`, `hasChild`, `not`, …) — see
-[PROTOCOL §3](PROTOCOL.md#3-selectors--evaluated-in-termux-never-on-the-device).
+matches everything. Conditions use the fields described in
+[PROTOCOL §3](PROTOCOL.md#3-selectors--evaluated-in-termux-never-on-the-device): text/id/desc/cls,
+boolean flags, `bounds*`, `depth`, `hasChild`, `not`, plus the structural `role`,
+`rightOf`/`leftOf`/`above`/`below` and `within`. Relations anchor on bounds geometry; prefer
+`id`/`desc` when the screen can rotate or scale, and keep a label fallback.
 
 ## Recovery and ambiguity
 

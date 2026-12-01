@@ -1,12 +1,27 @@
 // Compact screen maps: a flat, capped list of interactive nodes with a single
 // usable label each, so an agent can pick a stable `key` without reading the
 // whole accessibility tree.
-import type { Bounds, TreeInfo, UiNode } from "./types.ts";
+// @ts-ignore shared/selector.js ships without TypeScript declarations.
+import AxSelectRaw from "../shared/selector.js";
+import type { Bounds, Role, TreeInfo, UiNode } from "./types.ts";
+
+// shared/selector.js is ES5 and ships without declarations; the export shape is
+// pinned by tests/selector-relations.test.ts.
+interface RoleApi {
+  roleOf(node: UiNode): Role;
+}
+const sharedSelector = AxSelectRaw as unknown as RoleApi;
+
+/** Normalized role for a node, as used by the shared selector/matcher. */
+export function roleOf(node: UiNode): Role {
+  return sharedSelector.roleOf(node);
+}
 
 export interface BriefNode {
   key: string;
   sid: string;
   cls: string;
+  role: Role;
   text: string;
   desc: string;
   label: string;
@@ -52,6 +67,7 @@ export function toBriefNode(node: UiNode): BriefNode {
     key: node.key,
     sid: node.sid,
     cls: node.cls,
+    role: roleOf(node),
     text: node.text,
     desc: node.desc,
     label: labelOf(node),

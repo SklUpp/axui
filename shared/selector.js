@@ -38,6 +38,127 @@
     return [(b[0] + b[2]) / 2, (b[1] + b[3]) / 2];
   }
 
+  // Deterministic role map: exact platform/AndroidX class names first, then
+  // suffixes for app subclasses. Compose commonly reports android.view.View,
+  // which stays `unknown` unless its id/desc carries an unambiguous role word.
+  var ROLE_CLASS = {
+    radiobutton: "radio",
+    appcompatradiobutton: "radio",
+    checkbox: "check",
+    appcompatcheckbox: "check",
+    materialcheckbox: "check",
+    switch: "switch",
+    switchcompat: "switch",
+    switchmaterial: "switch",
+    materialswitch: "switch",
+    button: "button",
+    imagebutton: "button",
+    appcompatbutton: "button",
+    materialbutton: "button",
+    edittext: "edit",
+    appcompatedittext: "edit",
+    textinputedittext: "edit",
+    autocompletetextview: "edit",
+    multiautocompletetextview: "edit",
+    textview: "text",
+    appcompattextview: "text",
+    materialtextview: "text",
+    imageview: "image",
+    appcompatimageview: "image",
+    tabwidget: "tab",
+    tablayout: "tab",
+    tabitem: "tab",
+    listview: "list",
+    gridview: "list",
+    recyclerview: "list",
+    expandablelistview: "list",
+    dialog: "dialog",
+    toolbar: "toolbar",
+    webview: "webview"
+  };
+
+  var ROLE_WORD = {
+    button: "button",
+    btn: "button",
+    edit: "edit",
+    edittext: "edit",
+    input: "edit",
+    textfield: "edit",
+    check: "check",
+    checkbox: "check",
+    radio: "radio",
+    radiobutton: "radio",
+    switch: "switch",
+    toggle: "switch",
+    tab: "tab",
+    list: "list",
+    listitem: "listitem",
+    text: "text",
+    label: "text",
+    image: "image",
+    icon: "image",
+    dialog: "dialog",
+    toolbar: "toolbar",
+    webview: "webview"
+  };
+
+  function endsWith(s, suffix) {
+    return s.length >= suffix.length && s.slice(s.length - suffix.length) === suffix;
+  }
+
+  function hasOwn(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
+  function simpleName(cls) {
+    var name = str(cls).replace(/^\s+|\s+$/g, "");
+    var dot = name.lastIndexOf(".");
+    return (dot >= 0 ? name.slice(dot + 1) : name).toLowerCase();
+  }
+
+  function roleFromClass(name) {
+    if (!name) return "";
+    if (hasOwn(ROLE_CLASS, name)) return ROLE_CLASS[name];
+    if (endsWith(name, "listitem")) return "listitem";
+    if (endsWith(name, "dialog")) return "dialog";
+    if (endsWith(name, "toolbar")) return "toolbar";
+    if (endsWith(name, "webview")) return "webview";
+    if (endsWith(name, "radiobutton")) return "radio";
+    if (endsWith(name, "checkbox")) return "check";
+    if (endsWith(name, "autocompletetextview")) return "edit";
+    if (endsWith(name, "edittext")) return "edit";
+    if (endsWith(name, "textview")) return "text";
+    if (endsWith(name, "imageview")) return "image";
+    if (endsWith(name, "tablayout")) return "tab";
+    if (endsWith(name, "button")) return "button";
+    if (endsWith(name, "switch")) return "switch";
+    return "";
+  }
+
+  function roleFromWords(value) {
+    var tokens = str(value).toLowerCase().split(/[^a-z0-9]+/);
+    for (var i = tokens.length - 1; i >= 0; i--) {
+      if (hasOwn(ROLE_WORD, tokens[i])) return ROLE_WORD[tokens[i]];
+    }
+    return "";
+  }
+
+  /** Normalized role for a node. Class wins; only Compose `android.view.View`
+   * falls back to id/desc words, so container ids never invent a role. */
+  function roleOf(n) {
+    if (!n) return "unknown";
+    var cls = roleFromClass(simpleName(n.cls));
+    if (cls) return cls;
+    if (str(n.cls).replace(/^\s+|\s+$/g, "").toLowerCase() !== "android.view.view") {
+      return "unknown";
+    }
+    var fromId = roleFromWords(n.id);
+    if (fromId) return fromId;
+    var desc = str(n.desc).replace(/^\s+|\s+$/g, "").toLowerCase();
+    if (hasOwn(ROLE_WORD, desc)) return ROLE_WORD[desc];
+    return "unknown";
+  }
+
   function regex(src) {
     var key = String(src);
     if (!RE_CACHE[key]) {
@@ -58,27 +179,117 @@
     return (n && n.children) || [];
   }
 
-  function someDescendant(node, cond, depth) {
-    var kids = childrenOf(node);
-    for (var i = 0; i < kids.length; i++) {
-      if (depth >= MAX_DEPTH) {
-        return false;
+  /** Normalizes a relation value into anchor groups plus a perpendicular margin. */
+  function relationOf(value) {
+    var margin = 0;
+    var groups;
+    var extra = null;
+    if (Object.prototype.toString.call(value) === "[object Array]") {
+      groups = value;
+    } else {
+      var src = value || {};
+      var cond = {};
+      for (var key in src) {
+        if (key !== "margin" && key !== "anchor") {
+          cond[key] = src[key];
+        }
       }
-      if (matchesCond(kids[i], cond, depth + 1)) {
-        return true;
+      margin = src.margin === undefined ? 0 : Number(src.margin);
+      if (src.anchor === undefined) {
+        groups = [cond];
+      } else {
+        groups = normalize(src.anchor);
+        extra = cond;
       }
-      if (someDescendant(kids[i], cond, depth + 1)) {
+    }
+    return { groups: groups, margin: margin, extra: extra };
+  }
+
+  function sideMatches(n, anchor, side, margin) {
+    var nb = boundsOf(n);
+    var ab = boundsOf(anchor);
+    var nc = centerOf(nb);
+    var ac = centerOf(ab);
+    if (side === "rightOf") {
+      return nc[0] > ac[0] && nb[3] + margin >= ab[1] && nb[1] - margin <= ab[3];
+    }
+    if (side === "leftOf") {
+      return nc[0] < ac[0] && nb[3] + margin >= ab[1] && nb[1] - margin <= ab[3];
+    }
+    if (side === "above") {
+      return nc[1] < ac[1] && nb[2] + margin >= ab[0] && nb[0] - margin <= ab[2];
+    }
+    return nc[1] > ac[1] && nb[2] + margin >= ab[0] && nb[0] - margin <= ab[2];
+  }
+
+  /** True when any node in `root` matches one of the anchor groups and satisfies `test`. */
+  function someAnchor(root, groups, test) {
+    var stack = [{ n: root, depth: 0, anc: [] }];
+    while (stack.length) {
+      var item = stack.pop();
+      if (item.depth >= MAX_DEPTH) {
+        continue;
+      }
+      for (var g = 0; g < groups.length; g++) {
+        if (matchesCond(item.n, groups[g], item.depth, { root: root, ancestors: item.anc }) && test(item.n)) {
+          return true;
+        }
+      }
+      var kids = childrenOf(item.n);
+      var nextAnc = item.anc.concat([item.n]);
+      for (var i = kids.length - 1; i >= 0; i--) {
+        stack.push({ n: kids[i], depth: item.depth + 1, anc: nextAnc });
+      }
+    }
+    return false;
+  }
+
+  function relationMatches(n, value, side, depth, ctx) {
+    var root = (ctx && ctx.root) || n;
+    var rel = relationOf(value);
+    if (rel.extra && !matchesCond(n, rel.extra, depth, ctx)) {
+      return false;
+    }
+    return someAnchor(root, rel.groups, function (anchor) {
+      return sideMatches(n, anchor, side, rel.margin);
+    });
+  }
+
+  function withinMatches(n, selector, ctx) {
+    var ancestors = (ctx && ctx.ancestors) || [];
+    var root = (ctx && ctx.root) || n;
+    for (var i = ancestors.length - 1; i >= 0; i--) {
+      if (matches(ancestors[i], selector, i, { root: root, ancestors: ancestors.slice(0, i) })) {
         return true;
       }
     }
     return false;
   }
 
-  function matchesCond(n, c, depth) {
+  function someDescendant(node, cond, depth, ctx) {
+    var root = (ctx && ctx.root) || node;
+    var base = (ctx && ctx.ancestors) || [];
+    var kids = childrenOf(node);
+    for (var i = 0; i < kids.length; i++) {
+      if (depth >= MAX_DEPTH) {
+        return false;
+      }
+      var childCtx = { root: root, ancestors: base.concat([node]) };
+      if (matchesCond(kids[i], cond, depth + 1, childCtx)) {
+        return true;
+      }
+      if (someDescendant(kids[i], cond, depth + 1, childCtx)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function matchesCond(n, c, depth, ctx) {
     if (!c) {
       return true;
     }
-    if (c.not && matchesCond(n, c.not, depth)) {
+    if (c.not && matchesCond(n, c.not, depth, ctx)) {
       return false;
     }
     if (c.text !== undefined && str(n.text) !== str(c.text)) return false;
@@ -93,6 +304,7 @@
     if (c.cls !== undefined && str(n.cls) !== str(c.cls)) return false;
     if (c.clsContains !== undefined && str(n.cls).indexOf(str(c.clsContains)) < 0) return false;
     if (c.pkg !== undefined && str(n.pkg) !== str(c.pkg)) return false;
+    if (c.role !== undefined && roleOf(n) !== str(c.role)) return false;
     if (c.clickable !== undefined && bool(n.clickable) !== bool(c.clickable)) return false;
     if (c.longClickable !== undefined && bool(n.longClickable) !== bool(c.longClickable)) return false;
     if (c.scrollable !== undefined && bool(n.scrollable) !== bool(c.scrollable)) return false;
@@ -109,7 +321,12 @@
     if (c.areaMin !== undefined && areaOf(boundsOf(n)) < Number(c.areaMin)) return false;
     if (c.areaMax !== undefined && areaOf(boundsOf(n)) > Number(c.areaMax)) return false;
     if (c.point !== undefined && !hasPoint(boundsOf(n), c.point)) return false;
-    if (c.hasChild !== undefined && !someDescendant(n, c.hasChild, depth)) return false;
+    if (c.rightOf !== undefined && !relationMatches(n, c.rightOf, "rightOf", depth, ctx)) return false;
+    if (c.leftOf !== undefined && !relationMatches(n, c.leftOf, "leftOf", depth, ctx)) return false;
+    if (c.above !== undefined && !relationMatches(n, c.above, "above", depth, ctx)) return false;
+    if (c.below !== undefined && !relationMatches(n, c.below, "below", depth, ctx)) return false;
+    if (c.within !== undefined && !withinMatches(n, c.within, ctx)) return false;
+    if (c.hasChild !== undefined && !someDescendant(n, c.hasChild, depth, ctx)) return false;
     return true;
   }
 
@@ -123,7 +340,7 @@
     return [sel];
   }
 
-  function matches(n, selector, depth) {
+  function matches(n, selector, depth, ctx) {
     if (!n) {
       return false;
     }
@@ -132,7 +349,7 @@
       return true;
     }
     for (var i = 0; i < groups.length; i++) {
-      if (matchesCond(n, groups[i], depth || 0)) {
+      if (matchesCond(n, groups[i], depth || 0, ctx || { root: n, ancestors: [] })) {
         return true;
       }
     }
@@ -169,12 +386,13 @@
         continue;
       }
       var entry = entryOf(item);
-      if (matches(item.n, groups, item.depth)) {
+      var ancestors = ancestorsOf(entry);
+      if (matches(item.n, groups, item.depth, { root: rootNode, ancestors: ancestors })) {
         out.push({
           node: item.n,
           key: item.n.key,
           depth: item.depth,
-          ancestors: ancestorsOf(entry)
+          ancestors: ancestors
         });
         if (out.length >= limit) {
           break;
@@ -267,6 +485,7 @@
     editableTarget: editableTarget,
     brief: brief,
     eachNode: eachNode,
+    roleOf: roleOf,
     boundsOf: boundsOf,
     areaOf: areaOf,
     centerOf: centerOf

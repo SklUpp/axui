@@ -145,6 +145,25 @@ booleans `clickable, longClickable, scrollable, editable, checkable, checked, se
 `depth`, `idx`; `boundsInside:[l,t,r,b]`, `boundsContains:[l,t,r,b]`; `areaMin`, `areaMax`; `point:[x,y]`;
 `hasChild: Condition`; `not: Condition`.
 
+Structural fields:
+
+- `role`: normalized role from the class name, with an id/desc word fallback for Compose nodes that
+  report `android.view.View`: `button, edit, check, radio, switch, tab, list, listitem, text, image,
+  dialog, toolbar, webview, unknown`. Only deterministic patterns are mapped; `unknown` is a real
+  value and can be selected with `role:"unknown"`.
+- `rightOf`, `leftOf`, `above`, `below`: a neighbor condition (`{text:"Email"}`), a selector
+  (`[{text:"Email"},{desc:"Email"}]`, groups ORed), or `{anchor: <condition|selector>, margin: <px>}`.
+  A candidate matches when its bounds centre is strictly on that side of an anchor's centre and the
+  other axis overlaps, allowing `margin` px of tolerance. **Any** matching anchor qualifies; anchors
+  are searched over the whole dumped tree, not just the candidate's subtree. Relations are anchors for
+  ranking, not a guarantee: rotation, display scaling, overlapping or zero-area bounds can make the
+  geometry misleading, so keep a label fallback when the screen can change. A bare
+  `matches(node, selector)` call has no tree/ancestry context, so relational fields (and `within`)
+  only resolve through `find`/traversal; this is why the CLI uses the traversal matcher.
+- `within`: at least one ancestor matches this condition/selector (nearest-first). It uses the
+  ancestry captured by the current traversal, so it is available through `find`/`matches` traversal
+  and not as a free-standing test of a detached node.
+
 Action resolution (Termux side, then one `/cmd`):
 
 - `click`: first match → nearest self-or-ancestor with `clickable` → `POST click {key, expect}`.
@@ -374,7 +393,10 @@ container are reported as `matchedBy:"ancestor"`. Selector candidates (`id`, `de
 `cls+text`, `boundsInside`) are checked with the real matcher; `unique` means exactly one node in the
 tree matches. `recommended` follows `id > desc > text > cls+text > boundsInside` and `actionHint`
 is `type` for editable nodes, `scroll` for scroll-only nodes, otherwise `click` on the nearest
-clickable ancestor. Without `--query`, `ax inspect` prints the compact interactive map. No matches
+clickable ancestor. Every match and node ref carries a normalized `role`; when the action target has
+no `id`/`desc`, `relativeHints` contains up to two unique `role`+`rightOf/leftOf/above/below` selectors
+built from the nearest labelled nodes (use them as anchors, not as guarantees). The compact map also
+emits `role` per node. Without `--query`, `ax inspect` prints the compact interactive map. No matches
 is still exit 0 with an empty list.
 
 `ax auto` executes a deterministic goal. `--app` launches first; `--within` scopes

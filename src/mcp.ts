@@ -693,13 +693,6 @@ function sanitizedDoPublic(result: DoResult): Record<string, unknown> {
   return sanitizeStrings(doPublic(result)) as Record<string, unknown>;
 }
 
-function roleOf(cls: string): string {
-  const trimmed = cls.trim();
-  if (trimmed === "") return "";
-  const dot = trimmed.lastIndexOf(".");
-  return (dot >= 0 ? trimmed.slice(dot + 1) : trimmed).toLowerCase();
-}
-
 function briefFlags(node: BriefNode): string[] {
   const flags: string[] = [];
   if (node.clickable) flags.push("clickable");
@@ -717,7 +710,7 @@ function observeNode(node: BriefNode): Record<string, unknown> {
     key: sanitizeDeviceText(node.key),
     sid: sanitizeDeviceText(node.sid),
     cls: sanitizeDeviceText(node.cls),
-    role: sanitizeDeviceText(roleOf(node.cls)),
+    role: sanitizeDeviceText(node.role),
     label: sanitizeDeviceText(node.label),
     bounds: node.bounds,
     flags: briefFlags(node),
@@ -1206,7 +1199,7 @@ async function callTool(
         untrustedFields.push("changes");
       }
       if (query !== undefined) {
-        const analysis = analyzeTree(tree, { query });
+        const analysis = analyzeTree(tree, { query, hints: false });
         value.matches = analysis.matches.map((match) => ({
           key: sanitizeDeviceText(match.key),
           sid: sanitizeDeviceText(match.sid),
