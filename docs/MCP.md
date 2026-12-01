@@ -36,7 +36,7 @@ version: "0.1.0"}`, and `instructions`. `notifications/initialized` is silent an
 | Tool            | Purpose                                              | Hints                                  | Key arguments |
 | --------------- | ---------------------------------------------------- | -------------------------------------- | ------------- |
 | `ax_analyze`    | Search the whole nested tree by word; selector advice | read-only, idempotent                  | `query`, `depth`, `all` |
-| `ax_do`         | Deterministic executor: open/click/type/wait/swipe    | destructive, not idempotent            | `steps` \| `goal`, `dryRun`, `maxScroll`, `timeoutMs`, `keep` |
+| `ax_do`         | Deterministic executor: open/click/type/wait/swipe    | destructive, not idempotent            | `steps` \| `goal`, `dryRun`, `maxScroll`, `timeoutMs`, `keep`, `lock` |
 | `ax_screen`     | Compact keyed map of interactive nodes               | read-only, idempotent                  | `all`, `max` |
 | `ax_tree`       | Full accessibility tree, or flat brief nodes         | read-only, idempotent                  | `depth`, `all`, `brief` |
 | `ax_find`       | Find nodes by selector                               | read-only, idempotent                  | `text`/`desc`/`id`/`cls`, `all`, `brief` |
@@ -46,6 +46,7 @@ version: "0.1.0"}`, and `instructions`. `notifications/initialized` is silent an
 | `ax_apps`       | List launchable packages                             | read-only, idempotent                  | — |
 | `ax_status`     | Bridge/service health                               | read-only, idempotent                  | — |
 | `ax_off`        | Stop the bridge, close the port, disable the service | destructive, idempotent, not open-world | — |
+| `ax_lock`       | Block user input with a full-screen overlay; `on:false` unlocks | destructive, idempotent, not open-world | `on` (required), `message`, `timeoutMs` |
 | `ax_screenshot` | PNG as MCP image content; optional file save         | not read-only, destructive (overwrites `path`), idempotent | `path`, `scale` |
 | `ax_click`      | Click a key, coordinates, or first selector match    | destructive, not idempotent            | `key` \| `xy` \| selector |
 | `ax_type`       | Type into a key, selector match, or focused editor   | destructive, not idempotent            | `text` (payload), `key` \| selector |
@@ -59,8 +60,8 @@ Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `type: "object"` with `$defs` merged at that root, so SDK validators accept
 `tools/list`; additional root keywords are allowed (`ax_tree` uses a root-level
 `anyOf` to require either a full tree or a brief `items` list). `openWorldHint` is `false` for the local-only reads
-`ax_status`, `ax_windows`, `ax_idle`, and `ax_off`, and `true` for tools that drive or read the
-device. Tree nodes are strict (`key`, `sid`, `cls`, `text`, `desc`, `bounds`,
+`ax_status`, `ax_windows`, `ax_idle`, `ax_off`, and `ax_lock`, and `true` for tools that drive or
+read the device. Tree nodes are strict (`key`, `sid`, `cls`, `text`, `desc`, `bounds`,
 `children` required); `ax_tree` accepts the bridge's `root: {}` through an explicit
 empty-object branch, which clients should treat as an empty tree.
 
@@ -87,6 +88,14 @@ for up to 5 seconds, mirroring `ax_click` selector mode.
 finite non-negative integers at most 600000, `depth` at most 1000, `max` at most
 1000000, and coordinates (and `scale`) must be finite numbers. `ax_type` omits `key`
 when the focused-editor path cannot report one.
+
+`ax_lock` blocks user touches with a full-screen overlay and is idempotent (`on:true`
+repeats simply refresh the expiry; `on:false` on an unlocked device is a no-op). Use it
+only when the user explicitly asked to block input, and always unlock (`on:false`) when the
+run ends — `ax_do {lock:true}` does both around one run. While locked, node actions and
+`act` node `scroll` still work; `ax_swipe`, coordinate clicks, and `ax_act` clicks that
+would need a coordinate fallback fail with a clear `locked` error. `ax_do`'s scroll-to-find
+prefers node scroll and only swipes when input is unlocked.
 
 ## Result shape
 

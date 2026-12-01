@@ -33,10 +33,13 @@ export interface FakeState {
   lastGesture: [number, number][] | null;
   swipes: number;
   clickFailures: number;
+  actClickFailures: number;
   emptyHash: boolean;
   renamed: boolean;
   featureOn: boolean;
   off: boolean;
+  lock: { message: string; expiresAt: number; overlay: "accessibility" | "application" } | null;
+  lockFails: boolean;
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -56,10 +59,13 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     lastGesture: null,
     swipes: 0,
     clickFailures: 0,
+    actClickFailures: 0,
     emptyHash: false,
     renamed: false,
     featureOn: false,
     off: false,
+    lock: null,
+    lockFails: false,
     ...overrides,
   };
 }
@@ -392,6 +398,16 @@ export function byKey(root: UiNode, key: string): UiNode | null {
   return cur;
 }
 
+function clickableAncestor(root: UiNode, node: UiNode): UiNode | null {
+  let key = node.key;
+  while (key.includes(".")) {
+    key = key.slice(0, key.lastIndexOf("."));
+    const parent = byKey(root, key);
+    if (parent && parent.clickable) return parent;
+  }
+  return null;
+}
+
 /** First node (pre-order) with the given sid, or null. */
 export function findBySid(root: UiNode, sid: string): UiNode | null {
   if (sid === "") return null;
@@ -506,14 +522,45 @@ function expectOf(args: Record<string, unknown>): Expect | undefined {
   return out;
 }
 
+function lockValue(state: FakeState): Record<string, unknown> {
+  if (state.lock !== null && state.lock.expiresAt <= Date.now()) {
+    state.lock = null;
+  }
+  return state.lock === null
+    ? { locked: false, overlay: null }
+    : { locked: true, overlay: state.lock.overlay, expiresAt: state.lock.expiresAt };
+}
+
 export function handleOp(state: FakeState, op: OpName, args: Record<string, unknown> = {}): OpResult {
   const tree = buildTree(state, boolOf(args, "visibleOnly") !== false, boolOf(args, "includeActions") === true);
   switch (op) {
     case "ping":
-      return { ok: true, value: { ready: true, sdk: 31, model: "fake-2109119DG", version: "0.2.0" } };
+      return { ok: true, value: { ready: true, sdk: 31, model: "fake-2109119DG", version: "0.3.0" } };
     case "disable":
       state.off = true;
       return { ok: true, value: { action: "disable", disabling: true } };
+    case "lock": {
+      const hasOn = Object.hasOwn(args, "on");
+      const on = boolOf(args, "on");
+      if (hasOn && on === undefined) {
+        return { ok: false, code: "bad_request", error: "on must be a boolean" };
+      }
+      if (on === undefined) return { ok: true, value: lockValue(state) };
+      if (on) {
+        if (state.lockFails) {
+          return { ok: false, code: "unsupported", error: "no overlay type available" };
+        }
+        const timeoutMs = Math.min(Math.max(numOf(args, "timeoutMs") ?? 300000, 1), 600000);
+        state.lock = {
+          message: textOf(args, "message") ?? "",
+          expiresAt: Date.now() + timeoutMs,
+          overlay: "accessibility",
+        };
+      } else {
+        state.lock = null;
+      }
+      return { ok: true, value: lockValue(state) };
+    }
     case "tree": {
       const visibleOnly = boolOf(args, "visibleOnly") !== false;
       const interactiveOnly = boolOf(args, "interactiveOnly") === true;
@@ -551,6 +598,10 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       const x = numOf(args, "x");
       const y = numOf(args, "y");
       if (x !== undefined && y !== undefined) {
+        if (state.lock !== null && state.lock.expiresAt <= Date.now()) state.lock = null;
+        if (state.lock !== null) {
+          return { ok: false, code: "locked", error: "coordinate clicks are unavailable while input is locked" };
+        }
         const hit = deepestAt(tree.root, x, y);
         if (!hit) return { ok: false, code: "not_found", error: "no node at point" };
         state.lastAction = `${long ? "long" : "tap"}:${x},${y}`;
@@ -591,11 +642,20 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       state.lastAction = `setText:${found.id}=${text}`;
       return { ok: true, value: { key: found.key, text } };
     }
-    case "swipe":
+    case "swipe": {
+      if (state.lock !== null && state.lock.expiresAt <= Date.now()) state.lock = null;
+      if (state.lock !== null) {
+        return { ok: false, code: "locked", error: "gestures are unavailable while input is locked" };
+      }
       state.swipes += 1;
       state.lastAction = `swipe:${numOf(args, "x1")},${numOf(args, "y1")},${numOf(args, "x2")},${numOf(args, "y2")}`;
       return { ok: true, value: { ms: numOf(args, "ms") ?? 300 } };
+    }
     case "gesture": {
+      if (state.lock !== null && state.lock.expiresAt <= Date.now()) state.lock = null;
+      if (state.lock !== null) {
+        return { ok: false, code: "locked", error: "gestures are unavailable while input is locked" };
+      }
       const raw = args.points;
       const points = Array.isArray(raw) ? raw : [];
       state.lastAction = `gesture:${points.length}`;
@@ -689,18 +749,30 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       let performed = false;
       let failureCode = "device_error";
       let failure = "";
-      if (action === "click") {
-        tap(state, node);
-        performed = true;
-      } else if (action === "longClick") {
-        tap(state, node);
-        state.lastAction = `long:${node.text}`;
-        performed = true;
+      if (action === "click" || action === "longClick") {
+        if (state.lock !== null && state.lock.expiresAt <= Date.now()) state.lock = null;
+        if (state.actClickFailures > 0) {
+          state.actClickFailures -= 1;
+          const ancestor = clickableAncestor(tree.root, node);
+          if (ancestor !== null) {
+            tap(state, ancestor);
+            performed = true;
+          } else if (state.lock !== null) {
+            return { ok: false, code: "locked", error: "coordinate clicks are unavailable while input is locked" };
+          } else {
+            performed = true;
+          }
+        } else {
+          tap(state, node);
+          performed = true;
+        }
+        if (action === "longClick") state.lastAction = `long:${node.text}`;
       } else if (action === "scroll") {
         const direction = textOf(args, "direction") ?? "forward";
         if (direction !== "forward" && direction !== "backward" && direction !== "left" && direction !== "right") {
           return { ok: false, code: "bad_request", error: `unknown direction ${direction}` };
         }
+        state.swipes += 1;
         state.lastAction = `scroll:${node.key}:${direction}`;
         performed = true;
       } else if (action === "check") {
@@ -856,7 +928,7 @@ export function startFakeBridge(
 ): FakeBridge {
   const token = opts.token ?? TOKEN;
   const malformedClick = opts.malformedClick === true;
-  const version = opts.version ?? "0.2.0";
+  const version = opts.version ?? "0.3.0";
   const legacyOps = opts.legacyOps === true;
   const state = createFakeState({ emptyHash: opts.emptyHash === true });
   const events: Event[] = [];
@@ -1023,7 +1095,7 @@ export function startFakeBridge(
         }
         if (
           legacyOps &&
-          (op === "idle" || op === "act" || op === "windows" || op === "batch" || op === "disable")
+          (op === "idle" || op === "act" || op === "windows" || op === "batch" || op === "disable" || op === "lock")
         ) {
           return json({ ok: false, code: "bad_request", error: `unknown op ${op}` }, 400);
         }
@@ -1105,4 +1177,5 @@ const OP_NAMES: Record<OpName, true> = {
   windows: true,
   batch: true,
   disable: true,
+  lock: true,
 };

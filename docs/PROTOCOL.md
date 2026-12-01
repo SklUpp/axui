@@ -30,7 +30,7 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 `*/health`:
 
 ```json
-{"ok":true,"version":"0.2.0","overlay":true,"foreground":true,"uptimeMs":12345,"agent":{
+{"ok":true,"version":"0.3.0","overlay":true,"foreground":true,"uptimeMs":12345,"agent":{
   "connected":true,"ready":true,"pkg":"com.example.app","sdk":31,"model":"2109119DG","lastSeen":1700000000000}}
 ```
 
@@ -139,6 +139,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `windows` | `{}` | `{activeId, windows:[WindowInfo]}` |
 | `batch` | `{steps:[{op,args?}], continueOnError?, timeoutMs?}` | `{results:[{op,ok,result?,code?,error?,ms}], ok, ms, timedOut?}` |
 | `disable` | `{}` | `{ok:true, action:"disable", disabling:true, ms}` — then the port closes |
+| `lock` | `{on?, message?, timeoutMs?}` | `{locked, overlay, expiresAt?}` — `on` omitted reports the state; see §4.3 |
 
 `key` names: `back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown`.
 
@@ -221,9 +222,41 @@ executed step succeeded. A failing step stops the sequence unless `continueOnErr
 for stdin. Exit is 0 when all steps are ok, 4 when the batch timed out, else 1. JSON mode prints exactly
 the result object; human mode prints one line per step on stderr.
 
-Errors: `bad_request, unauthorized, not_found, stale_key, unsupported, permission, device_error, timeout`.
+Errors: `bad_request, unauthorized, not_found, stale_key, unsupported, permission, device_error, timeout, locked`.
 Protocol v3 additionally uses the `device_error` detail `unsupported_action` (API/action missing) and
 `check_failed` (desired checked state not reached).
+
+### 4.3 `lock` (v3.2, axbridge 0.3.0+)
+
+`lock {on?, message?, timeoutMs?}` controls the full-screen input overlay:
+
+- `on:true` creates the overlay (or refreshes its expiry) and returns
+  `{locked:true, overlay:"accessibility"|"application", expiresAt}`. `overlay` names the
+  window type actually used: `TYPE_ACCESSIBILITY_OVERLAY` first, then
+  `TYPE_APPLICATION_OVERLAY` when `Display over other apps` is granted. Neither available →
+  `code:"unsupported"`.
+- `on:false` removes the overlay; removal is idempotent and returns
+  `{locked:false, overlay:null}`.
+- Omitting `on` reports the current state without changing it.
+- `message` is shown under the fixed "Automation running" title. `timeoutMs` is 1..600000,
+  default 300000; repeated `lock on` refreshes `expiresAt`. The overlay is also removed when
+  the accessibility service stops or unbinds.
+- The window is not focusable, so the app keeps focus and accessibility node actions
+  (`click`, `setText`, node `scroll`, `act`) keep working. It consumes touches, so
+  coordinate input fails with `code:"locked"`: `swipe`/`gesture` answer "gestures are
+  unavailable while input is locked", and raw `x,y` clicks (or a node click that has to
+  fall back to coordinates) answer "coordinate clicks are unavailable while input is
+  locked". A locked node click first retries `ACTION_CLICK` on the nearest clickable
+  ancestor before giving up.
+- The ongoing notification reads "Input locked — automation running" and carries an
+  **Unlock** action (`ACTION_UNLOCK`) next to the existing **Stop** action; unlock restores
+  the normal text. The overlay also has an **Unlock** button. Hardware Back/Home are not
+  intercepted.
+
+`ax lock` exits 0 with one JSON document (`--json`) or a stderr note; a device refusal is
+exit 1 and an unreachable bridge exit 3. `ax do --lock` and `ax flow run --lock` lock before
+the first action and unlock in a `finally`, including errors and SIGINT/SIGTERM (exit
+130/143 after unlocking); `--dry-run` never locks.
 
 ## 5. CLI
 
@@ -233,12 +266,13 @@ ax init                                  create empty config
 ax doctor                                check app server, token, service state, termux deps
 ax status                                /health summary
 ax off [--json]                          shut the bridge down (stop switch) and exit 0 once `/health` fails
+ax lock [on|off] [--message S] [--timeout 60000] [--json]  block/report/unlock user input
 ax apps                                  launchable packages
 ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
 ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
 ax find [selector flags] [--all] [--json]
 ax analyze [--query WORD] [--depth N] [--all] [--json]
-ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
+ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
 ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000]
 ax type [selector flags] --text S [--clear]
 ax swipe X1 Y1 X2 Y2 [--ms 300]
@@ -254,7 +288,7 @@ ax batch <json|-> [--json]
 ax shot [-o file.png]
 ax watch [--interval 400] [--json] [--count N]
 ax run <file.js> [-- args...]
-ax flow run <flow.json> [--json] [--var k=v ...]
+ax flow run <flow.json> [--lock] [--json] [--var k=v ...]
 ax scaffold [-o flow.json] [--force] [--json]
 ax shell
 ```
@@ -303,7 +337,10 @@ scroll up|down                  scroll down = finger up
 ```
 
 Each segment observes the full nested tree and analyzes it by word. If the target is absent and a
-scrollable container exists, `ax do` swipes up to `--max-scroll` times and re-analyzes. It chooses
+scrollable container exists, `ax do` scrolls it by node action up to `--max-scroll` times and
+re-analyzes; it falls back to a swipe only when input is unlocked. While input is locked, explicit
+`swipe`/`scroll`-goal handling uses node scroll for `scroll up|down` and fails `swipe` immediately
+with "gestures are unavailable while input is locked". It chooses
 the nearest clickable ancestor for clicks and an editable node for typing, prefers a selector unique
 in the current tree, and falls back to `boundsInside` with a warning. Every action is verified:
 click/long need a screen change (hash, or package plus target presence/absence when the bridge has no
@@ -315,7 +352,9 @@ attempted. Limits are `--max-actions` (default 25),
 unless the goal says so, and never presses back/home. It will change device settings when the goal
 explicitly asks.
 
-`--dry-run` prints the planned flow without acting. A temp flow is written under the OS temp dir for
+`--dry-run` prints the planned flow without acting; `--lock` (with optional `--lock-message`) locks
+input before the first action and unlocks in a `finally`, including errors and SIGINT/SIGTERM.
+A temp flow is written under the OS temp dir for
 audit and removed unless `--keep`. JSON output is one document with `ok`, `steps`, `warnings`,
 `errors`, `exitCode`, and `flow`; human notes go to stderr. Exit: `0` all segments verified, `1`
 unverified/not found, `2` usage/ambiguous/unsupported, `3` bridge unreachable, `4` timeout. MCP

@@ -252,7 +252,7 @@ describe("ax mcp server", () => {
     const tools = await request(3, "tools/list");
     const toolDefs = list(obj(tools.result).tools).map(obj);
     const names = toolDefs.map((tool) => String(tool.name));
-    expect(names).toHaveLength(18);
+    expect(names).toHaveLength(19);
     for (const name of [
       "ax_screen",
       "ax_analyze",
@@ -267,6 +267,7 @@ describe("ax mcp server", () => {
       "ax_act",
       "ax_windows",
       "ax_off",
+      "ax_lock",
     ]) {
       expect(names).toContain(name);
     }
@@ -290,6 +291,12 @@ describe("ax mcp server", () => {
     expect(obj(byName.get("ax_screenshot")?.annotations).readOnlyHint).toBe(false);
     expect(obj(byName.get("ax_screenshot")?.annotations).destructiveHint).toBe(true);
     expect(obj(byName.get("ax_off")?.annotations)).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+    expect(obj(byName.get("ax_lock")?.annotations)).toMatchObject({
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: true,
@@ -361,6 +368,20 @@ describe("ax mcp server", () => {
     expect(doFailed.code).toBe("not_found");
     const doBoth = await toolError(64, "ax_do", { goal: "click Login", steps: [{ action: "click", target: "Login" }] });
     expect(doBoth.code).toBe("bad_request");
+
+    const lockOn = await callToolResult(70, "ax_lock", { on: true, message: "mcp", timeoutMs: 60000 });
+    expect(obj(lockOn.structuredContent)).toMatchObject({ locked: true, overlay: "accessibility" });
+    const lockOff = await callToolResult(71, "ax_lock", { on: false });
+    expect(obj(lockOff.structuredContent)).toEqual({ locked: false, overlay: null });
+    const doLocked = await callToolResult(72, "ax_do", {
+      steps: [{ action: "open", app: PKG }],
+      lock: true,
+    });
+    expect(obj(doLocked.structuredContent).ok).toBe(true);
+    expect(fake.state.lock).toBeNull();
+    const lockBad = await toolError(73, "ax_lock", { message: "missing on" });
+    expect(lockBad.code).toBe("bad_request");
+
     const analyzeBad = await toolError(65, "ax_analyze", { query: "  " });
     expect(analyzeBad.code).toBe("bad_request");
 

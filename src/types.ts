@@ -123,6 +123,23 @@ export interface OpArgs {
   windows: Record<string, never>;
   batch: BatchArgs;
   disable: Record<string, never>;
+  lock: LockArgs;
+}
+
+export interface LockArgs {
+  /** Omitted means "report the current state". */
+  on?: boolean;
+  message?: string;
+  /** 1..600000; the bridge defaults to 300000 and caps at 600000. */
+  timeoutMs?: number;
+}
+
+export type LockOverlay = "accessibility" | "application";
+
+export interface LockState {
+  locked: boolean;
+  overlay: LockOverlay | null;
+  expiresAt?: number;
 }
 
 export type BatchOp =

@@ -111,6 +111,18 @@ export const SCHEMA: SchemaDoc = {
       output: "both",
     },
     {
+      name: "lock",
+      summary: "Block user touches with a full-screen overlay, or report/unlock it.",
+      usage: "ax lock [on|off] [--message S] [--timeout 60000] [--json]",
+      mutates: true,
+      flags: [
+        { name: "message", type: "string", note: "text under the overlay title" },
+        { name: "timeout", type: "number", note: "auto-expiry in ms (1..600000)" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
       name: "apps",
       summary: "List launchable packages.",
       usage: "ax apps [--json]",
@@ -179,10 +191,12 @@ export const SCHEMA: SchemaDoc = {
       name: "do",
       summary: "Execute a deterministic goal (open/click/type/wait/swipe/scroll) with verification.",
       usage:
-        'ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]',
+        'ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
+        { name: "lock", type: "boolean", note: "block user input until the run ends" },
+        { name: "lock-message", type: "string", note: "text under the overlay title" },
         { name: "timeout", type: "number", default: 30000 },
         { name: "max-scroll", type: "number", default: 5 },
         { name: "max-actions", type: "number", default: 25 },
@@ -386,9 +400,13 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "flow",
       summary: "Run a JSON flow file.",
-      usage: "ax flow run <flow.json> [--var k=v ...] [--json]",
+      usage: "ax flow run <flow.json> [--lock] [--var k=v ...] [--json]",
       mutates: true,
-      flags: [{ name: "var", type: "string" }, JSON_FLAG],
+      flags: [
+        { name: "lock", type: "boolean", note: "block user input until the run ends" },
+        { name: "var", type: "string" },
+        JSON_FLAG,
+      ],
       output: "both",
     },
     {

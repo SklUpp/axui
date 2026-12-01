@@ -40,7 +40,7 @@ final class Actions {
     static final String[] OPS = {
             "ping", "tree", "click", "setText", "swipe", "gesture", "key",
             "launch", "currentApp", "screenshot", "clipboard", "apps",
-            "idle", "act", "windows", "batch", "disable"
+            "idle", "act", "windows", "batch", "disable", "lock"
     };
 
     private static final long DEFAULT_CMD_TIMEOUT_MS = 10000L;
@@ -183,6 +183,9 @@ final class Actions {
         if ("batch".equals(op)) {
             return batch(a);
         }
+        if ("lock".equals(op)) {
+            return lockOp(a);
+        }
         return Result.fail("bad_request", "unknown op " + op, 400);
     }
 
@@ -199,6 +202,31 @@ final class Actions {
         Json.put(value, "model", Build.MODEL == null ? "" : Build.MODEL);
         Json.put(value, "version", AxService.VERSION);
         return Result.ok(value);
+    }
+
+    private Result lockOp(JSONObject a) {
+        Boolean on = Json.optBool(a, "on");
+        if (a.has("on") && on == null) {
+            return Result.fail("bad_request", "on must be a boolean", 400);
+        }
+        String message = Json.optString(a, "message");
+        long timeoutMs = OverlayLock.DEFAULT_TIMEOUT_MS;
+        Double requested = Json.optDouble(a, "timeoutMs");
+        if (requested != null) {
+            timeoutMs = Math.round(requested.doubleValue());
+            if (timeoutMs < 1L || timeoutMs > OverlayLock.MAX_TIMEOUT_MS) {
+                return Result.fail("bad_request", "timeoutMs must be 1..600000", 400);
+            }
+        }
+        try {
+            return Result.ok(service.setLock(on, message, timeoutMs));
+        } catch (UnsupportedOperationException e) {
+            String detail = e.getMessage();
+            return Result.fail("unsupported",
+                    detail == null || detail.isEmpty() ? "no overlay type available" : detail);
+        } catch (RuntimeException e) {
+            return Result.fail("device_error", message(e));
+        }
     }
 
     private Result treeOp(JSONObject a) {
@@ -337,6 +365,9 @@ final class Actions {
         boolean longPress = Boolean.TRUE.equals(Json.optBool(a, "long"));
 
         if (x != null && y != null) {
+            if (service.lockActive()) {
+                return Result.fail("locked", "coordinate clicks are unavailable while input is locked");
+            }
             if (!finite(x.doubleValue()) || !finite(y.doubleValue())) {
                 return Result.fail("bad_request", "x,y must be finite", 400);
             }
@@ -373,17 +404,18 @@ final class Actions {
         node.getBoundsInScreen(bounds);
 
         boolean byCoord = false;
-        boolean done;
-        if (longPress) {
-            done = node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
-            if (!done) {
-                done = gestureTap(bounds.centerX(), bounds.centerY(), 600L);
-                byCoord = true;
-            }
-        } else {
-            done = node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-            if (!done) {
-                done = gestureTap(bounds.centerX(), bounds.centerY(), 40L);
+        boolean done = node.performAction(longPress
+                ? AccessibilityNodeInfo.ACTION_LONG_CLICK
+                : AccessibilityNodeInfo.ACTION_CLICK);
+        if (!done) {
+            if (service.lockActive()) {
+                done = performOnClickableAncestor(node, longPress);
+                if (!done) {
+                    return Result.fail("locked",
+                            "coordinate clicks are unavailable while input is locked");
+                }
+            } else {
+                done = gestureTap(bounds.centerX(), bounds.centerY(), longPress ? 600L : 40L);
                 byCoord = true;
             }
         }
@@ -449,6 +481,33 @@ final class Actions {
         return Result.ok(value);
     }
 
+    /**
+     * When a node rejects an action while input is locked, a clickable ancestor
+     * still works through accessibility and avoids the blocked coordinate path.
+     */
+    private static boolean performOnClickableAncestor(AccessibilityNodeInfo node, boolean longPress) {
+        AccessibilityNodeInfo parent = node.getParent();
+        for (int depth = 0; parent != null && depth < 30; depth++) {
+            boolean done;
+            try {
+                if (longPress) {
+                    done = parent.isLongClickable()
+                            && parent.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
+                } else {
+                    done = parent.isClickable()
+                            && parent.performAction(AccessibilityNodeInfo.ACTION_CLICK);
+                }
+                if (done) {
+                    return true;
+                }
+                parent = parent.getParent();
+            } catch (RuntimeException e) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     private static boolean performSetText(AccessibilityNodeInfo node, String text) {
         Bundle arguments = new Bundle();
         arguments.putCharSequence(
@@ -457,6 +516,9 @@ final class Actions {
     }
 
     private Result swipe(JSONObject a) {
+        if (service.lockActive()) {
+            return Result.fail("locked", "gestures are unavailable while input is locked");
+        }
         Double x1 = Json.optDouble(a, "x1");
         Double y1 = Json.optDouble(a, "y1");
         Double x2 = Json.optDouble(a, "x2");
@@ -481,6 +543,9 @@ final class Actions {
     }
 
     private Result gestureOp(JSONObject a) {
+        if (service.lockActive()) {
+            return Result.fail("locked", "gestures are unavailable while input is locked");
+        }
         JSONArray points = Json.optArr(a, "points");
         if (points == null || points.length() < 2) {
             return Result.fail("bad_request", "points needs at least two [x,y] entries", 400);
@@ -1061,21 +1126,22 @@ final class Actions {
 
         if ("click".equals(action) || "longClick".equals(action)) {
             boolean longPress = "longClick".equals(action);
-            boolean done;
-            if (longPress) {
-                done = node.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK);
-                if (!done) {
-                    done = gestureTap(bounds.centerX(), bounds.centerY(), 600L);
-                    byCoord = true;
-                }
-            } else {
-                done = node.performAction(AccessibilityNodeInfo.ACTION_CLICK);
-                if (!done) {
-                    done = gestureTap(bounds.centerX(), bounds.centerY(), 40L);
+            boolean done = node.performAction(longPress
+                    ? AccessibilityNodeInfo.ACTION_LONG_CLICK
+                    : AccessibilityNodeInfo.ACTION_CLICK);
+            if (!done) {
+                if (service.lockActive()) {
+                    done = performOnClickableAncestor(node, longPress);
+                    if (!done) {
+                        failure = "coordinate clicks are unavailable while input is locked";
+                        failureCode = "locked";
+                    }
+                } else {
+                    done = gestureTap(bounds.centerX(), bounds.centerY(), longPress ? 600L : 40L);
                     byCoord = true;
                 }
             }
-            if (!done) {
+            if (!done && failure == null) {
                 failure = "click failed";
             }
         } else if ("scroll".equals(action)) {

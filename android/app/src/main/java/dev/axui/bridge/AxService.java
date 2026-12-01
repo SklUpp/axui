@@ -18,7 +18,7 @@ import org.json.JSONObject;
 
 /** AccessibilityService that owns the loopback bridge server. */
 public final class AxService extends AccessibilityService {
-    static final String VERSION = "0.2.0";
+    static final String VERSION = "0.3.0";
     static final String HOST = "127.0.0.1";
     static final int PORT = 9318;
 
@@ -29,6 +29,8 @@ public final class AxService extends AccessibilityService {
     private static final int NOTIFICATION_ID = 1;
     /** Notification action: same shutdown as the `disable` op. */
     static final String ACTION_STOP = "dev.axui.bridge.STOP";
+    /** Notification action: remove the input-lock overlay. */
+    static final String ACTION_UNLOCK = "dev.axui.bridge.UNLOCK";
 
     private static volatile AxService instance;
 
@@ -45,6 +47,7 @@ public final class AxService extends AccessibilityService {
 
     private Events events;
     private ApiServer server;
+    private volatile OverlayLock overlayLock;
 
     private long lastUiAt;
     private String lastUiSignature = "";
@@ -57,6 +60,7 @@ public final class AxService extends AccessibilityService {
     protected void onServiceConnected() {
         super.onServiceConnected();
         instance = this;
+        overlayLock = new OverlayLock(this);
         startedAt = System.currentTimeMillis();
         lastSeen = startedAt;
         lastAccessibilityEventMs = startedAt;
@@ -244,14 +248,23 @@ public final class AxService extends AccessibilityService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
-            stopBridge();
+        if (intent != null) {
+            String action = intent.getAction();
+            if (ACTION_UNLOCK.equals(action)) {
+                OverlayLock lock = overlayLock;
+                if (lock != null) {
+                    lock.remove();
+                }
+            } else if (ACTION_STOP.equals(action)) {
+                stopBridge();
+            }
         }
         return START_NOT_STICKY;
     }
 
     @Override
     public boolean onUnbind(Intent intent) {
+        removeOverlay();
         stopServer();
         if (instance == this) {
             instance = null;
@@ -261,6 +274,7 @@ public final class AxService extends AccessibilityService {
 
     @Override
     public void onDestroy() {
+        removeOverlay();
         stopServer();
         exitForeground();
         if (instance == this) {
@@ -301,17 +315,28 @@ public final class AxService extends AccessibilityService {
     }
 
     private Notification buildNotification() {
+        boolean locked = overlayLock != null && overlayLock.isLocked();
         Intent launch = new Intent(this, MainActivity.class);
         PendingIntent content = PendingIntent.getActivity(this, 0, launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Intent stop = new Intent(this, AxService.class).setAction(ACTION_STOP);
         PendingIntent stopIntent = PendingIntent.getService(this, 1, stop,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(this, CHANNEL_ID)
+        Intent unlock = new Intent(this, AxService.class).setAction(ACTION_UNLOCK);
+        PendingIntent unlockIntent = PendingIntent.getService(this, 2, unlock,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("axbridge")
-                .setContentText("Accessibility bridge connected")
-                .setContentIntent(content)
+                .setContentText(locked
+                        ? "Input locked — automation running"
+                        : "Accessibility bridge connected")
+                .setContentIntent(content);
+        if (locked) {
+            builder.addAction(new Notification.Action.Builder(
+                    android.R.drawable.ic_lock_lock, "Unlock", unlockIntent).build());
+        }
+        return builder
                 .addAction(new Notification.Action.Builder(
                         android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent).build())
                 .setOngoing(true)
@@ -335,6 +360,7 @@ public final class AxService extends AccessibilityService {
      * notification, and turn the accessibility service off. Idempotent.
      */
     void stopBridge() {
+        removeOverlay();
         stopServer();
         exitForeground();
         try {
@@ -383,6 +409,47 @@ public final class AxService extends AccessibilityService {
     /** True while the accessibility service holds its foreground notification. */
     boolean inForeground() {
         return foreground;
+    }
+
+    /**
+     * Applies the input lock (`lock` op). `on` null reports the state.
+     * Throws UnsupportedOperationException when no overlay window type works.
+     */
+    JSONObject setLock(Boolean on, String message, long timeoutMs) {
+        OverlayLock lock = overlayLock;
+        if (lock == null) {
+            throw new IllegalStateException("accessibility service is not connected");
+        }
+        return lock.apply(on, message, timeoutMs);
+    }
+
+    /** Keeps the ongoing notification in sync with the overlay state. */
+    void onLockChanged(boolean locked) {
+        if (!foreground) {
+            return;
+        }
+        try {
+            NotificationManager manager =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.notify(NOTIFICATION_ID, buildNotification());
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot refresh the lock notification", e);
+        }
+    }
+
+    private void removeOverlay() {
+        OverlayLock lock = overlayLock;
+        if (lock != null) {
+            lock.remove();
+        }
+    }
+
+    /** True while the input-lock overlay is showing. */
+    boolean lockActive() {
+        OverlayLock lock = overlayLock;
+        return lock != null && lock.isLocked();
     }
 
     /** True when the system grants "Display over other apps" to this app. */

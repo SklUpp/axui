@@ -79,13 +79,14 @@ warn on stderr and never fail the command.
 | `ax doctor` | Check the bridge server, token, service state and Termux prerequisites. |
 | `ax status` | Print a `/health` summary. |
 | `ax off [--json]` | Stop the bridge and turn the accessibility service off; exits 0 once `/health` fails (already off is also 0) and 1 if still reachable after 3 s. |
+| `ax lock [on\|off] [--message S] [--timeout 60000] [--json]` | Block user touches with a full-screen overlay (auto-expires, Unlock button + notification action); no argument reports the state. |
 | `ax apps` | List launchable packages. |
 | `ax launch <pkg\|label> [--timeout 10000]` | Start an app and wait until its window is active. |
 | `ax tree [--json\|--tree\|--flat\|--brief] [--depth N] [--all] [--interactive] [--since HASH]` | Dump the accessibility tree; `--interactive` prunes to actionable nodes, `--since` adds a sid delta or `unchanged:true`. |
 | `ax find [selector flags] [--all] [--brief] [--json]` | Find nodes without acting. |
 | `ax screen [--json] [--all] [--max N]` | Compact map of interactive nodes. |
 | `ax analyze [--query WORD] [--depth N] [--all] [--json]` | Search the whole nested tree by word; reports ancestor hits, selector candidates with uniqueness, and the recommended action target. |
-| `ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]` | Deterministic executor: `open`, `click`/`tap`, `long`, `type … into …`, `wait`, `swipe`, `scroll`; analyzes, scrolls within bounds, verifies every action. |
+| `ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]` | Deterministic executor: `open`, `click`/`tap`, `long`, `type … into …`, `wait`, `swipe`, `scroll`; analyzes, scrolls within bounds, verifies every action. `--lock` blocks user input until the run ends. |
 | `ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]` | Wait for a selector to appear or disappear. |
 | `ax click [selector flags \| --key K \| --xy X,Y] [--long] [--timeout 5000] [--json]` | Click a node, a key, or a screen point. |
 | `ax type [selector flags] --text S [--clear] [--json]` | Set text on an editable node. |
@@ -102,7 +103,7 @@ warn on stderr and never fail the command.
 | `ax shot [-o file.png] [--json]` | Screenshot (best effort). |
 | `ax watch [--interval 400] [--json] [--count N]` | Stream `ui`/`app` events. |
 | `ax run <file.js> [-- args...]` | Run a Bun script with the UI API injected. |
-| `ax flow run <flow.json> [--json] [--var k=v ...]` | Run a JSON flow (guards, retry, verified clicks). |
+| `ax flow run <flow.json> [--lock] [--json] [--var k=v ...]` | Run a JSON flow (guards, retry, verified clicks); `--lock` blocks input until the run ends. |
 | `ax scaffold [-o flow.json] [--force] [--json]` | Write a starter flow skeleton from the current screen. |
 | `ax shell` | Interactive shell. |
 | `ax schema` | Print the machine-readable command catalog (JSON on stdout). |
@@ -165,10 +166,10 @@ ax find --text Login --all --json | jq 'length'
 - `ax mcp` — an MCP stdio server (`initialize`, `tools/list`, `tools/call`). The main
   tools are `ax_analyze` and `ax_do` (structured `steps` array); low-level tools such as
   `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`, `ax_key`,
-  `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_off`, `ax_act`,
-  `ax_windows`, and `ax_idle` remain available as escape hatches.
+  `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_off`, `ax_lock`,
+  `ax_act`, `ax_windows`, and `ax_idle` remain available as escape hatches.
 
-Mutating commands `click`, `type`, `swipe`, `key`, `launch`, and `shot` accept
+Mutating commands `click`, `type`, `swipe`, `key`, `launch`, `lock`, and `shot` accept
 `--json` and print exactly one JSON object to stdout (`{"ok":true,"action":…,…}`);
 human output stays on stderr. The recommended workflow — map the screen, pick a
 `key`, act on it — is described in [AGENTS.md](AGENTS.md).

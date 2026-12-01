@@ -15,6 +15,7 @@ import {
   clickXY,
   disableBridge,
   dumpTree,
+  inputLock,
   launchApp,
   pressKey,
   sleep,
@@ -22,6 +23,7 @@ import {
   typeText,
   waitForSelector,
   windows,
+  withLock,
   type ClickedResult,
 } from "./ops.ts";
 import { AxSelect } from "./select.ts";
@@ -53,7 +55,9 @@ const INSTRUCTIONS =
   "low-level tools (ax_tree, ax_find, ax_click, ax_type, ax_act, ...) only when ax_do cannot " +
   "express the intent. Actions change real device state; ask the user before destructive or " +
   "irreversible steps (purchases, deletion, sending messages). ax_off is the stop switch: it " +
-  "closes the bridge and turns the accessibility service off.";
+  "closes the bridge and turns the accessibility service off. ax_lock blocks user input with a " +
+  "full-screen overlay: use it only when the user asked to block input, and always unlock " +
+  "(on=false) when the run ends.";
 
 const KEY_NAMES: KeyName[] = [
   "back",
@@ -420,6 +424,17 @@ const DO_SCHEMA = objectSchema(
   ["ok", "steps", "warnings"],
 );
 
+const LOCK_SCHEMA = {
+  type: "object",
+  properties: {
+    locked: BOOLEAN,
+    overlay: { anyOf: [{ type: "string", enum: ["accessibility", "application"] }, { type: "null" }] },
+    expiresAt: INTEGER,
+  },
+  required: ["locked", "overlay"],
+  additionalProperties: false,
+} as const;
+
 const TOOLS: ToolDef[] = [
   {
     name: "ax_screen",
@@ -525,6 +540,7 @@ const TOOLS: ToolDef[] = [
         maxActions: INTEGER,
         timeoutMs: INTEGER,
         keep: BOOLEAN,
+        lock: BOOLEAN,
       }),
     outputSchema: DO_SCHEMA,
     annotations: annotations(false, true, false, true),
@@ -693,6 +709,21 @@ const TOOLS: ToolDef[] = [
     annotations: annotations(false, true, true, false),
   },
   {
+    name: "ax_lock",
+    title: "Lock input",
+    description:
+      "Block user touches with a full-screen overlay and switch the ongoing notification to " +
+      "locked. Use it only when the user asked to block input; always unlock when the run ends. " +
+      "The overlay auto-expires, has an Unlock button, and the notification carries an Unlock " +
+      "action; hardware Back/Home still work.",
+    inputSchema: objectSchema(
+      { on: BOOLEAN, message: STRING, timeoutMs: INTEGER },
+      ["on"],
+    ),
+    outputSchema: LOCK_SCHEMA,
+    annotations: annotations(false, true, true, false),
+  },
+  {
     name: "ax_idle",
     title: "Wait for idle",
     description:
@@ -838,17 +869,21 @@ async function callTool(
       if (goal !== undefined && goal.trim() === "") {
         throw new OpError("bad_request", "goal must not be empty");
       }
+      const dryRun = boolArg(args, "dryRun") === true;
+      const run = (): Promise<DoResult> => runDo(client, {
+        ...(goal === undefined ? {} : { goal }),
+        ...(steps === undefined ? {} : { steps }),
+        dryRun,
+        maxScroll: intArg(args, "maxScroll"),
+        maxActions: intArg(args, "maxActions"),
+        timeoutMs: timeoutArg(args, "timeoutMs"),
+        keep: boolArg(args, "keep") === true,
+      });
       let result: DoResult;
       try {
-        result = await runDo(client, {
-          ...(goal === undefined ? {} : { goal }),
-          ...(steps === undefined ? {} : { steps }),
-          dryRun: boolArg(args, "dryRun") === true,
-          maxScroll: intArg(args, "maxScroll"),
-          maxActions: intArg(args, "maxActions"),
-          timeoutMs: timeoutArg(args, "timeoutMs"),
-          keep: boolArg(args, "keep") === true,
-        });
+        result = boolArg(args, "lock") === true && !dryRun
+          ? await withLock(client, { signals: false }, run)
+          : await run();
       } catch (err) {
         if (err instanceof UsageError) throw new OpError("bad_request", err.message);
         throw err;
@@ -1067,6 +1102,20 @@ async function callTool(
         }
       }
       return outcome({ off: true });
+    }
+    case "ax_lock": {
+      const on = boolArg(args, "on");
+      if (on === undefined) throw new OpError("bad_request", "on is required");
+      const timeoutMs = boundedArg(args, "timeoutMs", 600_000);
+      if (timeoutMs !== undefined && timeoutMs < 1) {
+        throw new OpError("bad_request", "timeoutMs must be in 1..600000");
+      }
+      const state = await inputLock(client, {
+        on,
+        ...(strArg(args, "message") === undefined ? {} : { message: strArg(args, "message") }),
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      });
+      return outcome(state);
     }
     case "ax_idle": {
       const timeoutMs = timeoutArg(args, "timeoutMs") ?? 2000;

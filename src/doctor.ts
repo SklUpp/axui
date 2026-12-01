@@ -45,12 +45,12 @@ export async function runDoctor(client: BridgeClient, cfg: Config, io: DoctorIo 
   try {
     const health = await client.health();
     io.line(`ok   server  ${client.url} (version ${health.version})`);
-    if (!versionAtLeast(typeof health.version === "string" ? health.version : "", 0, 2)) {
+    if (!versionAtLeast(typeof health.version === "string" ? health.version : "", 0, 3)) {
       failures++;
       io.line(
-        `FAIL version ${health.version || "unknown"} < 0.2.0; missing protocol v3 ops: idle, act, windows`,
+        `FAIL version ${health.version || "unknown"} < 0.3.0; missing protocol v3 ops (idle, act, windows) or the input lock`,
       );
-      io.line("     hint  install the current axbridge APK (protocol v3)");
+      io.line("     hint  install the current axbridge APK (protocol v3.2)");
     }
     if (health.overlay === false) {
       io.line("warn overlay not granted; background launches may time out (MainActivity \"Allow launching apps\")");

@@ -249,4 +249,68 @@ describe("ax do", () => {
     expect(result.code).toBe(2);
     expect(`${result.stdout}${result.stderr}`).toContain("unsupported goal segment");
   });
+
+  test("--lock unlocks after a successful run", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["do", "open com.example.app; type bob into username", "--lock", "--lock-message", "e2e", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("lock: input locked");
+    expect(result.stderr).toContain("lock: input unlocked");
+    expect(fake.state.lock).toBeNull();
+    expect(fake.state.fields.username).toBe("bob");
+  });
+
+  test("--lock unlocks after a forced failure", async () => {
+    const fake = await bridge();
+    const result = await runCli(["do", "click Missing", "--lock", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("lock: input locked");
+    expect(result.stderr).toContain("lock: input unlocked");
+    expect(fake.state.lock).toBeNull();
+  });
+
+  test("--lock scrolls to find through the node and unlocks", async () => {
+    const fake = await bridge();
+    const result = await runCli(["do", "click Hidden action", "--lock", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(fake.state.screen).toBe("welcome");
+    expect(fake.state.swipes).toBeGreaterThan(0);
+    expect(fake.state.lock).toBeNull();
+    const warnings = [
+      ...list(doc.warnings ?? []),
+      ...list(doc.steps).map((step) => String(list(obj(step).warnings ?? []).join(" "))),
+    ].join(" ");
+    expect(warnings).toContain("node-scrolled");
+  });
+
+  test("explicit swipe fails fast while locked", async () => {
+    const fake = await bridge();
+    const result = await runCli(["do", "swipe up", "--lock", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(list(doc.errors ?? []).join(" ")).toContain("gestures are unavailable while input is locked");
+    expect(fake.state.swipes).toBe(0);
+    expect(fake.state.lock).toBeNull();
+  });
+
+  test("scroll goal uses the node while locked", async () => {
+    const fake = await bridge();
+    const result = await runCli(["do", "scroll down", "--lock", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.swipes).toBeGreaterThan(0);
+    expect(fake.state.lock).toBeNull();
+  });
+
+  test("--dry-run never locks", async () => {
+    const fake = await bridge();
+    const result = await runCli(["do", "click Login", "--dry-run", "--lock", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("lock: skipped during --dry-run");
+    expect(fake.state.lock).toBeNull();
+  });
 });

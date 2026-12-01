@@ -64,6 +64,33 @@ well.
 on one line and `ax doctor` warns when either is off. Neither is a hard failure — tapping
 and typing work without them — but `launch` reliability depends on both.
 
+### Input lock (blocking user touches)
+
+`ax lock on` paints a full-screen, dark overlay over the current app and switches the
+ongoing notification to "Input locked — automation running" with an **Unlock** action.
+The overlay prefers the accessibility-overlay window type (no extra permission) and falls
+back to the `SYSTEM_ALERT_WINDOW` application overlay; if neither is accepted the op fails
+with `unsupported`. `ax do --lock` and `ax flow run --lock` wrap a run the same way and
+unlock in a `finally` (including errors and SIGINT/SIGTERM).
+
+- **Emergency unlock paths:** the overlay's **Unlock** button, the notification's
+  **Unlock** action, `ax lock off` from Termux, or hardware Back/Home (the overlay is not
+  focusable and does not grab the system keys). The overlay also auto-expires after
+  `--timeout` (default 5 minutes, max 10 minutes); repeating `lock on` refreshes it. The
+  overlay disappears when the service stops or unbinds.
+- **What still works while locked:** accessibility node actions — `ax act --click`,
+  `setText`, node `scroll` (including `ax do`'s scroll-to-find, which now uses node
+  scroll and only falls back to a swipe when unlocked), and flows that click/type nodes.
+  A locked node click whose `ACTION_CLICK` fails retries the nearest clickable ancestor.
+- **What fails while locked:** `ax swipe`, `ax gesture`, `ax click --xy`, and any click
+  that would fall back to coordinates — the bridge returns `code:"locked"` with
+  "gestures are unavailable while input is locked" or "coordinate clicks are unavailable
+  while input is locked". `ax do`'s explicit `swipe`/`swipe up|down` goal fails fast with
+  the same message; `scroll up|down` goals use node scroll instead. Flow `swipe` steps
+  fail with the same clear error.
+- Locking is a convenience against accidental taps, not a security boundary: a user can
+  always disable the accessibility service from system settings.
+
 ## 3. Pair and verify
 
 ```sh
@@ -96,7 +123,8 @@ keys/text used below.
 | 12 | `ax apps` | launchable packages with labels |
 | 13 | `ax run script.js` | script's `await text(...).click()` acts on the device |
 | 14 | `ax flow run flow.json --json` | one JSON line per step, all `ok:true` |
-| 15 | `ax shell` → `tree`, `find`, `click <n>` | REPL drives the device |
+| 15 | `ax lock on --timeout 30000` | full-screen overlay, `lock` status reports `locked:true`; `lock off` removes it |
+| 16 | `ax shell` → `tree`, `find`, `click <n>` | REPL drives the device |
 
 A ready-made script/flow pair:
 

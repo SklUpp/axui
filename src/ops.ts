@@ -15,6 +15,8 @@ import type {
   Expect,
   IdleResult,
   KeyName,
+  LockArgs,
+  LockState,
   ScrollDirection,
   Selector,
   TreeArgs,
@@ -50,10 +52,123 @@ export async function disableBridge(client: BridgeClient): Promise<void> {
   checkV3Result(res, "disable");
 }
 
+export interface LockOptions {
+  /** Omitted asks the bridge for the current state without changing it. */
+  on?: boolean;
+  message?: string;
+  timeoutMs?: number;
+}
+
+function lockStateFromValue(value: unknown): LockState {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new OpError("bad_response", "lock op returned no value");
+  }
+  const rec = value as Record<string, unknown>;
+  if (typeof rec.locked !== "boolean") {
+    throw new OpError("bad_response", "lock op returned no locked flag");
+  }
+  const overlay = rec.overlay;
+  if (overlay !== null && overlay !== "accessibility" && overlay !== "application") {
+    throw new OpError("bad_response", "lock op returned an unknown overlay type");
+  }
+  const state: LockState = { locked: rec.locked, overlay };
+  if (typeof rec.expiresAt === "number" && Number.isFinite(rec.expiresAt)) {
+    state.expiresAt = rec.expiresAt;
+  } else if (rec.locked) {
+    throw new OpError("bad_response", "locked input has no expiry");
+  }
+  if (rec.locked && state.overlay === null) {
+    throw new OpError("bad_response", "locked input has no overlay type");
+  }
+  return state;
+}
+
+/** Locks or unlocks input, or reports the current state when `on` is omitted. */
+export async function inputLock(client: BridgeClient, opts: LockOptions = {}): Promise<LockState> {
+  const args: LockArgs = {};
+  if (opts.on !== undefined) args.on = opts.on;
+  if (opts.message !== undefined) args.message = opts.message;
+  if (opts.timeoutMs !== undefined) {
+    if (!Number.isInteger(opts.timeoutMs) || opts.timeoutMs < 1 || opts.timeoutMs > 600_000) {
+      throw new OpError("bad_request", "timeoutMs must be an integer in 1..600000");
+    }
+    args.timeoutMs = opts.timeoutMs;
+  }
+  const res = await client.call("lock", args, 10000);
+  checkV3Result(res, "lock");
+  return lockStateFromValue(res.value);
+}
+
+export interface LockedRunOptions {
+  message?: string;
+  timeoutMs?: number;
+  /** Unlock handler on SIGINT/SIGTERM before the process exits. */
+  signals?: boolean;
+  onLocked?: (state: LockState) => void;
+  onUnlocked?: () => void;
+  onUnlockError?: (err: unknown) => void;
+}
+
+/**
+ * Locks input, runs `fn`, and always unlocks afterwards. When `signals` is set,
+ * SIGINT/SIGTERM unlock before exiting so the overlay cannot trap the user.
+ */
+export async function withLock<T>(
+  client: BridgeClient,
+  opts: LockedRunOptions,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const signals = opts.signals === true;
+  const onSignal = (signal: "SIGINT" | "SIGTERM"): void => {
+    void (async () => {
+      try {
+        await inputLock(client, { on: false });
+      } catch {
+        // The overlay also expires on its own if the bridge cannot answer.
+      } finally {
+        process.exit(signal === "SIGINT" ? 130 : 143);
+      }
+    })();
+  };
+  const onInt = (): void => onSignal("SIGINT");
+  const onTerm = (): void => onSignal("SIGTERM");
+  if (signals) {
+    process.on("SIGINT", onInt);
+    process.on("SIGTERM", onTerm);
+  }
+  try {
+    const state = await inputLock(client, {
+      on: true,
+      ...(opts.message === undefined ? {} : { message: opts.message }),
+      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+    });
+    try {
+      opts.onLocked?.(state);
+      return await fn();
+    } finally {
+      try {
+        await inputLock(client, { on: false });
+        opts.onUnlocked?.();
+      } catch (err) {
+        opts.onUnlockError?.(err);
+      }
+    }
+  } finally {
+    if (signals) {
+      process.off("SIGINT", onInt);
+      process.off("SIGTERM", onTerm);
+    }
+  }
+}
+
 /** Maps an old bridge's "unknown op" reply to an actionable unsupported error. */
 function checkV3Result(res: { ok: boolean; code?: string; error?: string }, op: string): void {
   if (!res.ok && res.code === "bad_request" && (res.error ?? "").toLowerCase().includes("unknown op")) {
-    throw new OpError("unsupported", `${op} needs axbridge >= 0.2.0 (protocol v3); reinstall the APK`);
+    const lock = op === "lock";
+    throw new OpError(
+      "unsupported",
+      `${op} needs axbridge >= ${lock ? "0.3.0 (input lock)" : "0.2.0 (protocol v3)"}; reinstall the APK`,
+    );
   }
   checkResult(res);
 }

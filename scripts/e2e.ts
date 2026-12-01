@@ -155,7 +155,26 @@ check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.
 
 const schema = await cli(["schema"]);
 const schemaDoc = json<{ commands: unknown[] }>(schema.out);
-check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 33, `code=${schema.code}`);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 34, `code=${schema.code}`);
+
+const lockOn = await cli(["lock", "on", "--message", "e2e", "--timeout", "60000", "--json"]);
+const lockOnDoc = json<{ locked: boolean; overlay: string | null; expiresAt?: number }>(lockOn.out);
+check(
+  "lock on",
+  lockOn.code === 0 &&
+    lockOnDoc?.locked === true &&
+    lockOnDoc?.overlay === "accessibility" &&
+    typeof lockOnDoc?.expiresAt === "number",
+  `code=${lockOn.code}`,
+);
+const lockStatus = await cli(["lock", "--json"]);
+check("lock status", lockStatus.code === 0 && json<{ locked: boolean }>(lockStatus.out)?.locked === true, `code=${lockStatus.code}`);
+const lockOff = await cli(["lock", "off", "--json"]);
+check(
+  "lock off",
+  lockOff.code === 0 && json<{ locked: boolean; overlay: string | null }>(lockOff.out)?.locked === false,
+  `code=${lockOff.code}`,
+);
 
 const current = await cli(["current", "--json"]);
 const currentDoc = json<{ pkg: string; activity: string }>(current.out);

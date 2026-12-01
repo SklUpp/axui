@@ -10,7 +10,9 @@ import {
   checkResult,
   clickSelector,
   dumpTree,
+  inputLock,
   launchApp,
+  scroll,
   swipe,
   typeText,
   waitForSelector,
@@ -409,7 +411,7 @@ async function locate(
   client: BridgeClient,
   query: string,
   action: "click" | "long" | "type" | "wait",
-  opts: { maxScroll: number; deadline: number; scrollAction: () => void },
+  opts: { maxScroll: number; deadline: number; scrollAction: () => void; locked: boolean },
 ): Promise<Located> {
   const warnings: string[] = [];
   let scrolls = 0;
@@ -450,9 +452,33 @@ async function locate(
       );
     }
     if (Date.now() >= opts.deadline) throw new DoAbort(4, `timeout while searching for ${JSON.stringify(query)}`);
-    const points = swipePoints(scrollable.bounds, "up");
     const before = snapshot(tree);
     opts.scrollAction();
+    let nodeScrolled = false;
+    try {
+      await scroll(client, scrollable, "forward");
+      nodeScrolled = true;
+    } catch (err) {
+      if (!(err instanceof OpError)) throw err;
+      if (opts.locked) {
+        throw new DoAbort(1, `node scroll failed while input is locked: ${err.message}`);
+      }
+    }
+    if (nodeScrolled) {
+      scrolls++;
+      tree = await dumpTree(client);
+      if (treeChanged(before, snapshot(tree))) {
+        warnings.push(`node-scrolled ${scrolls} time(s) to find ${JSON.stringify(query)}`);
+        continue;
+      }
+      if (opts.locked) {
+        throw new DoAbort(1, `node scroll did not change the screen while input is locked`);
+      }
+    }
+    if (opts.locked) {
+      throw new DoAbort(1, "gestures are unavailable while input is locked; no node scroll changed the screen");
+    }
+    const points = swipePoints(scrollable.bounds, "up");
     await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
     scrolls++;
     tree = await dumpTree(client);
@@ -648,6 +674,15 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       return makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
     }
 
+    // One status read drives scroll strategy and fail-fast swipe errors; an
+    // older bridge without the lock op is treated as unlocked.
+    let locked = false;
+    try {
+      locked = (await inputLock(client)).locked;
+    } catch {
+      locked = false;
+    }
+
     for (const [index, segment] of segments.entries()) {
       if (Date.now() >= deadline) throw new DoAbort(4, `timeout before segment ${index + 1}`);
       const started = Date.now();
@@ -674,6 +709,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             maxScroll,
             deadline,
             scrollAction,
+            locked,
           });
           stepWarnings.push(...located.warnings);
           const primary = located.attempts[0];
@@ -732,7 +768,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (query === undefined) {
             selectors = [[]];
           } else {
-            const located = await locate(client, query, "type", { maxScroll, deadline, scrollAction });
+            const located = await locate(client, query, "type", { maxScroll, deadline, scrollAction, locked });
             stepWarnings.push(...located.warnings);
             const primary = located.attempts[0];
             if (!primary) throw new DoAbort(1, `not found: ${JSON.stringify(query)}`);
@@ -820,8 +856,38 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         }
         case "swipe": {
           if (!segment.direction) throw new UsageError(`segment ${index + 1}: swipe needs a direction`);
+          const scrollGoal = segment.target?.startsWith("scroll ") === true;
+          if (locked && !scrollGoal) {
+            throw new DoAbort(1, "gestures are unavailable while input is locked");
+          }
           countAction();
           const tree = await dumpTree(client);
+          if (locked) {
+            const scrollable = findScrollable(tree.root);
+            if (!scrollable) throw new DoAbort(1, "no scrollable container");
+            const forward = segment.direction === "up";
+            const before = snapshot(tree);
+            try {
+              await scroll(client, scrollable, forward ? "forward" : "backward");
+            } catch (err) {
+              if (err instanceof OpError) {
+                throw new DoAbort(1, `node scroll failed while input is locked: ${err.message}`);
+              }
+              throw err;
+            }
+            const verified = treeChanged(before, snapshot(await dumpTree(client)));
+            flowSteps.push({ log: `node scroll ${forward ? "forward" : "backward"}` });
+            steps.push({
+              action: "swipe",
+              target,
+              ok: verified,
+              ms: Date.now() - started,
+              verified,
+              warnings: stepWarnings,
+            });
+            if (!verified) throw new DoAbort(1, `unverified: node scroll ${segment.target ?? ""} did not change the screen`);
+            break;
+          }
           const points = swipePoints(scrollBounds(tree), segment.direction);
           const before = snapshot(tree);
           await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);

@@ -34,6 +34,7 @@ import {
   findBySid,
   gesture,
   idle,
+  inputLock,
   launchApp,
   pressKey,
   screenshot,
@@ -43,11 +44,12 @@ import {
   typeText,
   waitForSelector,
   windows,
+  withLock,
   type ClickedResult,
 } from "./ops.ts";
 import { diffTrees, nodeLabel, renderFlat, renderTree } from "./render.ts";
 import { analyzeScreen, renderAnalyze } from "./analyze.ts";
-import { doPublic, runDo, summarizeDo } from "./do.ts";
+import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
 import { SCHEMA } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
 import { AxSelect, parseSelectorInput, type SelectorEntry } from "./select.ts";
@@ -64,6 +66,7 @@ import type {
   Flow,
   FlowStep,
   KeyName,
+  LockState,
   ScrollDirection,
   Selector,
   TreeInfo,
@@ -77,13 +80,14 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax doctor                                check app server, token, service state
   ax status                                /health summary
   ax off [--json]                          stop the bridge and disable the accessibility service
+  ax lock [on|off] [--message S] [--timeout 60000] [--json]  block/report/unlock user input
   ax apps [--json]                         launchable packages
   ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
   ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
   ax find [selector flags] [--all] [--brief] [--json]
   ax screen [--json] [--all] [--max N]     compact map of interactive nodes
   ax analyze [--query WORD] [--depth N] [--all] [--json]  whole-tree search and selector advice
-  ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
+  ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
   ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]
   ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000] [--json]
@@ -101,7 +105,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax shot [-o file.png] [--json]
   ax watch [--interval 400] [--json] [--count N]
   ax run <file.js> [-- args...]
-  ax flow run <flow.json> [--json] [--var k=v ...]
+  ax flow run <flow.json> [--lock] [--json] [--var k=v ...]
   ax scaffold [-o flow.json] [--force] [--json]
   ax shell
   ax schema                                machine-readable command catalog (JSON)
@@ -276,6 +280,61 @@ async function cmdOff(rest: string[]): Promise<number> {
   if (json) out(JSON.stringify({ ok: false, off: false, ...(pkg ? { pkg } : {}), ms }) + "\n");
   else log("bridge still reachable after 3s");
   return 1;
+}
+
+function describeLock(state: LockState): string {
+  if (!state.locked) return "input not locked";
+  const seconds = state.expiresAt === undefined
+    ? "?"
+    : String(Math.max(0, Math.round((state.expiresAt - Date.now()) / 1000)));
+  return `input locked (${state.overlay ?? "overlay"} overlay), auto-unlocks in ${seconds}s`;
+}
+
+/** stderr note used by `do/flow --lock`; also reports an unlock failure. */
+function lockNotes(): {
+  onLocked: (state: LockState) => void;
+  onUnlocked: () => void;
+  onUnlockError: (err: unknown) => void;
+} {
+  return {
+    onLocked: (state) => log(`lock: ${describeLock(state)}`),
+    onUnlocked: () => log("lock: input unlocked"),
+    onUnlockError: (err) => log(`lock: unlock failed: ${err instanceof Error ? err.message : String(err)}`),
+  };
+}
+
+async function cmdLock(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest, { ...VALUE_FLAGS, message: true });
+  assertFlags(parsed.flags, ["message", "timeout", "json"]);
+  if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
+  const action = parsed.positionals[0];
+  let on: boolean | undefined;
+  if (action === undefined) {
+    on = undefined;
+  } else if (action === "on") {
+    on = true;
+  } else if (action === "off") {
+    on = false;
+  } else {
+    throw new UsageError(`lock expects on or off, got ${JSON.stringify(action)}`);
+  }
+  const message = flagValue(parsed.flags, "message");
+  if (message !== undefined && on !== true) throw new UsageError("--message only applies to `lock on`");
+  const timeoutMs = intFlag(parsed.flags, "timeout");
+  if (timeoutMs !== undefined && (timeoutMs < 1 || timeoutMs > 600_000)) {
+    throw new UsageError("--timeout must be in 1..600000");
+  }
+  const state = await inputLock(clientFromEnv(), {
+    ...(on === undefined ? {} : { on }),
+    ...(message === undefined ? {} : { message }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
+  });
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify(state) + "\n");
+  } else {
+    log(describeLock(state));
+  }
+  return 0;
 }
 
 async function cmdApps(rest: string[]): Promise<number> {
@@ -1179,7 +1238,7 @@ async function cmdRun(rest: string[]): Promise<number> {
 
 async function cmdFlow(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var"]);
+  assertFlags(parsed.flags, ["json", "var", "lock"]);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
   const file = positionals[0];
   if (!file) throw new UsageError("flow needs a flow file");
@@ -1197,7 +1256,12 @@ async function cmdFlow(rest: string[]): Promise<number> {
     throw moduleError("ax flow", err);
   }
   if (typeof mod.runFlow !== "function") throw new OpError("unsupported", "flow.ts does not export runFlow");
-  const code = await mod.runFlow(clientFromEnv(), file, { json: hasFlag(parsed.flags, "json"), vars });
+  const client = clientFromEnv();
+  const opts: FlowOptions = { json: hasFlag(parsed.flags, "json"), vars };
+  const run = (): Promise<number> => mod.runFlow(client, file, opts);
+  const code = hasFlag(parsed.flags, "lock")
+    ? await withLock(client, { ...lockNotes(), signals: true }, run)
+    : await run();
   return Number.isInteger(code) ? code : 0;
 }
 
@@ -1280,8 +1344,8 @@ async function cmdAnalyze(rest: string[]): Promise<number> {
 }
 
 async function cmdDo(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["dry-run", "json", "keep", "timeout", "max-scroll", "max-actions"]);
+  const parsed = splitArgv(rest, { ...VALUE_FLAGS, "lock-message": true });
+  assertFlags(parsed.flags, ["dry-run", "json", "keep", "timeout", "max-scroll", "max-actions", "lock", "lock-message"]);
   const goal = parsed.positionals.join(" ").trim();
   if (goal === "") throw new UsageError('do needs a goal, e.g. ax do "open Settings; click Wi-Fi"');
   const timeoutMs = intFlag(parsed.flags, "timeout", 30000) ?? 30000;
@@ -1290,14 +1354,23 @@ async function cmdDo(rest: string[]): Promise<number> {
   if (maxScroll < 0) throw new UsageError("--max-scroll must be non-negative");
   const maxActions = intFlag(parsed.flags, "max-actions", 25) ?? 25;
   if (maxActions < 0) throw new UsageError("--max-actions must be non-negative");
-  const result = await runDo(clientFromEnv(), {
+  const lock = hasFlag(parsed.flags, "lock");
+  const lockMessage = flagValue(parsed.flags, "lock-message");
+  if (lockMessage !== undefined && !lock) throw new UsageError("--lock-message requires --lock");
+  const dryRun = hasFlag(parsed.flags, "dry-run");
+  if (lock && dryRun) log("lock: skipped during --dry-run");
+  const client = clientFromEnv();
+  const run = (): Promise<DoResult> => runDo(client, {
     goal,
-    dryRun: hasFlag(parsed.flags, "dry-run"),
+    dryRun,
     timeoutMs,
     maxScroll,
     maxActions,
     keep: hasFlag(parsed.flags, "keep"),
   });
+  const result = lock && !dryRun
+    ? await withLock(client, { ...lockNotes(), ...(lockMessage === undefined ? {} : { message: lockMessage }), signals: true }, run)
+    : await run();
   if (hasFlag(parsed.flags, "json")) {
     out(
       JSON.stringify({
@@ -1362,6 +1435,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdStatus(rest);
     case "off":
       return cmdOff(rest);
+    case "lock":
+      return cmdLock(rest);
     case "apps":
       return cmdApps(rest);
     case "launch":

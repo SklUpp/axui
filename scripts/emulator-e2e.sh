@@ -211,7 +211,7 @@ ax do "open Settings; click Open accessibility settings" --dry-run --json | jq -
 ok "analyze/do"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 33' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 34' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
@@ -273,6 +273,30 @@ jq -e --arg p "$PKG" '.app == $p and (.steps | length) >= 2 and .steps[0].launch
 ax scaffold -o "$WORK/scaffold-file.json" >/dev/null || fail "scaffold -o failed"
 [ -s "$WORK/scaffold-file.json" ] || fail "scaffold file empty"
 ok "scaffold"
+
+echo "== input lock"
+ax lock on --message "e2e" --timeout 60000 --json \
+  | jq -e '.locked == true and (.overlay == "accessibility" or .overlay == "application") and (.expiresAt | type) == "number"' >/dev/null \
+  || fail "lock on"
+ax lock --json | jq -e '.locked == true' >/dev/null || fail "lock status while locked"
+# Accessibility node actions must keep working under the overlay.
+ax act --text "Open accessibility settings" --click --json \
+  | jq -e '.ok == true and .verified == true' >/dev/null \
+  || { ax lock off >/dev/null 2>&1 || true; fail "node action failed while locked"; }
+if ax swipe 540 1800 540 600 --json >"$WORK/locked-swipe.json" 2>"$WORK/locked-swipe.err"; then
+  ax lock off >/dev/null 2>&1 || true
+  fail "swipe was accepted while locked"
+fi
+jq -e '.code == "locked"' "$WORK/locked-swipe.json" >/dev/null \
+  || { ax lock off >/dev/null 2>&1 || true; fail "locked swipe error: $(cat "$WORK/locked-swipe.json")"; }
+grep -q "gestures are unavailable while input is locked" "$WORK/locked-swipe.err" \
+  || { ax lock off >/dev/null 2>&1 || true; fail "locked swipe message: $(cat "$WORK/locked-swipe.err")"; }
+ax launch "$PKG" >/dev/null || { ax lock off >/dev/null 2>&1 || true; fail "launch failed while locked"; }
+ax wait --json --text "Open accessibility settings" --timeout 5000 | jq -e '.found == true' >/dev/null \
+  || { ax lock off >/dev/null 2>&1 || true; fail "screen did not return while locked"; }
+ax lock off --json | jq -e '.locked == false and .overlay == null' >/dev/null || fail "lock off"
+ax lock --json | jq -e '.locked == false' >/dev/null || fail "lock status after unlock"
+ok "lock"
 
 echo "== unauthorized token is rejected"
 if AX_TOKEN=bad ax status >/dev/null 2>&1; then fail "bad token was accepted"; fi

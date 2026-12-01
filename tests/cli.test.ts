@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
@@ -591,6 +591,154 @@ describe("ax CLI", () => {
     const fake = await bridge();
     const result = await runCli(["off", "extra"], envFor(fake));
     expect(result.code).toBe(2);
+  });
+
+  test("lock on/status/off round trips through one JSON document each", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+
+    const idle = await runCli(["lock", "--json"], env);
+    expect(idle.code).toBe(0);
+    expect(idle.stderr).toBe("");
+    expect(JSON.parse(idle.stdout)).toEqual({ locked: false, overlay: null });
+
+    const on = await runCli(["lock", "on", "--message", "working", "--timeout", "60000", "--json"], env);
+    expect(on.code).toBe(0);
+    expect(on.stderr).toBe("");
+    const onDoc = obj(JSON.parse(on.stdout));
+    expect(onDoc.locked).toBe(true);
+    expect(onDoc.overlay).toBe("accessibility");
+    expect(typeof onDoc.expiresAt).toBe("number");
+    expect(Number(onDoc.expiresAt)).toBeGreaterThan(Date.now());
+    expect(fake.state.lock?.message).toBe("working");
+
+    const status = await runCli(["lock", "--json"], env);
+    expect(status.code).toBe(0);
+    expect(obj(JSON.parse(status.stdout)).locked).toBe(true);
+
+    const human = await runCli(["lock"], env);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toBe("");
+    expect(human.stderr).toContain("input locked");
+
+    const off = await runCli(["lock", "off", "--json"], env);
+    expect(off.code).toBe(0);
+    expect(JSON.parse(off.stdout)).toEqual({ locked: false, overlay: null });
+    expect(fake.state.lock).toBeNull();
+
+    const again = await runCli(["lock", "off", "--json"], env);
+    expect(again.code).toBe(0);
+    expect(JSON.parse(again.stdout)).toEqual({ locked: false, overlay: null });
+  });
+
+  test("lock without a usable overlay exits 1", async () => {
+    const fake = await bridge();
+    fake.state.lockFails = true;
+    const result = await runCli(["lock", "on", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(false);
+    expect(doc.code).toBe("unsupported");
+    expect(fake.state.lock).toBeNull();
+  });
+
+  test("swipe, gesture, and coordinate clicks fail clearly while locked", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const on = await runCli(["lock", "on", "--json"], env);
+    expect(on.code).toBe(0);
+
+    const swipe = await runCli(["swipe", "10", "20", "30", "40", "--json"], env);
+    expect(swipe.code).toBe(1);
+    expect(obj(JSON.parse(swipe.stdout)).code).toBe("locked");
+    expect(swipe.stderr).toContain("gestures are unavailable while input is locked");
+    expect(fake.state.swipes).toBe(0);
+
+    const gesture = await runCli(["gesture", "--path", "10,10;20,20", "--json"], env);
+    expect(gesture.code).toBe(1);
+    expect(obj(JSON.parse(gesture.stdout)).code).toBe("locked");
+    expect(gesture.stderr).toContain("gestures are unavailable while input is locked");
+
+    const click = await runCli(["click", "--xy", "10,20", "--json"], env);
+    expect(click.code).toBe(1);
+    expect(obj(JSON.parse(click.stdout)).code).toBe("locked");
+    expect(click.stderr).toContain("coordinate clicks are unavailable while input is locked");
+  });
+
+  test("act click falls back to a clickable ancestor while locked", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    expect((await runCli(["lock", "on", "--json"], env)).code).toBe(0);
+
+    fake.state.screen = "row";
+    fake.state.actClickFailures = 1;
+    const ancestor = await runCli(["act", "--text", "Wi-Fi", "--click", "--json"], env);
+    expect(ancestor.code).toBe(0);
+    expect(fake.state.lastAction).toBe("click:android.widget.LinearLayout");
+
+    fake.state.screen = "login";
+    fake.state.actClickFailures = 1;
+    const noAncestor = await runCli(["act", "--key", "0.3", "--click", "--json"], env);
+    expect(noAncestor.code).toBe(1);
+    expect(obj(JSON.parse(noAncestor.stdout)).code).toBe("locked");
+    expect(noAncestor.stderr).toContain("coordinate clicks are unavailable while input is locked");
+  });
+
+  test("lock on an old bridge reports the 0.3.0 requirement", async () => {
+    const fake = await bridge(undefined, { legacyOps: true });
+    const result = await runCli(["lock", "on", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    expect(obj(JSON.parse(result.stdout)).code).toBe("unsupported");
+    expect(result.stderr).toContain("needs axbridge >= 0.3.0");
+  });
+
+  test("lock status and unlock still work when locking is unsupported", async () => {
+    const fake = await bridge();
+    fake.state.lockFails = true;
+    const env = envFor(fake);
+    const status = await runCli(["lock", "--json"], env);
+    expect(status.code).toBe(0);
+    expect(JSON.parse(status.stdout)).toEqual({ locked: false, overlay: null });
+    const off = await runCli(["lock", "off", "--json"], env);
+    expect(off.code).toBe(0);
+    expect(JSON.parse(off.stdout)).toEqual({ locked: false, overlay: null });
+  });
+
+  test("flow swipe fails with the locked error", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    expect((await runCli(["lock", "on", "--json"], env)).code).toBe(0);
+    const file = join(String(env.AX_CONFIG_DIR), "locked-swipe-flow.json");
+    writeFileSync(file, JSON.stringify({ steps: [{ swipe: { x1: 10, y1: 20, x2: 30, y2: 40 } }] }));
+    const result = await runCli(["flow", "run", file, "--json"], env);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toContain("gestures are unavailable while input is locked");
+    expect(fake.state.swipes).toBe(0);
+  });
+
+  test("lock rejects bad usage", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    expect((await runCli(["lock", "maybe"], env)).code).toBe(2);
+    expect((await runCli(["lock", "on", "--timeout", "0"], env)).code).toBe(2);
+    expect((await runCli(["lock", "off", "--message", "x"], env)).code).toBe(2);
+  });
+
+  test("flow --lock unlocks after a failing step", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const file = join(String(env.AX_CONFIG_DIR), "lock-flow.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        steps: [{ assert: { sel: [{ text: "Missing" }], exists: true, timeoutMs: 200 } }],
+      }),
+    );
+    const result = await runCli(["flow", "run", file, "--lock", "--json"], env);
+    expect(result.code).toBe(5);
+    expect(result.stderr).toContain("lock: input locked");
+    expect(result.stderr).toContain("lock: input unlocked");
+    expect(fake.state.lock).toBeNull();
   });
 
   test("unknown flag exits 2 with usage", async () => {

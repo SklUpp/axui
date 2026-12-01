@@ -256,8 +256,8 @@ describe("schema", () => {
     expect(doc.version).toBe("0.1.0");
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
-    expect(names).toHaveLength(33);
-    expect(new Set(names).size).toBe(33);
+    expect(names).toHaveLength(34);
+    expect(new Set(names).size).toBe(34);
     expect([...names].sort()).toEqual(
       [
         "act",
@@ -276,6 +276,7 @@ describe("schema", () => {
         "init",
         "key",
         "launch",
+        "lock",
         "mcp",
         "off",
         "pair",
@@ -649,6 +650,14 @@ describe("protocol version gates", () => {
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("missing protocol v3 ops");
     expect(result.stderr).toContain("idle, act, windows");
+  });
+
+  test("lock against an old bridge names the 0.3.0 requirement", async () => {
+    const fake = await bridge({ legacyOps: true });
+    const result = await runCli(["lock", "on", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    expect(jsonDoc(result.stdout).code).toBe("unsupported");
+    expect(result.stderr).toContain("needs axbridge >= 0.3.0");
   });
 
   test("idle against a pre-v3 bridge reports unsupported", async () => {
