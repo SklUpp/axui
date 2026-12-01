@@ -19,7 +19,7 @@ export const TOKEN = "0123456789abcdef";
 
 export interface FakeState {
   pkg: string;
-  screen: "login" | "welcome" | "settings" | "generic" | "dupes" | "row";
+  screen: "login" | "welcome" | "settings" | "generic" | "dupes" | "row" | "headerrow";
   fields: Record<string, string>;
   focusedKey: string;
   toast: string | null;
@@ -204,6 +204,17 @@ function dupesScreen(): UiNode {
   ]);
 }
 
+function headerRowScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.LinearLayout", id: "wifi-header", clickable: true, bounds: [0, 100, 1080, 220] }, [
+      node({ cls: "android.widget.TextView", text: "Wi-Fi", bounds: [40, 120, 400, 200] }),
+    ]),
+    node({ cls: "android.widget.LinearLayout", id: "wifi-row", clickable: true, bounds: [0, 300, 1080, 700] }, [
+      node({ cls: "android.widget.TextView", text: "Wi-Fi", bounds: [40, 340, 500, 500] }),
+    ]),
+  ]);
+}
+
 function rowScreen(state: FakeState): UiNode {
   return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
     node({ cls: "android.widget.LinearLayout", clickable: true, bounds: [100, 400, 980, 560] }, [
@@ -303,7 +314,9 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
             ? dupesScreen()
             : state.screen === "row"
               ? rowScreen(state)
-              : genericScreen(state.pkg);
+              : state.screen === "headerrow"
+                ? headerRowScreen()
+                : genericScreen(state.pkg);
   indexNode(root, state.pkg, "0", 0);
   const mark = (n: UiNode): void => {
     n.sid = nodeSid(n);
@@ -485,6 +498,10 @@ function tap(state: FakeState, n: UiNode): void {
     state.renamed = true;
   } else if (n.text === "Feature") {
     state.featureOn = !state.featureOn;
+  } else if (n.id === "wifi-row") {
+    state.screen = "welcome";
+  } else if (n.id === "wifi-header") {
+    state.toast = "header tapped";
   } else if (n.text === "Logout") {
     state.screen = "login";
     state.fields = { username: "", password: "" };
@@ -624,7 +641,15 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
           value: { clicked: { key: found.key, text: found.text, bounds: found.bounds, byCoord: false }, ms: 1 },
         };
       }
+      const beforeScreen = state.screen;
       tap(state, found);
+      if (state.uiDelayMs > 0 && state.screen !== beforeScreen) {
+        const nextScreen = state.screen;
+        state.screen = beforeScreen;
+        setTimeout(() => {
+          state.screen = nextScreen;
+        }, state.uiDelayMs);
+      }
       if (long) state.lastAction = `long:${found.text}`;
       return {
         ok: true,
@@ -924,13 +949,20 @@ export interface FakeBridge {
 
 /** Starts an HTTP server that behaves like the axbridge app. */
 export function startFakeBridge(
-  opts: { token?: string; malformedClick?: boolean; version?: string; legacyOps?: boolean; emptyHash?: boolean } = {},
+  opts: {
+    token?: string;
+    malformedClick?: boolean;
+    version?: string;
+    legacyOps?: boolean;
+    emptyHash?: boolean;
+    uiDelayMs?: number;
+  } = {},
 ): FakeBridge {
   const token = opts.token ?? TOKEN;
   const malformedClick = opts.malformedClick === true;
   const version = opts.version ?? "0.3.0";
   const legacyOps = opts.legacyOps === true;
-  const state = createFakeState({ emptyHash: opts.emptyHash === true });
+  const state = createFakeState({ emptyHash: opts.emptyHash === true, uiDelayMs: opts.uiDelayMs ?? 0 });
   const events: Event[] = [];
   const waiters = new Set<() => void>();
   let nextId = 1;

@@ -346,8 +346,9 @@ in the current tree, and falls back to `boundsInside` with a warning. Every acti
 click/long need a screen change (hash, or package plus target presence/absence when the bridge has no
 hash); type needs the exact field text, with masked-length or empty-to-non-empty fallbacks recorded
 as warnings; swipe needs a screen change (hash, or package/sid/text/checked comparison when the hash
-is empty). A unique alternate selector is retried once; without one, only the primary selector is
-attempted. Limits are `--max-actions` (default 25),
+is empty). Click/swipe/scroll verification polls the settled tree every ~175 ms for up to 1.5 s, so
+fragment transitions are not mistaken for failures. A unique alternate selector is retried once;
+without one, only the primary selector is attempted. Limits are `--max-actions` (default 25),
 `--max-scroll` (5), and `--timeout` (30000 ms). It never invents click coordinates, never types
 unless the goal says so, and never presses back/home. It will change device settings when the goal
 explicitly asks.

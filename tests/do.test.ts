@@ -48,7 +48,7 @@ async function runCli(args: string[], env: Record<string, string | undefined>): 
 
 const bridges: FakeBridge[] = [];
 
-async function bridge(opts: { emptyHash?: boolean } = {}): Promise<FakeBridge> {
+async function bridge(opts: { emptyHash?: boolean; uiDelayMs?: number } = {}): Promise<FakeBridge> {
   const fake = startFakeBridge(opts);
   bridges.push(fake);
   const deadline = Date.now() + 2000;
@@ -217,6 +217,38 @@ describe("ax do", () => {
       expect(result.code).toBe(2);
       expect(`${result.stdout}${result.stderr}`).toContain("type needs");
     }
+  });
+
+  test("waits for a delayed fragment transition after a click", async () => {
+    const fake = await bridge({ uiDelayMs: 300 });
+    const result = await runCli(
+      ["do", "open com.example.app; type bob into username; click Login", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const steps = list(doc.steps).map(obj);
+    const click = steps[steps.length - 1];
+    expect(click?.verified).toBe(true);
+    const clickSteps = list(obj(doc.flow).steps).map(obj).filter((step) => step.click !== undefined);
+    expect(clickSteps).toHaveLength(1);
+  });
+
+  test("prefers the larger clickable row over a header with the same label", async () => {
+    const fake = await bridge();
+    fake.state.screen = "headerrow";
+    const result = await runCli(["do", "click Wi-Fi", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const steps = list(doc.steps).map(obj);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]?.selector).toEqual([{ id: "wifi-row" }]);
+    const clickSteps = list(obj(doc.flow).steps).map(obj).filter((step) => step.click !== undefined);
+    expect(clickSteps).toHaveLength(1);
+    const warnings = String(list(steps[0]?.warnings).join(" "));
+    expect(warnings).toContain("bounds=");
+    expect(warnings).toContain("sid=");
+    expect(warnings).toContain("wifi-header");
   });
 
   test("quoted targets keep semicolons and quoted text keeps 'into'", async () => {

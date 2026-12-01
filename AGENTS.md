@@ -82,7 +82,8 @@ typing), prefers a selector unique in the current tree, and falls back to `bound
 warning. If a target is absent and a scrollable container exists, it swipes up to `--max-scroll`
 times. Every action is verified (click/long: screen change, with package/target-presence fallback;
 type: exact field text, then masked-length or empty-to-non-empty fallbacks with warnings; swipe:
-hash or package/sid/text/checked change). One unique alternate selector is retried; without one,
+hash or package/sid/text/checked change), polling every ~175 ms for up to 1.5 s so fragment
+transitions are not mistaken for failures. One unique alternate selector is retried; without one,
 only the primary is attempted.
 
 Autonomy is bounded: `--max-actions 25` (default), `--max-scroll 5`, `--timeout 30000`. It never
