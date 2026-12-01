@@ -62,7 +62,7 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 | `ax auto` | Deterministic goal executor (open/click/type/wait/scroll) |
 | `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation |
 | `ax script` | Run a Bun script with the UI API |
-| `ax screenshot` | PNG with `--scale`, JSON geometry |
+| `ax screenshot` | PNG with `--scale` / `--crop x,y,w,h`, JSON geometry |
 | `ax open` / `ax apps` | Launch by package or label; list launchable apps |
 | `ax lock on\|off`, `ax disable` | Block input; stop the bridge remotely |
 | `ax status`, `ax doctor` | Health and diagnostics (`--json`) |
