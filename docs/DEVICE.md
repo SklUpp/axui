@@ -44,6 +44,8 @@ There are three equivalent off switches:
 
 All three remove the foreground notification and close the port; re-enable from
 Settings (or set `enabled_accessibility_services` again over adb) to start the bridge.
+While a HUD run is active, its **Abort** button stops only the client loop; it does not
+disable the bridge.
 
 ### Foreground service and overlay
 
@@ -101,6 +103,26 @@ unlock in a `finally` (including errors and SIGINT/SIGTERM).
   fail with the same clear error.
 - Locking is a convenience against accidental taps, not a security boundary: a user can
   always disable the accessibility service from system settings.
+
+### HUD and Abort (stopping a run without disabling the bridge)
+
+`ax auto --app` and `ax flow run --app` show a small floating bar at the top of the
+screen: `ax: <status>` plus an **Abort** button. It appears after the app launch, follows
+each step (`step i/n: action target`), and is removed when the run ends, fails, is
+aborted, or the service stops. `--hud` also enables it for a run without `--app`;
+`--no-hud` turns it off. `--lock` implies the HUD.
+
+The HUD is separate from the input lock: it occupies only its own wrapped bounds, so taps
+outside it reach the app normally, and it can coexist with the full-screen lock. It is
+never focusable and never becomes the tree root, so selector lookups still target the app.
+
+Tapping **Abort** sets the device abort flag, changes the bar to `ax: aborting…`, and
+removes the input lock so the user is not trapped. The client polls `abort` before every
+step and roughly every 300 ms while the run is active (including waits); on an abort it stops, prints `aborted by user`,
+exits 1 (`code:"aborted"`), removes the HUD, and clears the flag. Unlocking through
+`ax lock off`, the overlay **Unlock** button, or the notification **Unlock** action while
+the HUD is showing also aborts the run and removes the HUD. The bar auto-hides after
+10 minutes (refreshed per step), so a crashed client leaves at most a 10-minute orphan overlay.
 
 ## 3. Pair and verify
 

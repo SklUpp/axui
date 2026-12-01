@@ -164,6 +164,8 @@ export interface OpArgs {
   batch: BatchArgs;
   disable: Record<string, never>;
   lock: LockArgs;
+  hud: HudArgs;
+  abort: AbortArgs;
 }
 
 export interface LockArgs {
@@ -180,6 +182,27 @@ export interface LockState {
   locked: boolean;
   overlay: LockOverlay | null;
   expiresAt?: number;
+}
+
+export interface HudArgs {
+  on: boolean;
+  text?: string;
+  /** 1..600000; the bridge defaults to and caps at 600000. */
+  timeoutMs?: number;
+}
+
+export interface HudState {
+  shown: boolean;
+  expiresAt?: number;
+}
+
+export interface AbortArgs {
+  /** True resets the flag; omitted only reports it. */
+  clear?: boolean;
+}
+
+export interface AbortState {
+  aborted: boolean;
 }
 
 export type BatchOp =

@@ -259,6 +259,7 @@ final class OverlayLock {
         unlock.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View ignored) {
+                service.onOverlayUnlockPressed();
                 removeLocked();
             }
         });

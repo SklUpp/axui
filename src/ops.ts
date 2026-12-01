@@ -173,6 +173,171 @@ function checkV3Result(res: { ok: boolean; code?: string; error?: string }, op: 
   checkResult(res);
 }
 
+const HUD_POLL_MS = 300;
+const HUD_TIMEOUT_MS = 600_000;
+
+export interface HudSessionOptions {
+  /** Also release the input lock when a signal aborts the process. */
+  lock?: boolean;
+  /** Unlock the device and remove the HUD on SIGINT/SIGTERM before exiting. */
+  signals?: boolean;
+}
+
+/**
+ * Lifecycle for the on-device HUD: show it, poll `abort` while a run is active,
+ * and always remove it and clear the abort flag afterwards. All calls are
+ * best-effort so an older bridge never breaks a run.
+ */
+export class HudSession {
+  private timer: number | undefined;
+  private aborted = false;
+  private pollRun: Promise<void> | undefined;
+  private stopped = false;
+  private started = false;
+  private ending: Promise<void> | undefined;
+  private pending: Promise<boolean> | undefined;
+  private readonly onInt: () => void;
+  private readonly onTerm: () => void;
+
+  constructor(
+    private readonly client: BridgeClient,
+    private readonly opts: HudSessionOptions = {},
+  ) {
+    this.onInt = (): void => {
+      void this.onSignal(130);
+    };
+    this.onTerm = (): void => {
+      void this.onSignal(143);
+    };
+    if (opts.signals === true) {
+      process.on("SIGINT", this.onInt);
+      process.on("SIGTERM", this.onTerm);
+    }
+  }
+
+  /** Clears any stale abort, shows the HUD, and starts abort polling. */
+  async start(text: string): Promise<void> {
+    if (this.stopped) return;
+    this.started = true;
+    try {
+      await this.client.call("abort", { clear: true }, 3000);
+    } catch {
+      // Old bridge: the HUD is unavailable too.
+    }
+    await this.update(text);
+    if (this.stopped) return;
+    // Poll even if the first `hud` call timed out: the bridge may have shown
+    // the window, and abort must not depend on that reply succeeding.
+    this.timer = setInterval(() => {
+      void this.poll();
+    }, HUD_POLL_MS);
+  }
+
+  /** Refreshes the HUD text and re-arms its timeout; best-effort. */
+  async update(text: string): Promise<boolean> {
+    if (this.stopped) return false;
+    const call = (async (): Promise<boolean> => {
+      try {
+        const res = await this.client.call("hud", { on: true, text, timeoutMs: HUD_TIMEOUT_MS }, 3000);
+        return res.ok;
+      } catch {
+        return false;
+      }
+    })();
+    this.pending = call;
+    const shown = await call;
+    if (this.pending === call) this.pending = undefined;
+    return shown;
+  }
+
+  /** True once the device reported an abort; safe to read between awaits. */
+  isAborted(): boolean {
+    return this.aborted;
+  }
+
+  /** One abort read for step boundaries, on top of the 300 ms poller. */
+  async check(): Promise<boolean> {
+    await this.poll();
+    return this.aborted;
+  }
+
+  /** Removes the HUD, clears the abort flag, and drops signal handlers. */
+  async end(): Promise<void> {
+    this.ending ??= this.cleanup();
+    await this.ending;
+    this.detachSignals();
+  }
+
+  private detachSignals(): void {
+    process.off("SIGINT", this.onInt);
+    process.off("SIGTERM", this.onTerm);
+  }
+
+  private async cleanup(): Promise<void> {
+    this.stopped = true;
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+    if (this.pending !== undefined) {
+      try {
+        await this.pending;
+      } catch {
+        // The update is already best-effort.
+      }
+    }
+    if (!this.started) return;
+    try {
+      await this.client.call("hud", { on: false }, 3000);
+    } catch {
+      // Bridge went away; the window dies with the service.
+    }
+    try {
+      await this.client.call("abort", { clear: true }, 3000);
+    } catch {
+      // Best-effort: the service also clears the flag on reconnect.
+    }
+  }
+
+  private poll(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.pollRun !== undefined) return this.pollRun;
+    const run = (async (): Promise<void> => {
+      try {
+        const res = await this.client.call("abort", {}, 1500);
+        const value = res.value;
+        if (res.ok && value !== null && typeof value === "object" && !Array.isArray(value)) {
+          const rec = value as Record<string, unknown>;
+          if (rec.aborted === true) {
+            this.aborted = true;
+          }
+        }
+      } catch {
+        // Transient failure: retry on the next tick.
+      }
+    })();
+    this.pollRun = run;
+    void run.then(() => {
+      if (this.pollRun === run) this.pollRun = undefined;
+    });
+    return run;
+  }
+
+  private async onSignal(code: number): Promise<void> {
+    this.ending ??= this.cleanup();
+    await this.ending;
+    if (this.opts.lock === true) {
+      try {
+        await inputLock(this.client, { on: false });
+      } catch {
+        // The overlay also expires on its own.
+      }
+    }
+    this.detachSignals();
+    process.exit(code);
+  }
+}
+
 function expectOf(node: UiNode): Expect {
   return { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
 }
@@ -407,6 +572,8 @@ export interface WaitOptions {
   timeoutMs?: number;
   intervalMs?: number;
   visibleOnly?: boolean;
+  /** Called on each poll; may throw to stop the wait (user abort). */
+  checkAbort?: () => void;
 }
 
 export interface WaitResult {
@@ -426,6 +593,7 @@ export async function waitForSelector(
   const intervalMs = Math.max(0, opts.intervalMs ?? 250);
   const deadline = started + timeoutMs;
   for (;;) {
+    opts.checkAbort?.();
     const tree = await dumpTree(client, { visibleOnly: opts.visibleOnly !== false });
     const entry = AxSelect.first(tree.root, selector);
     const present = entry !== null;

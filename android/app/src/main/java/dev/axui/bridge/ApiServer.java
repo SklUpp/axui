@@ -457,11 +457,10 @@ final class ApiServer {
         JSONObject args = Json.optObj(body, "args");
         final JSONObject finalArgs = args != null ? args : Json.obj();
 
-        if ("lock".equals(op)) {
-            // Answered on the request thread, never queued: OverlayLock marshals
-            // the window work to main and waits for it, so the overlay exists
-            // before this response is written. A queued launch/batch can never
-            // delay the lock (same reasoning as `disable`).
+        if ("lock".equals(op) || "hud".equals(op) || "abort".equals(op)) {
+            // Answered on the request thread, never queued: OverlayLock/Hud
+            // marshal window work to main and wait for it, and abort polling
+            // must not sit behind a long-running op on the shared executor.
             Actions.Result result = actions.execute(op, finalArgs);
             exchange.sendJson(result.status,
                     Actions.toJson(result, System.currentTimeMillis() - started));

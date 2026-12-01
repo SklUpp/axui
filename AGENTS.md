@@ -101,6 +101,15 @@ with `--no-back`). Exit 0 means every segment verified; 1 unverified/not found/a
 exhausted/scope_not_found; 2 usage/unsupported; 3 bridge unreachable; 4 timeout. The audit flow is written
 under the OS temp dir and removed unless `--keep`.
 
+When a run needs a human escape hatch, use the HUD: `ax auto --app` / `ax flow run --app`
+(default with `--lock` too) shows a small `ax: <status>` bar with **Abort**. It occupies only
+its own bounds and never blocks the app. Abort stops the loop, prints `aborted by user`, exits
+1 with `code:"aborted"`, removes the HUD, clears the flag, and unlocks input if the run held
+the lock. The client polls the abort flag before every step and about every 300 ms while the
+run is active, including waits; local waits stop within one poll, while a bridge call already
+in flight (launch, `act` verification) finishes first. `--no-hud` disables the bar. This is the standard interrupt for an unattended run —
+prefer it to killing Termux.
+
 ```
 ## 4. Why blind selector chains fail
 
@@ -198,6 +207,10 @@ Call `ax_inspect` once (optionally with a `query`), then `ax_auto` with a schema
   `lock` is answered off the op queue, so it is installed before the next action; the
   notification's **Lock 1 min**/**Unlock** action and the same buttons on the app screen
   are manual equivalents.
+- For a long unattended run, let the HUD be the interrupt: `ax auto --app` / `ax flow run --app`
+  shows it by default. Tapping **Abort** stops the client loop, exits `1` with
+  `code:"aborted"`, removes the HUD, and releases any input lock. Unlocking through
+  `ax lock off`, the overlay, or the notification while the HUD is visible also aborts the run.
 
 ## 9. Verify your work
 

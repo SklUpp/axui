@@ -40,7 +40,7 @@ final class Actions {
     static final String[] OPS = {
             "ping", "tree", "click", "setText", "swipe", "gesture", "key",
             "launch", "currentApp", "screenshot", "clipboard", "apps",
-            "idle", "act", "windows", "batch", "disable", "lock"
+            "idle", "act", "windows", "batch", "disable", "lock", "hud", "abort"
     };
 
     private static final long DEFAULT_CMD_TIMEOUT_MS = 10000L;
@@ -186,6 +186,12 @@ final class Actions {
         if ("lock".equals(op)) {
             return lockOp(a);
         }
+        if ("hud".equals(op)) {
+            return hudOp(a);
+        }
+        if ("abort".equals(op)) {
+            return abortOp(a);
+        }
         return Result.fail("bad_request", "unknown op " + op, 400);
     }
 
@@ -229,6 +235,40 @@ final class Actions {
         } catch (RuntimeException e) {
             return Result.fail("device_error", message(e));
         }
+    }
+
+    private Result hudOp(JSONObject a) {
+        Boolean on = Json.optBool(a, "on");
+        if (on == null) {
+            return Result.fail("bad_request", "on must be a boolean", 400);
+        }
+        String text = Json.optString(a, "text");
+        long timeoutMs = Hud.DEFAULT_TIMEOUT_MS;
+        Double requested = Json.optDouble(a, "timeoutMs");
+        if (requested != null) {
+            long value = Math.round(requested.doubleValue());
+            if (value < 1L) {
+                value = Hud.DEFAULT_TIMEOUT_MS;
+            }
+            timeoutMs = Math.min(value, Hud.MAX_TIMEOUT_MS);
+        }
+        try {
+            return Result.ok(service.setHud(on, text, timeoutMs));
+        } catch (UnsupportedOperationException e) {
+            String detail = e.getMessage();
+            return Result.fail("unsupported",
+                    detail == null || detail.isEmpty() ? "no overlay type available" : detail);
+        } catch (RuntimeException e) {
+            return Result.fail("device_error", message(e));
+        }
+    }
+
+    private Result abortOp(JSONObject a) {
+        Boolean clear = Json.optBool(a, "clear");
+        if (a.has("clear") && clear == null) {
+            return Result.fail("bad_request", "clear must be a boolean", 400);
+        }
+        return Result.ok(service.abortOp(clear));
     }
 
     private Result treeOp(JSONObject a) {

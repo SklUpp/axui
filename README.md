@@ -35,7 +35,7 @@ ax auto "open com.android.settings; click Wi-Fi" --json
 ax screenshot --scale 0.5 -o shot.png
 ```
 
-`ax auto` is deterministic: it locates targets in the tree, scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; `--lock` blocks user input for the run; `--shot-on-fail` saves a PNG on failure.
+`ax auto` is deterministic: it locates targets in the tree, scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; `--lock` blocks user input for the run; `--shot-on-fail` saves a PNG on failure. `--app` launches first and shows a small floating `ax: …` HUD with **Abort** (also on with `--lock`); `--no-hud` disables it. Abort stops the run with exit 1 and `code:"aborted"`, removes the HUD, and releases the lock.
 
 ## Agents (MCP)
 
@@ -59,8 +59,8 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 |---|---|
 | `ax inspect` | Screen map; `--full` tree, `--query` search, `--all`, `--windows`, `--wait-idle` |
 | `ax act` | One verified action: click, long, type, swipe, key, scroll, check, focus, wait, gesture; `--steps` for batches |
-| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll) |
-| `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation |
+| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, HUD with Abort |
+| `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first with the HUD |
 | `ax script` | Run a Bun script with the UI API |
 | `ax screenshot` | PNG with `--scale` / `--crop x,y,w,h`, JSON geometry |
 | `ax open` / `ax apps` | Launch by package or label; list launchable apps |

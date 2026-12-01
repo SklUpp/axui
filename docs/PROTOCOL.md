@@ -50,9 +50,10 @@ The server runs only while the service is enabled: it is started in `onServiceCo
 `onUnbind`/`onDestroy`, so a listening port implies a live accessibility bridge.
 
 `/cmd` executes on a dedicated single-thread executor (so ops are serialized); `idle` runs on its own
-executor so a settling wait cannot block mutating ops. `disable` and `lock` are answered before the
-queue (so a wedged long op cannot block shutdown, and a lock cannot land after the actions it was
-meant to cover). `disable` answers immediately; ~100 ms later the server socket closes, the
+executor so a settling wait cannot block mutating ops. `disable`, `lock`, `hud` and `abort` are answered
+before the queue (so a wedged long op cannot block shutdown, a lock cannot land after the actions it was
+meant to cover, and abort polling answers during a long step). `disable` answers immediately; ~100 ms
+later the server socket closes, the
 foreground notification is removed, and the accessibility service turns itself off
 (`disableSelf()`); the port is gone afterwards, so a repeated call fails as unreachable. `ms` is
 server-side duration. `timeoutMs` (default 10000, max 60000) bounds the wait; on expiry
@@ -198,6 +199,8 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `batch` | `{steps:[{op,args?}], continueOnError?, timeoutMs?}` | `{results:[{op,ok,result?,code?,error?,ms}], ok, ms, timedOut?}` |
 | `disable` | `{}` | `{ok:true, action:"disable", disabling:true, ms}` — then the port closes |
 | `lock` | `{on?, message?, timeoutMs?}` | `{locked, overlay, expiresAt?}` — `on` omitted reports the state; see §4.3 |
+| `hud` | `{on, text?, timeoutMs?}` | `{shown, expiresAt?}` — see §4.4 |
+| `abort` | `{clear?}` | `{aborted}` — `clear:true` resets the flag; see §4.4 |
 
 `key` names: `back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown`.
 
@@ -343,6 +346,33 @@ exit 1 and an unreachable bridge exit 3. `ax auto --lock` and `ax flow run --loc
 the first action and unlock in a `finally`, including errors and SIGINT/SIGTERM (exit
 130/143 after unlocking); `--dry-run` never locks.
 
+### 4.4 `hud` and `abort` (v3.3, axbridge 0.3.0+)
+
+`hud {on, text?, timeoutMs?}` controls the small floating status bar:
+
+- `on:true` creates or refreshes a `WRAP_CONTENT` window at top-centre with
+  `TYPE_ACCESSIBILITY_OVERLAY` (falling back to `TYPE_APPLICATION_OVERLAY` when
+  `Display over other apps` is granted), `FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN`.
+  It shows one line, `ax: <text>`, plus an **Abort** button and is touchable only inside
+  its own bounds. Returns `{shown:true, expiresAt}`.
+- `timeoutMs` defaults to and is capped at 600000; every refresh re-arms the timer. On
+  expiry the window removes itself. The HUD is also removed on service unbind/destroy,
+  `disable`, and when the input lock is turned off. It is not focusable and never becomes
+  the active accessibility root (`UiTree` ignores accessibility-overlay windows).
+- `on:false` removes the window and returns `{shown:false}`. Refreshes are idempotent and
+  cheap: a visible HUD only updates its text and timer.
+- Window mutations serialize on the main thread like `lock`; the response is written after
+  the window manager accepted the change (5 s main-thread bound, `device_error` on expiry).
+  While the service is tearing down, a new `on:true` answers `device_error`
+  "accessibility service is stopping" instead of creating an orphan window.
+
+`abort {clear?}` reports `{aborted}`. `clear:true` resets the flag; omitting it only reads,
+so a poller can call it every 300 ms without stopping the run. The HUD **Abort** button sets
+the flag, replaces the status with `ax: aborting…`, and removes the input lock (the HUD stays
+until the client turns it off). Turning the input lock off through the `lock` op, the overlay
+**Unlock** button, or the notification **Unlock** action while the HUD is showing also sets
+`aborted` and removes the HUD. `disable` clears both the HUD and the flag.
+
 ## 5. CLI
 
 ```
@@ -353,10 +383,10 @@ ax status [--json]                       /health summary
 ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
 ax act <action> [target flags] [--json]  one verified action; actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
 ax act --steps <json|@file|-> [--json]   ordered device-side steps in one round trip
-ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
           [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
           [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
-ax flow run <flow.json> [--lock] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
+ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
 ax script <file.js> [args...]
@@ -444,6 +474,12 @@ explicitly asks.
 
 `--dry-run` prints the planned flow without acting; `--lock` locks
 input before the first action and unlocks in a `finally`, including errors and SIGINT/SIGTERM.
+`--hud` shows the persistent status bar and defaults on when `--app` or `--lock` is used;
+`--no-hud` disables it. With `--app` the app is launched first, then the HUD appears; the
+text follows each step (`step i/n: action target`). Before every step and every ~300 ms
+while waiting, the client polls `abort`; local wait loops (selector waits, sleep, retries) stop within one poll, while a bridge call already in flight (launch, `act` verification) finishes before the abort is observed. An abort stops the run, prints `aborted by user`
+to stderr, exits `1` with `code:"aborted"`, and still removes the HUD, clears the abort
+flag, and unlocks input. SIGINT/SIGTERM perform the same cleanup before exiting 130/143.
 A temp flow is written under the OS temp dir only with `--keep` (for audit); otherwise nothing is
 written. JSON output is one document with `ok`, `steps`, `warnings`,
 `errors`, `exitCode`, and `flow`; human notes go to stderr. Exit: `0` all segments verified, `1`

@@ -6,7 +6,13 @@ A flow is a JSON file of declarative steps, run without writing code:
 ax flow run login.json
 ax flow run login.json --json
 ax flow run login.json --var user=alice --var pass=secret
+ax flow run login.json --app com.example.app   # launch first, HUD on
 ```
+
+`--app <pkg|label>` launches the app (or resolves a label) before the first step, so the
+flow can start from a cold screen without a `launch` step. `--hud` shows the floating
+`ax: <status>` bar with **Abort**; it defaults on with `--app` or `--lock` and is disabled
+by `--no-hud`. The bar is removed after every run, including failures and SIGINT/SIGTERM.
 
 This page documents the step set and flow-level fields; the TypeScript shape is
 `Flow`/`FlowStep`/`FlowGuard` in `src/types.ts`.
@@ -208,7 +214,9 @@ when present), `ok`, `ms`, optional `value` and `error`. A recovered step adds
 `attempts` and `recovered:true`; ambiguity failures add `code:"ambiguous"`,
 `candidates` and `observed`; exhausted recovery adds `code:"exhausted"`, `attempts`
 and `observed`. Without `--json`,
-output is human-readable. A failing flow exits with the matching CLI code
+output is human-readable. An abort (HUD button or unlocking input mid-run) stops the flow,
+prints `aborted by user` to stderr, and with `--json` adds one final
+`{"ok":false,"code":"aborted"}` line; the exit code is `1`. A failing flow exits with the matching CLI code
 (`1` device error, ambiguity, exhaustion or missing scope, `4` timeout, `5` assertion failure — see
 [PROTOCOL §5](PROTOCOL.md#5-cli)).
 

@@ -67,6 +67,9 @@ public final class AxService extends AccessibilityService {
     private volatile String lastConfigSignature = "";
     private ApiServer server;
     private volatile OverlayLock overlayLock;
+    private volatile Hud hud;
+    /** Set by the HUD Abort button (or an unlock while it is showing). */
+    private volatile boolean aborted;
     private BroadcastReceiver controlReceiver;
     /** False once the service starts tearing down; blocks new overlays. */
     private volatile boolean accepting = true;
@@ -84,6 +87,8 @@ public final class AxService extends AccessibilityService {
         instance = this;
         accepting = true;
         overlayLock = new OverlayLock(this);
+        hud = new Hud(this);
+        aborted = false;
         registerControlReceiver();
         startedAt = System.currentTimeMillis();
         lastSeen = startedAt;
@@ -354,10 +359,7 @@ public final class AxService extends AccessibilityService {
         if (intent != null) {
             String action = intent.getAction();
             if (ACTION_UNLOCK.equals(action)) {
-                OverlayLock lock = overlayLock;
-                if (lock != null) {
-                    lock.remove();
-                }
+                unlockInput();
             } else if (ACTION_LOCK.equals(action)) {
                 applyLock(LOCK_ACTION_TIMEOUT_MS);
             } else if (ACTION_STOP.equals(action)) {
@@ -373,6 +375,7 @@ public final class AxService extends AccessibilityService {
         unregisterControlReceiver();
         unregisterDisplayListener();
         removeOverlay();
+        removeHud();
         stopServer();
         if (instance == this) {
             instance = null;
@@ -386,6 +389,7 @@ public final class AxService extends AccessibilityService {
         unregisterControlReceiver();
         unregisterDisplayListener();
         removeOverlay();
+        removeHud();
         stopServer();
         exitForeground();
         if (instance == this) {
@@ -478,7 +482,7 @@ public final class AxService extends AccessibilityService {
                 if (ACTION_LOCK_INPUT.equals(action)) {
                     applyLock(LOCK_ACTION_TIMEOUT_MS);
                 } else if (ACTION_UNLOCK_INPUT.equals(action)) {
-                    removeOverlay();
+                    unlockInput();
                 }
             }
         };
@@ -538,7 +542,9 @@ public final class AxService extends AccessibilityService {
      */
     void stopBridge() {
         accepting = false;
+        aborted = false;
         removeOverlay();
+        removeHud();
         stopServer();
         exitForeground();
         try {
@@ -602,7 +608,74 @@ public final class AxService extends AccessibilityService {
         if (!accepting && Boolean.TRUE.equals(on)) {
             throw new IllegalStateException("accessibility service is stopping");
         }
-        return lock.apply(on, message, timeoutMs);
+        JSONObject state = lock.apply(on, message, timeoutMs);
+        if (Boolean.FALSE.equals(on)) {
+            markUnlocked();
+        }
+        return state;
+    }
+
+    /**
+     * Applies the HUD state (`hud` op). `on` null reports the state. Throws
+     * UnsupportedOperationException when no overlay type works and
+     * IllegalStateException while the service is tearing down.
+     */
+    JSONObject setHud(Boolean on, String text, long timeoutMs) {
+        Hud current = hud;
+        if (current == null) {
+            throw new IllegalStateException("accessibility service is not connected");
+        }
+        if (!accepting && Boolean.TRUE.equals(on)) {
+            throw new IllegalStateException("accessibility service is stopping");
+        }
+        return current.apply(on, text, timeoutMs);
+    }
+
+    /** Reports the abort flag, or clears it with `clear:true`. */
+    JSONObject abortOp(Boolean clear) {
+        if (Boolean.TRUE.equals(clear)) {
+            aborted = false;
+        }
+        JSONObject out = Json.obj();
+        Json.put(out, "aborted", aborted);
+        return out;
+    }
+
+    /** HUD Abort button: stop the run, say so, and release the input lock. */
+    void requestAbort() {
+        aborted = true;
+        Hud current = hud;
+        if (current != null) {
+            current.aborting();
+        }
+        removeOverlay();
+    }
+
+    /** Overlay Unlock button: unlocking input during a HUD run aborts it. */
+    void onOverlayUnlockPressed() {
+        markUnlocked();
+    }
+
+    /** Removes the input lock and treats an active HUD as aborted by the user. */
+    private void unlockInput() {
+        removeOverlay();
+        markUnlocked();
+    }
+
+    private void markUnlocked() {
+        Hud current = hud;
+        if (current != null && current.isShown()) {
+            aborted = true;
+            current.remove();
+        }
+    }
+
+    private void removeHud() {
+        Hud current = hud;
+        hud = null;
+        if (current != null) {
+            current.remove();
+        }
     }
 
     /** True until the service starts tearing down (blocks orphan overlays). */

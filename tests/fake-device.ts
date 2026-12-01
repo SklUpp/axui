@@ -57,6 +57,16 @@ export interface FakeState {
   off: boolean;
   lock: { message: string; expiresAt: number; overlay: "accessibility" | "application" } | null;
   lockFails: boolean;
+  hud: { text: string; expiresAt: number } | null;
+  hudFails: boolean;
+  abortOnTree: boolean;
+  idleCalls: number;
+  aborted: boolean;
+  hudShows: number;
+  abortPolls: number;
+  /** Test hook: abort the run this many ms after the HUD is first shown. */
+  abortAfterMs: number | null;
+  abortArmed: boolean;
   delayedNode: { text: string; readyAt: number } | null;
   resetOnLaunch: boolean;
   relaunchScreen: "relaunch" | null;
@@ -93,6 +103,15 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     off: false,
     lock: null,
     lockFails: false,
+    hud: null,
+    hudFails: false,
+    abortOnTree: false,
+    idleCalls: 0,
+    aborted: false,
+    hudShows: 0,
+    abortPolls: 0,
+    abortAfterMs: null,
+    abortArmed: false,
     delayedNode: null,
     resetOnLaunch: false,
     relaunchScreen: null,
@@ -740,6 +759,12 @@ function lockValue(state: FakeState): Record<string, unknown> {
     : { locked: true, overlay: state.lock.overlay, expiresAt: state.lock.expiresAt };
 }
 
+function expireHud(state: FakeState): void {
+  if (state.hud !== null && state.hud.expiresAt <= Date.now()) {
+    state.hud = null;
+  }
+}
+
 export function handleOp(state: FakeState, op: OpName, args: Record<string, unknown> = {}): OpResult {
   const tree = buildTree(state, boolOf(args, "visibleOnly") !== false, boolOf(args, "includeActions") === true);
   switch (op) {
@@ -757,6 +782,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       };
     case "disable":
       state.off = true;
+      state.hud = null;
       return { ok: true, value: { action: "disable", disabling: true } };
     case "lock": {
       const hasOn = Object.hasOwn(args, "on");
@@ -777,10 +803,54 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
         };
       } else {
         state.lock = null;
+        expireHud(state);
+        if (state.hud !== null) {
+          state.aborted = true;
+          state.hud = null;
+        }
       }
       return { ok: true, value: lockValue(state) };
     }
+    case "hud": {
+      const hasOn = Object.hasOwn(args, "on");
+      const on = boolOf(args, "on");
+      if (!hasOn || on === undefined) {
+        return { ok: false, code: "bad_request", error: "on must be a boolean" };
+      }
+      expireHud(state);
+      if (on) {
+        state.hudShows += 1;
+        if (state.abortAfterMs !== null && !state.abortArmed) {
+          state.abortArmed = true;
+          setTimeout(() => {
+            state.aborted = true;
+          }, state.abortAfterMs);
+        }
+        if (state.hudFails) {
+          return { ok: false, code: "unsupported", error: "no overlay type available" };
+        }
+        const requested = numOf(args, "timeoutMs") ?? 600000;
+        const timeoutMs = requested < 1 ? 600000 : Math.min(requested, 600000);
+        const text = textOf(args, "text");
+        state.hud = {
+          text: text ?? state.hud?.text ?? "",
+          expiresAt: Date.now() + timeoutMs,
+        };
+        return { ok: true, value: { shown: true, expiresAt: state.hud.expiresAt } };
+      }
+      state.hud = null;
+      return { ok: true, value: { shown: false } };
+    }
+    case "abort": {
+      if (args.clear !== undefined && boolOf(args, "clear") === undefined) {
+        return { ok: false, code: "bad_request", error: "clear must be a boolean" };
+      }
+      if (boolOf(args, "clear") === true) state.aborted = false;
+      else state.abortPolls += 1;
+      return { ok: true, value: { aborted: state.aborted } };
+    }
     case "tree": {
+      if (state.abortOnTree) state.aborted = true;
       const visibleOnly = boolOf(args, "visibleOnly") !== false;
       const interactiveOnly = boolOf(args, "interactiveOnly") === true;
       const includeActions = boolOf(args, "includeActions") === true;
@@ -970,6 +1040,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
     case "apps":
       return { ok: true, value: { apps: [{ pkg: PKG, label: "Example" }, { pkg: SETTINGS, label: "Settings" }] } };
     case "idle": {
+      state.idleCalls += 1;
       const hash = treeHash(state.display, tree.root);
       const timeoutMs = numOf(args, "timeoutMs") ?? 2000;
       const quietMs = numOf(args, "quietMs") ?? 300;
@@ -1542,7 +1613,7 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
         }
         if (
           legacyOps &&
-          (op === "idle" || op === "act" || op === "windows" || op === "batch" || op === "disable" || op === "lock")
+          (op === "idle" || op === "act" || op === "windows" || op === "batch" || op === "disable" || op === "lock" || op === "hud" || op === "abort")
         ) {
           return json({ ok: false, code: "bad_request", error: `unknown op ${op}` }, 400);
         }
@@ -1639,4 +1710,6 @@ const OP_NAMES: Record<OpName, true> = {
   batch: true,
   disable: true,
   lock: true,
+  hud: true,
+  abort: true,
 };

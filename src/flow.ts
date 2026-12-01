@@ -15,7 +15,7 @@ import {
   WaitTimeoutError,
   type Api,
 } from "./api.ts";
-import { OpError, act } from "./ops.ts";
+import { HudSession, OpError, act } from "./ops.ts";
 import { AxSelect } from "./select.ts";
 import {
   AmbiguousError,
@@ -53,6 +53,14 @@ export interface FlowOptions {
   shotOnFail?: boolean;
   /** R1: scope every target lookup and recovery scroll. */
   within?: Selector;
+  /** Launch this package or label before the first step. */
+  app?: string;
+  /** Show the HUD and poll its abort flag while the flow runs. */
+  hud?: boolean;
+  /** Let the HUD session release the lock and clean up on SIGINT/SIGTERM. */
+  hudSignals?: boolean;
+  /** Set when the CLI also locked input (used by the signal cleanup). */
+  lock?: boolean;
 }
 
 const STEP_KEYS = [
@@ -102,6 +110,25 @@ class AssertionError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "AssertionError";
+  }
+}
+
+/** Stops a flow when the HUD abort flag is set during a wait. */
+class FlowAbort extends Error {
+  constructor() {
+    super("aborted by user");
+    this.name = "FlowAbort";
+  }
+}
+
+/** Sleeps in short slices so a HUD abort stops a long `sleep` step. */
+async function pause(ms: number, abort?: () => void): Promise<void> {
+  const deadline = Date.now() + Math.max(0, ms);
+  for (;;) {
+    abort?.();
+    const left = deadline - Date.now();
+    if (left <= 0) return;
+    await sleep(Math.min(250, left));
   }
 }
 
@@ -446,15 +473,35 @@ async function scopedEntries(
     .map((entry) => new NodeHandle(client, tree, entry.node));
 }
 
+async function waitPresent(
+  client: BridgeClient,
+  sel: Selector,
+  timeoutMs: number,
+  abort?: () => void,
+): Promise<NodeHandle> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const builder = selectorBuilder(client, sel);
+  for (;;) {
+    abort?.();
+    const found = await builder.findOne();
+    if (found !== null) return found;
+    const left = deadline - Date.now();
+    if (left <= 0) throw new ApiError(`selector not found within ${timeoutMs}ms: ${JSON.stringify(sel)}`, "timeout");
+    await pause(Math.min(POLL_MS, left), abort);
+  }
+}
+
 async function waitScoped(
   client: BridgeClient,
   sel: Selector,
   within: Selector,
   timeoutMs: number,
   present: boolean,
+  abort?: () => void,
 ): Promise<NodeHandle | null> {
   const deadline = Date.now() + Math.max(0, timeoutMs);
   for (;;) {
+    abort?.();
     const entries = await scopedEntries(client, sel, within);
     const hit = entries[0] ?? null;
     if (present ? hit !== null : hit === null) return hit;
@@ -467,18 +514,24 @@ async function waitScoped(
         "timeout",
       );
     }
-    await sleep(Math.min(POLL_MS, left));
+    await pause(Math.min(POLL_MS, left), abort);
   }
 }
 
-async function waitAbsent(client: BridgeClient, sel: Selector, timeoutMs: number): Promise<void> {
+async function waitAbsent(
+  client: BridgeClient,
+  sel: Selector,
+  timeoutMs: number,
+  abort?: () => void,
+): Promise<void> {
   const deadline = Date.now() + Math.max(0, timeoutMs);
   const builder = selectorBuilder(client, sel);
   for (;;) {
+    abort?.();
     if (!(await builder.findOne())) return;
     const left = deadline - Date.now();
     if (left <= 0) throw new AssertionError(`node still exists: ${JSON.stringify(sel)}`);
-    await sleep(Math.min(POLL_MS, left));
+    await pause(Math.min(POLL_MS, left), abort);
   }
 }
 
@@ -594,7 +647,9 @@ async function executeStep(
   vars: Record<string, string>,
   guards: GuardRunner | null,
   within?: Selector,
+  abort?: () => void,
 ): Promise<unknown> {
+  abort?.();
   if (guards) await guards.maybeRun(vars);
 
   // Retry groups must not be substituted up front: nested steps read live vars,
@@ -605,44 +660,47 @@ async function executeStep(
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         for (const nested of steps) {
-          await executeStep(client, api, nested, jsonMode, vars, guards, within);
+          await executeStep(client, api, nested, jsonMode, vars, guards, within, abort);
         }
         return { attempts: attempt };
       } catch (err) {
         lastError = err;
-        if (attempt < attempts && delayMs > 0) await api.sleep(delayMs);
+        if (attempt < attempts && delayMs > 0) await pause(delayMs, abort);
       }
     }
     throw lastError;
   }
   const resolved = substitute(step, vars) as FlowStep;
   if (resolved.launch) {
+    abort?.();
     await api.launch(resolved.launch.app, resolved.launch.timeoutMs);
+    abort?.();
     return { pkg: resolved.launch.app };
   }
   if (resolved.waitFor) {
     const timeoutMs = resolved.waitFor.timeoutMs ?? 10000;
     if (within !== undefined) {
-      const found = await waitScoped(client, resolved.waitFor.sel, within, timeoutMs, true);
+      const found = await waitScoped(client, resolved.waitFor.sel, within, timeoutMs, true, abort);
       if (!found) throw new WaitTimeoutError(resolved.waitFor.sel, timeoutMs);
       return { key: found.key(), text: found.text() };
     }
-    const found = await api.waitFor(resolved.waitFor.sel, timeoutMs);
+    const found = await waitPresent(client, resolved.waitFor.sel, timeoutMs, abort);
     return { key: found.key(), text: found.text() };
   }
   if (resolved.waitGone) {
     const { sel, timeoutMs = 5000 } = resolved.waitGone;
     if (within !== undefined) {
-      await waitScoped(client, sel, within, timeoutMs, false);
+      await waitScoped(client, sel, within, timeoutMs, false, abort);
       return { gone: true };
     }
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const builder = selectorBuilder(client, sel);
     for (;;) {
+      abort?.();
       if (!(await builder.findOne())) return { gone: true };
       const left = deadline - Date.now();
       if (left <= 0) throw new ApiError(`selector still present: ${JSON.stringify(sel)}`, "timeout");
-      await sleep(Math.min(POLL_MS, left));
+      await pause(Math.min(POLL_MS, left), abort);
     }
   }
   if (resolved.click) {
@@ -687,6 +745,7 @@ async function executeStep(
           within,
           verifyTimeout,
           true,
+          abort,
         );
       } catch (err) {
         if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
@@ -700,6 +759,7 @@ async function executeStep(
       expect: expectOf(found.node),
       verify,
     });
+    abort?.();
     if (!result.verified) throw new AssertionError("verification failed");
     if (scopedText) {
       try {
@@ -714,6 +774,7 @@ async function executeStep(
           within,
           verifyTimeout,
           true,
+          abort,
         );
       } catch (err) {
         if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
@@ -764,18 +825,18 @@ async function executeStep(
       if (absent) {
         if (within !== undefined) {
           try {
-            await waitScoped(client, assertion.sel, within, timeoutMs, false);
+            await waitScoped(client, assertion.sel, within, timeoutMs, false, abort);
           } catch (err) {
             if (err instanceof ApiError && err.code === "timeout") {
               throw new AssertionError(`expected node still present: ${JSON.stringify(assertion.sel)}`);
             }
             throw err;
           }
-        } else await waitAbsent(client, assertion.sel, timeoutMs);
+        } else await waitAbsent(client, assertion.sel, timeoutMs, abort);
       } else {
         try {
-          if (within !== undefined) await waitScoped(client, assertion.sel, within, timeoutMs, true);
-          else await api.waitFor(assertion.sel, timeoutMs);
+          if (within !== undefined) await waitScoped(client, assertion.sel, within, timeoutMs, true, abort);
+          else await waitPresent(client, assertion.sel, timeoutMs, abort);
         } catch (err) {
           if (err instanceof WaitTimeoutError || (err instanceof ApiError && err.code === "timeout")) {
             throw new AssertionError(`expected node missing: ${JSON.stringify(assertion.sel)}`);
@@ -812,7 +873,7 @@ async function executeStep(
     return { path, width: shot.width, height: shot.height };
   }
   if (resolved.sleep !== undefined) {
-    await api.sleep(resolved.sleep);
+    await pause(resolved.sleep, abort);
     return undefined;
   }
   if (resolved.toast !== undefined) {
@@ -894,6 +955,22 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   const budgetState: BudgetState = { scrolls: 0, backs: 0, relaunches: 0 };
   const completed: FlowStep[] = [];
   let exitCode = 0;
+  const hud = opts.hud === true
+    ? new HudSession(client, { lock: opts.lock === true, signals: opts.hudSignals === true })
+    : null;
+  const abortedResult = (): number => {
+    process.stderr.write("aborted by user\n");
+    if (opts.json === true) {
+      process.stdout.write(JSON.stringify({ ok: false, code: "aborted" }) + "\n");
+    }
+    return 1;
+  };
+  const checkAborted = (): void => {
+    if (hud !== null && hud.isAborted()) throw new FlowAbort();
+  };
+  const checkAbortAsync = async (): Promise<void> => {
+    if (hud !== null && (hud.isAborted() || (await hud.check()))) throw new FlowAbort();
+  };
 
   const replay = async (): Promise<void> => {
     const candidates = [flow.app, ...completed.map((entry) => entry.launch?.app)];
@@ -905,123 +982,141 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       if (key === "log" || key === "screenshot" || key === "sleep" || key === "toast" || key === "assert" || key === "assertApp") {
         continue;
       }
-      await executeStep(client, api, entry, opts.json === true, vars, guards, within);
+      await executeStep(client, api, entry, opts.json === true, vars, guards, within, checkAborted);
     }
   };
 
-  for (let i = 0; i < flow.steps.length; i++) {
-    const step = flow.steps[i];
-    const index = i + 1;
-    const label = step.id ?? actionKey(step);
-    const started = Date.now();
-    const attempt = (): Promise<unknown> =>
-      executeStep(client, api, step, opts.json === true, vars, guards, within);
-    try {
-      let value: unknown;
-      let attempts = 1;
-      let recovered = false;
-      if (step.recover === false) {
-        value = await attempt();
-        const tree = await dumpTree(client);
-        journal.record({
-          step: index,
-          action: actionKey(step),
-          target: stepTarget(step),
-          attempt: 1,
-          strategy: "direct",
-          tree,
-          ok: true,
-          ms: Date.now() - started,
-        });
-      } else {
-        const recover = typeof step.recover === "object" ? step.recover : {};
-        const outcome = await runWithRecovery({
-          client,
-          journal,
-          step: index,
-          action: actionKey(step),
-          target: stepTarget(step),
-          selector: stepSelector(step),
-          budgets: {
-            deadline: Number.POSITIVE_INFINITY,
-            maxRecover: recover.max ?? 2,
-            maxScroll: 5,
-            maxBack: 2,
-            maxRelaunch: 1,
-            allowBack: recover.back !== false,
-            allowDismiss: true,
-            allowRelaunch: flow.restart === true || recover.relaunch === true,
-            ...(within === undefined ? {} : { within }),
-            state: budgetState,
-          },
-          attempt,
-          relaunch: replay,
-          shotOnFail: opts.shotOnFail === true,
-        });
-        value = outcome.value;
-        attempts = outcome.attempts;
-        recovered = outcome.recovered;
+  try {
+    if (opts.app !== undefined) {
+      await api.launch(opts.app);
+    }
+    if (hud !== null) {
+      await hud.start(opts.app === undefined ? "flow" : `app: ${opts.app}`);
+    }
+    for (let i = 0; i < flow.steps.length; i++) {
+      const step = flow.steps[i];
+      const index = i + 1;
+      const label = step.id ?? actionKey(step);
+      if (hud !== null) {
+        if (hud.isAborted() || (await hud.check())) return abortedResult();
+        await hud.update(`step ${index}/${flow.steps.length}: ${label}`);
       }
-      const ms = Date.now() - started;
-      if (opts.json) {
-        const record: Record<string, unknown> = { index, step: label, ok: true, ms };
-        if (value !== undefined) record.value = value;
-        if (attempts > 1) {
-          record.attempts = attempts;
-          record.recovered = recovered;
-        }
-        process.stdout.write(`${JSON.stringify(record)}\n`);
-      } else {
-        const extra = attempts > 1 ? `, recovered after ${attempts} attempts` : "";
-        process.stderr.write(`step ${index} ${label}: ok (${ms}ms${extra})\n`);
-      }
-      completed.push(step);
-    } catch (err) {
-      const ms = Date.now() - started;
-      const message = errorText(err);
-      if (opts.json) {
-        const record: Record<string, unknown> = { index, step: label, ok: false, ms, error: message };
-        if (err instanceof AmbiguousError) {
-          record.code = "ambiguous";
-          record.candidates = err.candidates;
-          record.observed = err.observed;
-        } else if (err instanceof ExhaustedError) {
-          record.code = "exhausted";
-          record.attempts = err.attempts;
-          record.observed = err.observed;
-        } else if (err instanceof Error && "code" in err && typeof err.code === "string") {
-          record.code = err.code;
-        }
-        process.stdout.write(`${JSON.stringify(record)}\n`);
-      } else {
-        process.stderr.write(`step ${index} ${label}: fail (${ms}ms): ${message}\n`);
-      }
-      if (opts.journal !== undefined && step.recover === false) {
-        const tree = await safeTree(client);
-        if (tree) {
-          const code =
-            err instanceof Error && "code" in err && typeof err.code === "string" ? err.code : "error";
-          const attempt = journal.record({
+      const started = Date.now();
+      const attempt = (): Promise<unknown> =>
+        executeStep(client, api, step, opts.json === true, vars, guards, within, checkAborted);
+      try {
+        let value: unknown;
+        let attempts = 1;
+        let recovered = false;
+        if (step.recover === false) {
+          value = await attempt();
+          const tree = await dumpTree(client);
+          journal.record({
             step: index,
             action: actionKey(step),
             target: stepTarget(step),
             attempt: 1,
             strategy: "direct",
-            selector: stepSelector(step),
             tree,
-            ok: false,
-            code,
-            ms,
-            ...(err instanceof AmbiguousError ? { candidates: err.candidates } : {}),
+            ok: true,
+            ms: Date.now() - started,
           });
-          const png = opts.shotOnFail === true ? await captureFailureShot(client) : undefined;
-          journal.annotate(attempt, observedOf(tree), png);
+        } else {
+          const recover = typeof step.recover === "object" ? step.recover : {};
+          const outcome = await runWithRecovery({
+            client,
+            journal,
+            step: index,
+            action: actionKey(step),
+            target: stepTarget(step),
+            selector: stepSelector(step),
+            budgets: {
+              deadline: Number.POSITIVE_INFINITY,
+              maxRecover: recover.max ?? 2,
+              maxScroll: 5,
+              maxBack: 2,
+              maxRelaunch: 1,
+              allowBack: recover.back !== false,
+              allowDismiss: true,
+              allowRelaunch: flow.restart === true || recover.relaunch === true,
+              ...(within === undefined ? {} : { within }),
+              checkAbort: checkAbortAsync,
+              state: budgetState,
+            },
+            attempt,
+            relaunch: replay,
+            shotOnFail: opts.shotOnFail === true,
+          });
+          value = outcome.value;
+          attempts = outcome.attempts;
+          recovered = outcome.recovered;
         }
+        const ms = Date.now() - started;
+        if (opts.json) {
+          const record: Record<string, unknown> = { index, step: label, ok: true, ms };
+          if (value !== undefined) record.value = value;
+          if (attempts > 1) {
+            record.attempts = attempts;
+            record.recovered = recovered;
+          }
+          process.stdout.write(`${JSON.stringify(record)}\n`);
+        } else {
+          const extra = attempts > 1 ? `, recovered after ${attempts} attempts` : "";
+          process.stderr.write(`step ${index} ${label}: ok (${ms}ms${extra})\n`);
+        }
+        completed.push(step);
+      } catch (err) {
+        if (err instanceof FlowAbort) return abortedResult();
+        if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult();
+        const ms = Date.now() - started;
+        const message = errorText(err);
+        if (opts.json) {
+          const record: Record<string, unknown> = { index, step: label, ok: false, ms, error: message };
+          if (err instanceof AmbiguousError) {
+            record.code = "ambiguous";
+            record.candidates = err.candidates;
+            record.observed = err.observed;
+          } else if (err instanceof ExhaustedError) {
+            record.code = "exhausted";
+            record.attempts = err.attempts;
+            record.observed = err.observed;
+          } else if (err instanceof Error && "code" in err && typeof err.code === "string") {
+            record.code = err.code;
+          }
+          process.stdout.write(`${JSON.stringify(record)}\n`);
+        } else {
+          process.stderr.write(`step ${index} ${label}: fail (${ms}ms): ${message}\n`);
+        }
+        if (opts.journal !== undefined && step.recover === false) {
+          const tree = await safeTree(client);
+          if (tree) {
+            const code =
+              err instanceof Error && "code" in err && typeof err.code === "string" ? err.code : "error";
+            const attempt = journal.record({
+              step: index,
+              action: actionKey(step),
+              target: stepTarget(step),
+              attempt: 1,
+              strategy: "direct",
+              selector: stepSelector(step),
+              tree,
+              ok: false,
+              code,
+              ms,
+              ...(err instanceof AmbiguousError ? { candidates: err.candidates } : {}),
+            });
+            const png = opts.shotOnFail === true ? await captureFailureShot(client) : undefined;
+            journal.annotate(attempt, observedOf(tree), png);
+          }
+        }
+        const code = stepExitCode(err);
+        if (exitCode === 0) exitCode = code;
+        if (step.onFail !== "continue") return exitCode;
       }
-      const code = stepExitCode(err);
-      if (exitCode === 0) exitCode = code;
-      if (step.onFail !== "continue") return exitCode;
     }
+    if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult();
+    return exitCode;
+  } finally {
+    await hud?.end();
   }
-  return exitCode;
 }

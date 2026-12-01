@@ -87,11 +87,11 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
                                            --depth/--interactive/--since require --full
   ax act <action> [target flags] [--json]  one verified action
   ax act --steps '<json|@file|->' [--json] ordered device-side steps in one round trip
-  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
             [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
-  ax flow run <flow.json> [--lock] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
+  ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
   ax script <file.js> [args...]
@@ -1546,6 +1546,13 @@ interface RunModule {
 interface FlowOptions {
   json: boolean;
   vars: Record<string, string>;
+  journal?: string;
+  shotOnFail?: boolean;
+  within?: Selector;
+  app?: string;
+  lock?: boolean;
+  hud?: boolean;
+  hudSignals?: boolean;
 }
 
 interface FlowModule {
@@ -1583,7 +1590,7 @@ async function cmdScript(rest: string[]): Promise<number> {
 
 async function cmdFlow(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "o", "output", "duration", "force", "journal", "shot-on-fail", "within"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within"]);
   const sub = parsed.positionals[0];
   const selected = (allowed: readonly string[]): string[] => {
     const tokens: string[] = [];
@@ -1602,12 +1609,12 @@ async function cmdFlow(rest: string[]): Promise<number> {
     }
   };
   if (sub === "run") {
-    accept(["json", "var", "lock", "journal", "shot-on-fail", "within"]);
+    accept(["json", "var", "lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
     if (parsed.positionals.length < 2) throw new UsageError("flow run needs a flow file");
     if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument ${parsed.positionals[2]}`);
     const file = parsed.positionals[1];
     if (file === undefined) throw new UsageError("flow run needs a flow file");
-    return cmdFlowRun([file, ...selected(["json", "var", "lock", "journal", "shot-on-fail", "within"])]);
+    return cmdFlowRun([file, ...selected(["json", "var", "lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"])]);
   }
   if (sub === "record") {
     accept(["json", "o", "output", "duration"]);
@@ -1625,7 +1632,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
 
 async function cmdFlowRun(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "journal", "shot-on-fail", "within"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
   const file = positionals[0];
   if (!file) throw new UsageError("flow needs a flow file");
@@ -1648,16 +1655,25 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   if (journal === "") throw new UsageError("--journal needs a path");
   const withinRaw = flagValue(parsed.flags, "within");
   if (withinRaw === "") throw new UsageError("--within needs a selector");
+  const app = flagValue(parsed.flags, "app");
+  if (app === "") throw new UsageError("--app needs a package or label");
+  const lock = hasFlag(parsed.flags, "lock");
+  const hud = !hasFlag(parsed.flags, "no-hud")
+    && (hasFlag(parsed.flags, "hud") || app !== undefined || lock);
   const opts: FlowOptions = {
     json: hasFlag(parsed.flags, "json"),
     vars,
     ...(journal === undefined ? {} : { journal }),
     ...(withinRaw === undefined ? {} : { within: shorthandSelector([withinRaw]) }),
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
+    ...(app === undefined ? {} : { app }),
+    lock,
+    hud,
+    hudSignals: hud,
   };
   const run = (): Promise<number> => mod.runFlow(client, file, opts);
-  const code = hasFlag(parsed.flags, "lock")
-    ? await withLock(client, { ...lockNotes(), signals: true }, run)
+  const code = lock
+    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
     : await run();
   return Number.isInteger(code) ? code : 0;
 }
@@ -1727,6 +1743,8 @@ async function cmdAuto(rest: string[]): Promise<number> {
     "max-recover",
     "max-back",
     "lock",
+    "hud",
+    "no-hud",
     "shot-on-fail",
     "app",
     "within",
@@ -1765,6 +1783,9 @@ async function cmdAuto(rest: string[]): Promise<number> {
   const lock = hasFlag(parsed.flags, "lock");
   const dryRun = hasFlag(parsed.flags, "dry-run");
   if (lock && dryRun) log("lock: skipped during --dry-run");
+  const hud = !dryRun
+    && !hasFlag(parsed.flags, "no-hud")
+    && (hasFlag(parsed.flags, "hud") || app !== undefined || lock);
   const client = clientFromEnv();
   const run = (): Promise<DoResult> => runDo(client, {
     goal,
@@ -1776,6 +1797,8 @@ async function cmdAuto(rest: string[]): Promise<number> {
     maxBack,
     keep: hasFlag(parsed.flags, "keep"),
     lock: lock && !dryRun,
+    hud,
+    hudSignals: hud,
     ...(app === undefined ? {} : { app }),
     ...(within === undefined ? {} : { within }),
     strict: !hasFlag(parsed.flags, "first"),
@@ -1788,8 +1811,9 @@ async function cmdAuto(rest: string[]): Promise<number> {
     ...(nodeKey === undefined ? {} : { node: nodeKey }),
   });
   const result = lock && !dryRun
-    ? await withLock(client, { ...lockNotes(), signals: true }, run)
+    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
     : await run();
+  if (result.code === "aborted" && hasFlag(parsed.flags, "json")) log("aborted by user");
   let shotPath: string | undefined;
   if (result.exitCode !== 0 && hasFlag(parsed.flags, "shot-on-fail")) {
     shotPath = await captureFailureShot(client);

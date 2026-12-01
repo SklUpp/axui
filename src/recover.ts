@@ -736,6 +736,8 @@ export interface Budgets {
   within?: Selector | null;
   /** Counts a recovery action against the caller's max-actions budget. */
   countAction?: () => void;
+  /** Called at recovery boundaries; throws to stop the run (user abort). */
+  checkAbort?: () => void | Promise<void>;
   /** Shared across steps so maxScroll/maxBack/maxRelaunch are per-run budgets. */
   state?: BudgetState;
 }
@@ -780,11 +782,13 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
     if (Date.now() >= budgets.deadline) {
       throw new RecoveryTimeoutError(`timeout during recovery of step ${hooks.step}`);
     }
+    await budgets.checkAbort?.();
     attemptNo++;
     const started = Date.now();
     const tree = (await safeTree(client)) ?? emptyTree();
     try {
       const value = await hooks.attempt();
+      await budgets.checkAbort?.();
       journal.record({
         step: hooks.step,
         action: hooks.action,
@@ -803,7 +807,8 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         strategies,
       };
     } catch (err) {
-      const nonRecoverable = err instanceof Error && err.name === "AssertionError";
+      const nonRecoverable =
+        err instanceof Error && (err.name === "AssertionError" || err.name === "FlowAbort");
       if (err instanceof AmbiguousError) {
         const latest = (await safeTree(client)) ?? tree;
         const png = hooks.shotOnFail ? await captureFailureShot(client) : undefined;
@@ -854,11 +859,13 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         (err.code === "budget" ||
           err.code === "timeout" ||
           err.code === "locked" ||
+          err.code === "aborted" ||
           err.code === "scope_not_found")
       ) {
         throw err;
       }
     }
+    await budgets.checkAbort?.();
 
     // One rung per retry, in contract order. A rung that cannot act is free;
     // `maxRecover` bounds rungs that actually perform an action.

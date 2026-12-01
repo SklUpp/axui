@@ -6,6 +6,7 @@ import type { BridgeClient } from "./client.ts";
 import { BridgeError } from "./client.ts";
 import { UsageError } from "./args.ts";
 import {
+  HudSession,
   OpError,
   appsFromValue,
   checkResult,
@@ -62,6 +63,10 @@ export interface DoOptions {
   maxActions?: number;
   keep?: boolean;
   lock?: boolean;
+  /** Show the on-device HUD and poll its abort flag while the run is active. */
+  hud?: boolean;
+  /** Let the HUD session release the lock and clean up on SIGINT/SIGTERM. */
+  hudSignals?: boolean;
   /** R1: launch this app (pkg or label) before the first segment. */
   app?: string;
   within?: Selector;
@@ -411,9 +416,11 @@ async function pollForChange(
   candidate: Selector | null,
   beforePresent: boolean,
   deadline: number,
+  aborted?: () => void,
 ): Promise<ChangeOutcome> {
   const until = Math.min(deadline, Date.now() + Math.min(VERIFY_TIMEOUT_MS, 4000));
   for (;;) {
+    aborted?.();
     const tree = await dumpTree(client);
     const present = candidate === null ? false : AxSelect.first(tree.root, candidate) !== null;
     if (treeChanged(before, snapshot(tree)) || (candidate !== null && beforePresent && !present)) {
@@ -531,12 +538,14 @@ async function locate(
     first?: boolean;
     sid?: string;
     node?: string;
+    aborted?: () => void;
   },
 ): Promise<Located> {
   const warnings: string[] = [];
   let scrolls = 0;
   let tree = await dumpTree(client);
   for (;;) {
+    opts.aborted?.();
     const analysis = analyzeTree(tree, { query, hints: false });
     const resolved = resolveCandidates(tree, {
       query,
@@ -624,7 +633,7 @@ async function locate(
     }
     if (nodeScrolled) {
       scrolls++;
-      const outcome = await pollForChange(client, before, null, false, opts.deadline);
+      const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
       tree = outcome.tree;
       if (outcome.changed) {
         warnings.push(`node-scrolled ${scrolls} time(s) to find ${JSON.stringify(query)}`);
@@ -640,7 +649,7 @@ async function locate(
     const points = swipePoints(scrollable.bounds, "up");
     await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
     scrolls++;
-    const outcome = await pollForChange(client, before, null, false, opts.deadline);
+    const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
     tree = outcome.tree;
     if (!outcome.changed) {
       throw new DoAbort(1, `scroll did not change the screen while searching for ${JSON.stringify(query)}`);
@@ -768,6 +777,20 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     warnings: warnings.length,
   });
 
+  const hud = options.hud === true
+    ? new HudSession(client, { lock: options.lock === true, signals: options.hudSignals === true })
+    : null;
+  const guardAbort = async (): Promise<void> => {
+    if (hud !== null && (hud.isAborted() || (await hud.check()))) {
+      throw new DoAbort(1, "aborted by user", "aborted");
+    }
+  };
+  const checkAborted = (): void => {
+    if (hud !== null && hud.isAborted()) {
+      throw new DoAbort(1, "aborted by user", "aborted");
+    }
+  };
+
   try {
     if (dryRun) {
       if (options.app !== undefined) {
@@ -889,6 +912,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       if (!verified) throw new DoAbort(1, `open ${JSON.stringify(options.app)} landed on ${tree.pkg}`);
     }
 
+    if (hud !== null) {
+      await hud.start(appPkg === "" ? "auto" : `app: ${appPkg}`);
+    }
+
     const executeSegment = async (segment: DoSegment, index: number): Promise<void> => {
       if (Date.now() >= deadline) throw new DoAbort(4, `timeout before segment ${index + 1}`, "timeout");
       const started = Date.now();
@@ -904,6 +931,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         first: options.first === true,
         ...(options.sid === undefined ? {} : { sid: options.sid }),
         ...(options.node === undefined ? {} : { node: options.node }),
+        aborted: checkAborted,
       };
       switch (segment.action) {
         case "open": {
@@ -964,7 +992,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
               continue;
             }
-            const outcome = await pollForChange(client, before, choice.selector, beforePresent, deadline);
+            const outcome = await pollForChange(client, before, choice.selector, beforePresent, deadline, checkAborted);
             verified = outcome.changed;
             flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
             if (verified) break;
@@ -1096,7 +1124,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (primary) stepWarnings.push(...primary.warnings);
           else stepWarnings.push("no current match; waiting on a broad word selector without scrolling");
           const timeout = Math.min(WAIT_TIMEOUT_MS, Math.max(1, deadline - Date.now()));
-          const result = await waitForSelector(client, selector, { timeoutMs: timeout });
+          const result = await waitForSelector(client, selector, { timeoutMs: timeout, checkAbort: checkAborted });
           flowSteps.push({ waitFor: { sel: selector, timeoutMs: timeout } });
           steps.push({
             action: "wait",
@@ -1132,7 +1160,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               }
               throw err;
             }
-            const verified = (await pollForChange(client, before, null, false, deadline)).changed;
+            const verified = (await pollForChange(client, before, null, false, deadline, checkAborted)).changed;
             flowSteps.push({ log: `node scroll ${forward ? "forward" : "backward"}` });
             steps.push({
               action: "swipe",
@@ -1148,7 +1176,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           const points = swipePoints(scrollBounds(tree, within), segment.direction);
           const before = snapshot(tree);
           await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
-          const verified = (await pollForChange(client, before, null, false, deadline)).changed;
+          const verified = (await pollForChange(client, before, null, false, deadline, checkAborted)).changed;
           flowSteps.push({ swipe: { ...points, ms: 300 } });
           steps.push({
             action: "swipe",
@@ -1165,6 +1193,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     };
 
     const attemptStep = async (segment: DoSegment, index: number): Promise<void> => {
+      await guardAbort();
       const snapshotMark = mark();
       try {
         await executeSegment(segment, index);
@@ -1192,6 +1221,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
 
     for (const [index, segment] of segments.entries()) {
       const target = targetLabel(segment);
+      if (hud !== null) {
+        const label = target === undefined ? segment.action : `${segment.action} ${target}`;
+        await hud.update(`step ${index + 1}/${segments.length}: ${label}`);
+      }
       const outcome = await runWithRecovery({
             client,
             journal,
@@ -1210,6 +1243,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               allowRelaunch: options.app !== undefined,
               ...(within === undefined ? {} : { within }),
               countAction,
+              checkAbort: checkAborted,
               state: budgetState,
             },
             attempt: () => attemptStep(segment, index),
@@ -1223,6 +1257,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       }
       completedSegments.push(segment);
     }
+    await guardAbort();
     return makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
   } catch (err) {
     if (err instanceof BridgeError) throw err;
@@ -1272,5 +1307,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       return result;
     }
     throw err;
+  } finally {
+    await hud?.end();
   }
 }

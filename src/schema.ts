@@ -154,13 +154,15 @@ export const SCHEMA: SchemaDoc = {
       name: "auto",
       summary: "Execute a deterministic goal (open/click/type/wait/swipe/scroll) with verification.",
       usage:
-        'ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
+        'ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
         '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
         '          [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
         { name: "lock", type: "boolean", note: "block user input until the run ends" },
+        { name: "hud", type: "boolean", note: "show the HUD; default with --app or --lock" },
+        { name: "no-hud", type: "boolean", note: "never show the HUD" },
         { name: "timeout", type: "number", default: 30000 },
         { name: "max-scroll", type: "number", default: 5 },
         { name: "max-actions", type: "number", default: 25 },
@@ -185,12 +187,15 @@ export const SCHEMA: SchemaDoc = {
       name: "flow",
       summary: "Run, record, or scaffold a JSON flow file.",
       usage:
-        "ax flow run <flow.json> [--lock] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]\n" +
+        "ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]\n" +
         "ax flow record [-o flow.json] [--duration 15000] [--json]\n" +
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
       flags: [
         { name: "lock", type: "boolean", note: "run: block user input until the run ends" },
+        { name: "hud", type: "boolean", note: "run: show the HUD; default with --app or --lock" },
+        { name: "no-hud", type: "boolean", note: "run: never show the HUD" },
+        { name: "app", type: "string", note: "run: launch this package or label first" },
         { name: "var", type: "string", note: "run: template variable k=v" },
         { name: "within", type: "string", note: "run: scope every target lookup" },
         { name: "journal", type: "string", note: "run: append JSONL attempts to this path" },
