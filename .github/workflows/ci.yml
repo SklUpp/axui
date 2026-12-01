@@ -94,10 +94,7 @@ jobs:
           script: |
             adb install -r android/testapp/build/outputs/apk/debug/testapp-debug.apk
             adb shell am start -W -n dev.axui.testapp/.MainActivity
-            if [ -z "$(adb shell pidof dev.axui.testapp | tr -d '\r')" ]; then
-              echo "dev.axui.testapp did not stay running" >&2
-              exit 1
-            fi
+            adb shell pidof dev.axui.testapp >/dev/null || { echo "dev.axui.testapp did not stay running" >&2; exit 1; }
             bash scripts/emulator-e2e.sh android/app/build/outputs/apk/debug/app-debug.apk
             bash scripts/bench-emulator.sh
       - name: Upload benchmark results
