@@ -19,7 +19,7 @@ export interface ParsedArgv {
   flags: Flag[];
 }
 
-/** Flags that consume the next token as their value (selector flags included). */
+/** Flags that consume the next token as their value (including act target flags). */
 export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   // selector
   text: true,
@@ -60,6 +60,18 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   expect: true,
   "max-scroll": true,
   "max-actions": true,
+  duration: true,
+  node: true,
+  at: true,
+  value: true,
+  name: true,
+  direction: true,
+  from: true,
+  to: true,
+  path: true,
+  steps: true,
+  appear: true,
+  gone: true,
 };
 
 const SHORT_FLAGS: Readonly<Record<string, true>> = { o: true, h: true };

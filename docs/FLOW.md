@@ -100,7 +100,7 @@ actions never change the exit code).
 A guard stays quiet for `cooldownMs` (default 1000) after firing, so a selector that
 never disappears cannot loop. Actor timeouts are 5 s. Guard failures (stale nodes,
 bridge errors) are logged and never fail the flow. Guards run only in flows; the
-`ax run` script API has no guard hook.
+`ax script` script API has no guard hook.
 
 Guards are a fallback, not a control-flow tool: write explicit steps whenever the
 screen is predictable.
@@ -174,15 +174,15 @@ output is human-readable. A failing flow exits with the matching CLI code
 
 ## Scaffold
 
-`ax scaffold` reads the current screen and writes a starter flow with a `launch`,
+`ax flow scaffold` reads the current screen and writes a starter flow with a `launch`,
 up to eight `waitFor` placeholders built from distinct interactive labels, and a
 final `{ "log": "TODO" }`:
 
 ```sh
-ax scaffold                        # JSON skeleton on stdout, note on stderr
-ax scaffold -o flow.json           # write the file, note on stderr
-ax scaffold -o flow.json --force   # overwrite an existing file
-ax scaffold --json                 # stdout stays pure JSON
+ax flow scaffold                        # JSON skeleton on stdout, note on stderr
+ax flow scaffold -o flow.json           # write the file, note on stderr
+ax flow scaffold -o flow.json --force   # overwrite an existing file
+ax flow scaffold --json                 # stdout stays pure JSON
 ```
 
 It never clicks anything. Each `waitFor` uses the strongest field the node itself

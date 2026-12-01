@@ -15,67 +15,67 @@ A token comes from the app or `ax pair <token>`; `AX_URL`/`AX_TOKEN` override co
 `AX_TRACE=/path/calls.jsonl` appends one JSON line per device call (`ts, op, ms, ok,
 code, bytes`); trace I/O errors are stderr warnings only.
 
-Use `ax tree --interactive --json` for a pruned action map, `ax tree --json --since <hash>`
-for `unchanged:true` or a sid delta, and `ax batch --json '<steps>'` to run ordered
+Use `ax inspect --full --interactive --json` for a pruned action map, `ax inspect --full --json --since <hash>`
+for `unchanged:true` or a sid delta, and `ax act --json --steps '<steps>'` to run ordered
 `act`/`idle`/`swipe`/`key`/`tree` steps (or `click`/`longClick`/`setText`/`scroll`/`check`/
-`uncheck`/`focus`/`imeEnter`/`paste`/`copy`/`cut` aliases) in one round trip. `ax current`
+`uncheck`/`focus`/`imeEnter`/`paste`/`copy`/`cut` aliases) in one round trip. `ax inspect`
 reports the foreground pkg/activity, `ax clipboard [get|set <text>]` moves clipboard text,
-`ax gesture --path "x,y;x,y;..."` draws one stroke, and `ax record [-o flow.json]` turns
+`ax act gesture --path "x,y;x,y;..."` draws one stroke, and `ax flow record [-o flow.json]` turns
 live clicks and typing into a runnable flow.
 
 ## 2. Map first, then act
 
 ```sh
-ax screen --json                       # compact map of interactive nodes
-ax find --text Login --json            # targeted lookup when you know the text
-ax click --key 0.3                     # act on the exact node you just saw
+ax inspect --json                       # compact map of interactive nodes
+ax inspect --query Login --json         # word lookup with selector advice
+ax act click --node 0.3                     # act on the exact node you just saw
 ```
 
-`ax screen --json` returns `{pkg, activity, screen, rotation, ts, nodes, truncated}`.
+`ax inspect --json` returns `{pkg, activity, screen, rotation, ts, nodes, truncated}`.
 Each node has `key`, `cls`, `text`, `desc`, `label`, `bounds`, and state flags. The
 `label` is the first non-empty text/desc among the node and its descendants, so a
 container reports the most useful child label. `truncated` means the map hit the
-`--max` cap (default 80); raise `--max` or narrow with `ax find`.
+`--max` cap (default 80); raise `--max` or narrow with `ax inspect --query`.
 
-Nodes also carry a stable `sid` (identity hash) and `focused`; `ax tree --json` exposes a root `hash`
+Nodes also carry a stable `sid` (identity hash) and `focused`; `ax inspect --full --json` exposes a root `hash`
 over the full tree (including invisible subtrees and focus/geometry), so it can change without a new
 screen. `ax act --sid S` survives tree shifts that invalidate `key`.
 
-Prefer `ax act --click --key 0.3 --verify-pkg com.example.app`: it performs the action and waits for
-the expected package/text to appear, so a single call proves the transition. Add `--verify-text S` or
-`--verify-gone` when the package stays the same. `ax act` also takes `--sid`, `--scroll`, `--check`,
-`--ime-enter`, `--paste`, `--copy`, `--cut`, `--focus`, and `--idem K` for safe retries. When the screen
-may still be animating, call `ax idle --json` first and wait for `stable:true`.
+Prefer `ax act click --node 0.3 --verify-pkg com.example.app`: it performs the action and waits for
+the expected package/text to appear, so a single call proves the transition. Add `--appear S` or
+`--gone <key>` when the package stays the same. `ax act` also takes `--sid`, `--direction` for
+scroll/swipe, `check`/`uncheck`/`imeEnter`/`paste`/`copy`/`cut`/`focus` actions, and `--idem K`
+for safe retries on device actions. When the screen
+may still be animating, call `ax inspect --wait-idle --json` first and wait for `stable:true`.
 
-Prefer `--key` for actions. A key is only valid for the tree it came from, so when the
-screen changes, dump a fresh map. For multi-step work, one `ax run` script or one
+Prefer `--node` for keyed actions. A key is only valid for the tree it came from, so when the
+screen changes, dump a fresh map. For multi-step work, one `ax script` script or one
 `ax flow` file is more reliable than several process invocations.
 
 Flow files can declare `guards` (dialog dismissers evaluated before every step, with a
 per-guard cooldown) and `retry` groups, and clicks accept `verifyGone`/`verifyPkg`/
 `verifyText` so a step fails when the transition did not happen. Start a new flow with
-`ax scaffold --json` (or `ax scaffold -o flow.json`) to get a launch + `waitFor`
+`ax flow scaffold --json` (or `ax flow scaffold -o flow.json`) to get a launch + `waitFor`
 skeleton from the live screen, then replace the placeholder labels with stable ids.
-Guards are flow-only; `ax run` scripts have no equivalent hook.
+Guards are flow-only; `ax script` scripts have no equivalent hook.
 
 ## 3. Analysis-first workflow
 
 Let the program analyze the whole interface and execute deterministic steps before reaching for
-selector flags:
+explicit act targets:
 
 ```sh
-ax analyze --query "Login" --json                      # full nested tree search + selector advice
-ax do "open com.example.app; type bob into username; click Login" --json
-ax do "click Hidden item" --max-scroll 5 --json        # scrolls when the target is absent
-ax do "open Settings; click Wi-Fi" --dry-run --json    # print the flow without acting
+ax inspect --query "Login" --json                      # full nested tree search + selector advice
+ax auto "open com.example.app; type bob into username; click Login" --json
+ax auto "click Hidden item" --max-scroll 5 --json        # scrolls when the target is absent
+ax auto "open Settings; click Wi-Fi" --dry-run --json    # print the flow without acting
 ```
 
-`ax analyze` dumps the full tree including invisible nodes and reports every matching node (and descendants of a matching container), the ancestor
+`ax inspect --query` dumps the full tree including invisible nodes and reports every matching node (and descendants of a matching container), the ancestor
 path, `id > desc > text > cls+text > boundsInside` candidates checked for uniqueness, and the
-nearest action target. Without `--query` it prints a summary of classes, depths, interactive and
-editable nodes, and duplicate labels.
+nearest action target. Without `--query`, `ax inspect` prints the compact interactive map.
 
-`ax do` accepts `open`, `click`/`tap`, `long`, `type … into …`, `wait`, `swipe`, and
+`ax auto` accepts `open`, `click`/`tap`, `long`, `type … into …`, `wait`, `swipe`, and
 `scroll up|down`, separated by `;` or `->` (Russian `открой`, `нажми`, `введи … в …` also work).
 Each segment re-analyzes the full tree, uses the nearest clickable ancestor (or an editable node for
 typing), prefers a selector unique in the current tree, and falls back to `boundsInside` with a
@@ -102,8 +102,8 @@ actions with `stale_key`, and the CLI retries only briefly. Waits should target 
 new screen explicitly:
 
 ```sh
-ax wait --json --text "Welcome" --timeout 10000     # appears
-ax wait --json --text "Sign in" --gone --timeout 5000
+ax act wait --json --text "Welcome" --timeout 10000     # appears
+ax act wait --json --gone 0.7 --timeout 5000            # this tree key disappears
 ```
 
 A timeout exits 4; with `--json` stdout is `{"found":false,"ms":…}`.
@@ -111,7 +111,7 @@ A timeout exits 4; with `--json` stdout is `{"found":false,"ms":…}`.
 ## 5. Output and exit codes
 
 Human output goes to stderr. `--json`, `--brief`, and `ax schema` write exactly one
-JSON document to stdout; `--flat` writes TSV; `ax watch --json` streams one JSON
+JSON document to stdout; `ax watch --json` streams one JSON
 object per line (JSONL). Never parse stderr, and never expect extra stdout lines in
 JSON modes.
 
@@ -125,14 +125,14 @@ JSON modes.
 | 5 | assertion failed (flows) |
 
 Mutating commands emit `{"ok":true,"action":…,…}` on stdout:
-`click`, `type`, `swipe`, `key`, `launch`, `screenshot`.
+`act`, `auto`, `flow`, `open`, `screenshot`, `lock`.
 
-`ax launch` needs the **Display over other apps** grant (`SYSTEM_ALERT_WINDOW`) for reliable
+`ax open` needs the **Display over other apps** grant (`SYSTEM_ALERT_WINDOW`) for reliable
 background starts on API 29+; without it the op retries/HOMEs and can time out on system
 screens. Grant it via MainActivity’s “Allow launching apps” button or
 `adb shell appops set dev.axui.bridge SYSTEM_ALERT_WINDOW allow`.
 
-One human-mode exception writes to stdout: `ax shot` prints the PNG filename there
+One human-mode exception writes to stdout: `ax screenshot` prints the PNG filename there
 (`--json` switches it to the screenshot document).
 
 On failure, JSON modes still write exactly one document to stdout —
@@ -176,16 +176,16 @@ Call `ax_inspect` once (optionally with a `query`), then `ax_auto` with a schema
 - Screenshots may contain secrets (tokens, messages, personal data). Keep them out of
   logs and reports unless asked.
 - Don't retry a failed tap blindly: re-map the screen and decide again.
-- Stop automation with `ax off` (or the `ax_service {op:"disable"}` MCP tool), the **Stop** action on the
-  `axbridge` notification, or Accessibility settings. `ax off` exits 0 once the bridge
+- Stop automation with `ax disable` (or the `ax_service {op:"disable"}` MCP tool), the **Stop** action on the
+  `axbridge` notification, or Accessibility settings. `ax disable` exits 0 once the bridge
   stops answering, including when it was already off.
 - Block user input only when the user explicitly asks for it (`ax lock on`, or
-  `ax do --lock` / `ax flow run --lock` for one run). Always unlock afterwards: the CLI
+  `ax auto --lock` / `ax flow run --lock` for one run). Always unlock afterwards: the CLI
   wrappers do it in a `finally`, MCP callers must use `ax_service {op:"unlock"}`. The overlay
   auto-expires, and its Unlock button, the notification Unlock action, and hardware
   Back/Home all remain available. Node actions and node `scroll` keep working; `swipe`,
-  `gesture`, `click --xy`, and click coordinate fallbacks fail with a `locked` error, and
-  `do`/flow swipe goals fail fast with "gestures are unavailable while input is locked".
+  `gesture`, `act click --at`, and click coordinate fallbacks fail with a `locked` error, and
+  `auto`/flow swipe goals fail fast with "gestures are unavailable while input is locked".
   `lock` is answered off the op queue, so it is installed before the next action; the
   notification's **Lock 1 min**/**Unlock** action and the same buttons on the app screen
   are manual equivalents.

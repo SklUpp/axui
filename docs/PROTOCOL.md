@@ -220,7 +220,7 @@ it expires execution stops and the value carries `timedOut:true`. Each result us
 shape: `{results:[{op, ok, result?, code?, error?, ms}], ok, ms}` where `ok` is true only when every
 executed step succeeded. A failing step stops the sequence unless `continueOnError:true`.
 
-`ax batch <json|-> [--json]` takes a JSON array of steps (or `{steps, continueOnError, timeoutMs}`), or `-`
+`ax act --steps <json|@file|-> [--json]` takes a JSON array of steps (or `{steps, continueOnError, timeoutMs}`), `@file`, or `-`
 for stdin. Exit is 0 when all steps are ok, 4 when the batch timed out, else 1. JSON mode prints exactly
 the result object; human mode prints one line per step on stderr.
 
@@ -273,7 +273,7 @@ Protocol v3 additionally uses the `device_error` detail `unsupported_action` (AP
   "Input: not locked".
 
 `ax lock` exits 0 with one JSON document (`--json`) or a stderr note; a device refusal is
-exit 1 and an unreachable bridge exit 3. `ax do --lock` and `ax flow run --lock` lock before
+exit 1 and an unreachable bridge exit 3. `ax auto --lock` and `ax flow run --lock` lock before
 the first action and unlock in a `finally`, including errors and SIGINT/SIGTERM (exit
 130/143 after unlocking); `--dry-run` never locks.
 
@@ -284,69 +284,62 @@ ax pair <token>                          store token (also: AX_TOKEN / AX_URL en
 ax init                                  create empty config
 ax doctor [--json]                       check app server, token, service state, termux deps
 ax status [--json]                       /health summary
-ax off [--json]                          shut the bridge down (stop switch) and exit 0 once `/health` fails
-ax lock [on|off] [--message S] [--timeout 60000] [--json]  block/report/unlock user input
-ax apps                                  launchable packages
-ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
-ax tree [--json|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
-ax find [selector flags] [--all] [--json]
-ax analyze [--query WORD] [--depth N] [--all] [--json]
-ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--shot-on-fail] [--json]
-ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000]
-ax type [selector flags] --text S [--clear]
-ax swipe X1 Y1 X2 Y2 [--ms 300]
-ax key <name>
-ax idle [--timeout 2000] [--quiet 300] [--json]
-ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
-ax windows [--json]
-ax current [--json]
+ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
+ax act <action> [target flags] [--json]  one verified action; actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
+ax act --steps <json|@file|-> [--json]   ordered device-side steps in one round trip
+ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--shot-on-fail] [--json]
+ax flow run <flow.json> [--lock] [--var k=v ...] [--json]
+ax flow record [-o flow.json] [--duration 15000] [--json]
+ax flow scaffold [-o flow.json] [--force] [--json]
+ax script <file.js> [args...]
+ax screenshot [-o file.png] [--scale 1] [--json]
+ax open <pkg|label> [--timeout 10000]  start app and wait until its window is active
+ax apps [--json]                         launchable packages
+ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
+ax disable [--json]                      shut the bridge down (stop switch)
+ax watch [--interval 400] [--count N] [--json]
 ax clipboard [get | set <text>] [--json]
-ax gesture --path "x,y;x,y;..." [--ms 400] [--json]
-ax record [-o flow.json] [--duration 15000] [--json]
-ax batch <json|-> [--json]
-ax shot [-o file.png] [--scale 1]
-ax watch [--interval 400] [--json] [--count N]
-ax run <file.js> [-- args...]
-ax flow run <flow.json> [--lock] [--json] [--var k=v ...]
-ax scaffold [-o flow.json] [--force] [--json]
 ax shell
+ax schema
+ax mcp
+ax help
 ```
 
-`ax off` exits 0 once `/health` stops answering; a bridge that was already off also exits 0 (it prints
+`ax inspect` prints the compact map by default, the raw tree with `--full`, and a word query with
+`--query`. `--depth`, `--interactive`, and `--since` require `--full`; `--max` applies only to the
+compact map.
+
+`ax disable` exits 0 once `/health` stops answering; a bridge that was already off also exits 0 (it prints
 `bridge already off`). It exits 1 if `/health` still answers after 3 s, 3 when the token is rejected,
 and 1 on a pre-v3 bridge that answers `unknown op` (the error says which APK version is needed).
 
-Selector flags build one AND-group: `--text S --text-contains S --text-regex S --id S --id-contains S
---desc S --desc-contains S --cls S --pkg S --clickable --scrollable --editable --checked --enabled
---bounds L,T,R,B --inside L,T,R,B --area-min N --area-max N --depth N [--or]...`; `--or` starts a new
-group. Positional shorthand when no flags: `#id` id exact, `~desc` desc exact, `.cls` cls exact,
-`*sub` textContains, `==text` text exact, anything else text exact.
+`ax act` takes one action positional: `click`, `long`, `type`, `swipe`, `key`, `scroll`, `check`,
+`uncheck`, `imeEnter`, `paste`, `copy`, `cut`, `focus`, `wait`, or `gesture`. Targets: `--node K`
+(tree key), `--sid S`, `--text S`/`--desc S`/`--id S`/`--cls S`, or `--at x,y` for clicks. Action
+values: `--value S` (type, with optional `--clear`), `--name K` (key), `--direction up|down|left|right`
+(scroll/swipe), `--from x,y --to x,y` (swipe), `--path "x,y;..."` (gesture), `--ms N` (swipe/gesture).
+A selector target resolves the first match to its `key` plus an `expect` guard.
 
-`ax act` takes exactly one action flag: `--click --long --scroll <dir> --check --uncheck --ime-enter
---paste --copy --cut --focus`. Selector mode resolves the first match to its `key` plus an `expect` guard;
-`--key K`/`--sid S` act directly. Verify flags: `--verify-gone` (bare) or `--verify-gone=<key>` (the
-value is only accepted in the equals form, so a bare flag never consumes the next token); the bare form
-verifies the acted node disappeared. Also `--verify-text S`, `--verify-pkg P`, `--timeout 3000`, and
-`--idem K` for idempotency.
+Verification flags: `--gone K` (that tree key must disappear), `--appear S` (text must appear),
+`--verify-pkg P`, `--timeout 5000`, and `--idem K` for device actions.
 JSON output is `{ok, action, key, sid, text, verified, deduped, observed, ms, acted}`. Exit is `0`
 when no verify flag was supplied (the action itself succeeded) and `5` when verify flags were supplied
 and the verdict is `verified:false`; that JSON then carries `ok:false`, `code:"assertion"`, and
-`error:"verification failed"` while keeping the observed data. `click` and `type` remain fire-and-forget
-and always exit 0 on a successful device op.
+`error:"verification failed"` while keeping the observed data.
 
-### 5.1 `analyze` and `do`
+### 5.1 `inspect --query` and `auto`
 
-`ax analyze` dumps the visible tree by default (the same domain `click` uses) and searches it
+`ax inspect --query` dumps the visible tree by default and searches it
 case-insensitively in `text`, `desc`, `id`, and `cls`; `--all` also includes nodes marked invisible.
 Every self-match is reported with its ancestor path and descendants of a matching
 container are reported as `matchedBy:"ancestor"`. Selector candidates (`id`, `desc`, `text`,
 `cls+text`, `boundsInside`) are checked with the real matcher; `unique` means exactly one node in the
 tree matches. `recommended` follows `id > desc > text > cls+text > boundsInside` and `actionHint`
 is `type` for editable nodes, `scroll` for scroll-only nodes, otherwise `click` on the nearest
-clickable ancestor. Without `--query` it prints a summary (counts by class/depth, interactive and
-editable nodes, duplicate labels). No matches is still exit 0 with an empty list.
+clickable ancestor. Without `--query`, `ax inspect` prints the compact interactive map. No matches
+is still exit 0 with an empty list.
 
-`ax do` executes a deterministic goal. Segments are separated by `;` or `->`:
+`ax auto` executes a deterministic goal. Segments are separated by `;` or `->`:
 
 ```
 open <pkg|app label>            resolve labels via apps (exact, then contains; ambiguous = exit 2)
@@ -358,8 +351,8 @@ swipe up|down|left|right
 scroll up|down                  scroll down = finger up
 ```
 
-Each segment observes the visible tree (the same domain `click` uses) and analyzes it by word. `ax analyze --all` still includes invisible nodes for inspection. If the target is absent and a
-scrollable container exists, `ax do` scrolls it by node action up to `--max-scroll` times and
+Each segment observes the visible tree (the same domain `click` uses) and analyzes it by word. `ax inspect --query W --all` still includes invisible nodes for inspection. If the target is absent and a
+scrollable container exists, `ax auto` scrolls it by node action up to `--max-scroll` times and
 re-analyzes; it falls back to a swipe only when input is unlocked. While input is locked, explicit
 `swipe`/`scroll`-goal handling uses node scroll for `scroll up|down` and fails `swipe` immediately
 with "gestures are unavailable while input is locked". It chooses
@@ -375,7 +368,7 @@ without one, only the primary selector is attempted. Limits are `--max-actions` 
 unless the goal says so, and never presses back/home. It will change device settings when the goal
 explicitly asks.
 
-`--dry-run` prints the planned flow without acting; `--lock` (with optional `--lock-message`) locks
+`--dry-run` prints the planned flow without acting; `--lock` locks
 input before the first action and unlocks in a `finally`, including errors and SIGINT/SIGTERM.
 A temp flow is written under the OS temp dir only with `--keep` (for audit); otherwise nothing is
 written. JSON output is one document with `ok`, `steps`, `warnings`,
@@ -387,7 +380,7 @@ unverified/not found, `2` usage/ambiguous/unsupported, `3` bridge unreachable, `
 Exit codes: `0` ok, `1` device/op error, `2` usage, `3` bridge unreachable/service off, `4` timeout,
 `5` assertion failed (flows and `act` with verify flags).
 
-## 6. Script runner (`ax run`)
+## 6. Script runner (`ax script`)
 
 Bun script with globals injected. The whole API is **async** (every device interaction is an HTTP round
 trip), so scripts use `await`:
@@ -454,11 +447,11 @@ written by `setVar`/`screenshot.var` reach later steps; `--var k=v` overrides `v
 - `guards` (max 8) are checked before every step: `{sel, action: click|back|home, cooldownMs}` performs
   the action once, logs `guard: ...` to stderr, and never fails the flow.
 
-`--json` prints one line per step: `{index, step, ok, ms, value?, error?}`. `ax scaffold [-o file]
+`--json` prints one line per step: `{index, step, ok, ms, value?, error?}`. `ax flow scaffold [-o file]
 [--force]` turns the current screen into a `{app, steps:[launch, waitFor...]}` skeleton; it refuses to
 overwrite an existing file without `--force`.
 
-## 8. Recording input (`ax record`)
+## 8. Recording input (`ax flow record`)
 
 The recorder first fetches the retained `/events` ring once (`since=0&wait=0`) and takes
 `cutoff` = the newest event `ts` in that page (0 when empty). It then collects for

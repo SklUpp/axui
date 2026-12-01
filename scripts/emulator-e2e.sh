@@ -15,7 +15,7 @@ ok() { echo "PASS: $*"; }
 
 ax() { bun src/cli.ts "$@"; }
 
-# Same two settings `ax off` later has to undo; reused for the re-enable check.
+# Same two settings `ax disable` later has to undo; reused for the re-enable check.
 enable_service() {
   adb shell settings put secure enabled_accessibility_services "$SERVICE"
   adb shell settings put secure accessibility_enabled 1
@@ -71,91 +71,94 @@ ax status 2>&1 | grep -q "overlay" || fail "status does not report overlay"
 ok "status"
 
 echo "== tree of the bridge app"
-TREE=$(ax tree --json)
+TREE=$(ax inspect --full --json)
 echo "$TREE" | jq -e '.pkg == "dev.axui.bridge"' >/dev/null || fail "tree pkg: $(echo "$TREE" | jq -r '.pkg')"
 echo "$TREE" | jq -e '[.root | recurse(.children[]?)] | length > 5' >/dev/null || fail "tree too small"
 ok "tree"
 
 echo "== idle + act with verification + windows"
-ax idle --json --timeout 5000 | jq -e '.stable == true' >/dev/null || fail "idle did not report stable"
-ax act --json --text "Open accessibility settings" --click --verify-pkg com.android.settings \
+ax inspect --wait-idle --json | jq -e '.stable == true' >/dev/null || fail "idle did not report stable"
+# The setup button is above the fold: resolve it from the visible map, never scroll first.
+SETTINGS_BTN=$(ax inspect --json | jq -r '[.nodes[] | select(.label == "Open accessibility settings")][0].key')
+[ -n "$SETTINGS_BTN" ] && [ "$SETTINGS_BTN" != "null" ] || fail "settings button is not visible without scrolling"
+ax act click --node "$SETTINGS_BTN" --json --verify-pkg com.android.settings \
   >"$WORK/act.out" 2>"$WORK/act.err" || fail "act click failed: $(cat "$WORK/act.err")"
 jq -e '.ok == true and .verified == true and .action == "click"' "$WORK/act.out" >/dev/null \
   || fail "act json: $(cat "$WORK/act.out")"
-ax key back >/dev/null || fail "key back after act failed"
+ax act key --name back >/dev/null || fail "key back after act failed"
 sleep 1
-ax launch "$PKG" >/dev/null || fail "relaunch after act failed"
-ax windows --json | jq -e '.activeId' >/dev/null || fail "windows missing activeId"
+ax open "$PKG" >/dev/null || fail "relaunch after act failed"
+ax inspect --windows --json | jq -e '.activeId' >/dev/null || fail "windows missing activeId"
 ok "idle/act/windows"
 
 echo "== tree filters, delta, batch"
-FULL_N=$(ax tree --json | jq '[.root | recurse(.children[]?)] | length')
-INT_N=$(ax tree --interactive --json | jq '[.root | recurse(.children[]?)] | length')
+FULL_N=$(ax inspect --full --json | jq '[.root | recurse(.children[]?)] | length')
+INT_N=$(ax inspect --full --json --interactive | jq '[.root | recurse(.children[]?)] | length')
 [ "$INT_N" -lt "$FULL_N" ] || fail "interactive tree not smaller ($INT_N >= $FULL_N)"
-ok "tree --interactive"
+ok "inspect --full --interactive"
 
-H=$(ax tree --json | jq -r '.hash')
-ax tree --json --since "$H" | jq -e --arg h "$H" '.unchanged == true and .hash == $h' >/dev/null \
+H=$(ax inspect --full --json | jq -r '.hash')
+ax inspect --full --json --since "$H" | jq -e --arg h "$H" '.unchanged == true and .hash == $h' >/dev/null \
   || fail "tree --since did not report unchanged"
 ok "tree --since"
 
-CLICK_KEY=$(ax tree --json | jq -r '[.root | recurse(.children[]?) | select(.text == "Open accessibility settings")][0].key')
+CLICK_KEY=$(ax inspect --full --json | jq -r '[.root | recurse(.children[]?) | select(.text == "Open accessibility settings")][0].key')
 [ -n "$CLICK_KEY" ] && [ "$CLICK_KEY" != "null" ] || fail "settings button key missing"
 BATCH_JSON=$(jq -nc --arg k "$CLICK_KEY" \
   '{steps:[{op:"act",args:{key:$k,action:"click"}},{op:"idle",args:{timeoutMs:1000}},{op:"key",args:{name:"back"}}]}')
-ax batch --json "$BATCH_JSON" >"$WORK/batch.out" || fail "batch failed: $(cat "$WORK/batch.out")"
+ax act --json --steps "$BATCH_JSON" >"$WORK/batch.out" || fail "batch failed: $(cat "$WORK/batch.out")"
 jq -e '.ok == true and (.results | length == 3) and ([.results[].ok] | all)' "$WORK/batch.out" >/dev/null \
   || fail "batch json: $(cat "$WORK/batch.out")"
 
 # `key back` leaves a transitional screen; wait for the bridge window and its
 # self-test input again before reading keys from that tree.
-ax launch "$PKG" >/dev/null || fail "relaunch after batch failed"
-ax wait --json --desc selftest-input --timeout 10000 | jq -e '.found == true' >/dev/null \
+ax open "$PKG" >/dev/null || fail "relaunch after batch failed"
+ax act wait --json --desc selftest-input --timeout 10000 | jq -e '.found == true' >/dev/null \
   || fail "selftest input did not return after batch"
 
-ALIAS_INPUT_KEY=$(ax tree --json | jq -r '[.root | recurse(.children[]?) | select(.desc == "selftest-input")][0].key')
+ALIAS_INPUT_KEY=$(ax inspect --full --json | jq -r '[.root | recurse(.children[]?) | select(.desc == "selftest-input")][0].key')
 [ -n "$ALIAS_INPUT_KEY" ] && [ "$ALIAS_INPUT_KEY" != "null" ] || fail "selftest input key missing"
 ALIAS_JSON=$(jq -nc --arg c "$CLICK_KEY" --arg i "$ALIAS_INPUT_KEY" \
   '{steps:[{op:"setText",args:{key:$i,text:"alias"}},{op:"click",args:{key:$c}}]}')
-ax batch --json "$ALIAS_JSON" >"$WORK/batch-alias.out" || fail "alias batch failed: $(cat "$WORK/batch-alias.out")"
+ax act --json --steps "$ALIAS_JSON" >"$WORK/batch-alias.out" || fail "alias batch failed: $(cat "$WORK/batch-alias.out")"
 jq -e '.ok == true and ([.results[].ok] | all) and ([.results[].op] == ["setText","click"])' \
   "$WORK/batch-alias.out" >/dev/null || fail "alias batch json: $(cat "$WORK/batch-alias.out")"
 sleep 1
-ax launch "$PKG" >/dev/null || fail "relaunch after alias batch failed"
-ax wait --json --desc selftest-input --timeout 10000 | jq -e '.found == true' >/dev/null \
+ax open "$PKG" >/dev/null || fail "relaunch after alias batch failed"
+ax act wait --json --desc selftest-input --timeout 10000 | jq -e '.found == true' >/dev/null \
   || fail "selftest input did not return after alias batch"
 ok "batch"
 
 echo "== setText on the self-test input"
-ax type --desc selftest-input --text hello >/dev/null || fail "type failed"
-ax find --desc selftest-input --json | jq -e '.[0].text == "hello"' >/dev/null \
+ax act type --desc selftest-input --value hello >/dev/null || fail "type failed"
+ax inspect --full --json | jq -e '[.root | recurse(.children[]?) | select(.desc == "selftest-input")][0].text == "hello"' >/dev/null \
   || fail "setText not reflected in the tree"
 ok "setText"
 
 echo "== click by node text opens Settings"
-if ! ax click --json "Open accessibility settings" >"$WORK/click.out" 2>"$WORK/click.err"; then
+if ! ax act click --json --text "Open accessibility settings" >"$WORK/click.out" 2>"$WORK/click.err"; then
   echo "--- click stdout" >&2; cat "$WORK/click.out" >&2 || true
   echo "--- click stderr" >&2; cat "$WORK/click.err" >&2 || true
   echo "--- nodes with text/desc" >&2
-  ax tree --json 2>/dev/null | jq -r '[.root | recurse(.children[]?)] | .[] | select(.text != "" or .desc != "") | "\(.key)\t\(.cls)\t\(.text)\t\(.desc)"' >&2 || true
+  ax inspect --full --json 2>/dev/null | jq -r '[.root | recurse(.children[]?)] | .[] | select(.text != "" or .desc != "") | "\(.key)\t\(.cls)\t\(.text)\t\(.desc)"' >&2 || true
   fail "click failed"
 fi
 jq -e '.ok == true and .action == "click"' "$WORK/click.out" >/dev/null || fail "click json: $(cat "$WORK/click.out")"
 sleep 2
-PKG_NOW=$(ax tree --json | jq -r '.pkg')
+PKG_NOW=$(ax inspect --full --json | jq -r '.pkg')
 [ "$PKG_NOW" = "com.android.settings" ] || fail "click did not open Settings (pkg=$PKG_NOW)"
-ax wait --json --gone --text "Open accessibility settings" --timeout 3000 | jq -e '.found == true' >/dev/null \
+ax act wait --json --gone "$CLICK_KEY" --timeout 3000 | jq -e '.found == true' >/dev/null \
   || fail "wait --gone did not see the old screen leave"
 ok "click -> settings"
 
-ax key back >/dev/null || fail "key back failed"
+ax act key --name back >/dev/null || fail "key back failed"
 sleep 1
 
 echo "== launch by package"
-ax launch com.android.settings >/dev/null || fail "launch failed"
+ax open com.android.settings >/dev/null || fail "launch failed"
 PKG_NOW=""
 for _ in $(seq 1 20); do
-  PKG_NOW=$(ax tree --json | jq -r '.pkg')
+  PKG_NOW=$(ax inspect --full --json | jq -r '.pkg')
   [ "$PKG_NOW" = "com.android.settings" ] && break
   sleep 0.5
 done
@@ -167,9 +170,9 @@ fi
 ok "launch"
 
 echo "== swipe + screenshot"
-ax swipe 500 1500 500 500 >/dev/null || fail "swipe failed"
+ax act swipe --from 500,1500 --to 500,500 >/dev/null || fail "swipe failed"
 ok "swipe"
-ax shot -o "$WORK/shot.png" >/dev/null || fail "screenshot failed"
+ax screenshot -o "$WORK/shot.png" >/dev/null || fail "screenshot failed"
 SIZE=$(stat -c %s "$WORK/shot.png")
 [ "$SIZE" -gt 1000 ] || fail "screenshot too small ($SIZE bytes)"
 ok "screenshot ($SIZE bytes)"
@@ -178,7 +181,7 @@ echo "== live watch while pressing home"
 ( ax watch --json --count 1 >"$WORK/watch.jsonl" 2>"$WORK/watch.err" ) &
 WATCH_PID=$!
 sleep 2
-ax key home >/dev/null || fail "key home failed"
+ax act key --name home >/dev/null || fail "key home failed"
 wait "$WATCH_PID" || fail "watch exited non-zero: $(cat "$WORK/watch.err")"
 grep -Eq '"kind":"(ui|app)"' "$WORK/watch.jsonl" || fail "watch saw no event"
 ok "watch"
@@ -188,30 +191,30 @@ ax apps --json | jq -e 'map(.pkg) | index("com.android.settings")' >/dev/null ||
 ok "apps"
 
 echo "== screen map"
-ax launch "$PKG" >/dev/null || fail "launch for screen failed"
-SCREEN=$(ax screen --json) || fail "screen failed"
+ax open "$PKG" >/dev/null || fail "launch for screen failed"
+SCREEN=$(ax inspect --json) || fail "screen failed"
 echo "$SCREEN" | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | length) > 0' >/dev/null \
   || fail "screen map malformed: $SCREEN"
 echo "$SCREEN" | jq -e '[.nodes[] | select(.label == "Open accessibility settings")] | length == 1' >/dev/null \
   || fail "screen map misses the settings button"
-ok "screen"
+ok "inspect map"
 
 echo "== wait and brief tree"
-ax wait --json --text "Open accessibility settings" --timeout 5000 | jq -e '.found == true' >/dev/null \
+ax act wait --json --text "Open accessibility settings" --timeout 5000 | jq -e '.found == true' >/dev/null \
   || fail "wait failed"
-ax tree --json --brief | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | length) > 5' >/dev/null \
+ax inspect --brief --json | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | length) > 5' >/dev/null \
   || fail "tree --brief failed"
-ok "wait/brief"
+ok "wait/inspect --brief"
 
 echo "== analyze/do"
-ax analyze --query "Open accessibility settings" --json | jq -e '.matched >= 1' >/dev/null \
+ax inspect --query "Open accessibility settings" --json | jq -e '.matched >= 1' >/dev/null \
   || fail "analyze failed"
-ax do "open Settings; click Open accessibility settings" --dry-run --json | jq -e '.ok == true and (.steps | length) == 2' >/dev/null \
+ax auto "open Settings; click Open accessibility settings" --dry-run --json | jq -e '.ok == true and (.steps | length) == 2' >/dev/null \
   || fail "do dry-run failed"
-ok "analyze/do"
+ok "inspect/auto"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 34' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 20' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
@@ -233,7 +236,7 @@ await launch("dev.axui.bridge");
 await text("axbridge").waitFor(10000);
 log("device script ok");
 EOF
-ax run "$WORK/script.js" | grep -q "device script ok" || fail "ax run failed"
+ax script "$WORK/script.js" | grep -q "device script ok" || fail "ax script failed"
 ok "run"
 
 echo "== flow"
@@ -250,30 +253,30 @@ grep -q '"step":"log"' "$WORK/flow.jsonl" || fail "flow did not finish"
 ok "flow"
 
 echo "== current, clipboard, gesture"
-ax launch "$PKG" >/dev/null || fail "launch for current failed"
-CUR=$(ax current --json) || fail "current failed"
+ax open "$PKG" >/dev/null || fail "launch for current failed"
+CUR=$(ax inspect --json) || fail "current failed"
 echo "$CUR" | jq -e '.pkg != "" and .activity != ""' >/dev/null || fail "current json: $CUR"
 ax clipboard set "ax e2e clipboard" --json >/dev/null || fail "clipboard set failed"
 CLIP=$(ax clipboard get --json) || fail "clipboard get failed"
 echo "$CLIP" | jq -e '.text == "ax e2e clipboard"' >/dev/null || fail "clipboard round trip: $CLIP"
-ax gesture --path "540,1700;540,1400;540,1100;540,900" --ms 400 >/dev/null || fail "gesture failed"
-ok "current/clipboard/gesture"
+ax act gesture --path "540,1700;540,1400;540,1100;540,900" --ms 400 >/dev/null || fail "gesture failed"
+ok "inspect/clipboard/gesture"
 
 echo "== record"
-ax record --duration 2500 -o "$WORK/rec.json" >"$WORK/rec.out" 2>"$WORK/rec.err" &
+ax flow record --duration 2500 -o "$WORK/rec.json" >"$WORK/rec.out" 2>"$WORK/rec.err" &
 REC_PID=$!
 sleep 1
-ax click "Open accessibility settings" >/dev/null || fail "record click failed"
+ax act click --text "Open accessibility settings" >/dev/null || fail "record click failed"
 wait "$REC_PID" || fail "record exited non-zero: $(cat "$WORK/rec.err")"
 jq -e '(.steps[0].launch.app != null) and ([.steps[] | select(.click != null)] | length > 0)'   "$WORK/rec.json" >/dev/null || fail "recorded flow: $(cat "$WORK/rec.json")"
 ok "record"
-ax launch "$PKG" >/dev/null || fail "relaunch after record failed"
+ax open "$PKG" >/dev/null || fail "relaunch after record failed"
 
 echo "== scaffold"
-ax scaffold --json >"$WORK/scaffold.json" || fail "scaffold failed"
+ax flow scaffold --json >"$WORK/scaffold.json" || fail "scaffold failed"
 jq -e --arg p "$PKG" '.app == $p and (.steps | length) >= 2 and .steps[0].launch.app == $p' \
   "$WORK/scaffold.json" >/dev/null || fail "scaffold shape"
-ax scaffold -o "$WORK/scaffold-file.json" >/dev/null || fail "scaffold -o failed"
+ax flow scaffold -o "$WORK/scaffold-file.json" >/dev/null || fail "scaffold -o failed"
 [ -s "$WORK/scaffold-file.json" ] || fail "scaffold file empty"
 ok "scaffold"
 
@@ -285,11 +288,11 @@ ax lock on --message "e2e" --timeout 60000 --json >"$WORK/lock-on.json" \
 jq -e '.locked == true and (.overlay == "accessibility" or .overlay == "application") and (.expiresAt | type) == "number"' \
   "$WORK/lock-on.json" >/dev/null || fail "lock on status: $(cat "$WORK/lock-on.json")"
 # Accessibility node actions must keep working immediately under the overlay.
-ax act --text "Open accessibility settings" --click --json \
+ax act click --text "Open accessibility settings" --json \
   | jq -e '.ok == true and .verified == true' >/dev/null \
   || { ax lock off >/dev/null 2>&1 || true; fail "node action failed while locked"; }
 ax lock --json | jq -e '.locked == true' >/dev/null || fail "lock status while locked"
-if ax swipe 540 1800 540 600 --json >"$WORK/locked-swipe.json" 2>"$WORK/locked-swipe.err"; then
+if ax act swipe --from 540,1800 --to 540,600 --json >"$WORK/locked-swipe.json" 2>"$WORK/locked-swipe.err"; then
   ax lock off >/dev/null 2>&1 || true
   fail "swipe was accepted while locked"
 fi
@@ -297,8 +300,8 @@ jq -e '.code == "locked"' "$WORK/locked-swipe.json" >/dev/null \
   || { ax lock off >/dev/null 2>&1 || true; fail "locked swipe error: $(cat "$WORK/locked-swipe.json")"; }
 grep -q "gestures are unavailable while input is locked" "$WORK/locked-swipe.err" \
   || { ax lock off >/dev/null 2>&1 || true; fail "locked swipe message: $(cat "$WORK/locked-swipe.err")"; }
-ax launch "$PKG" >/dev/null || { ax lock off >/dev/null 2>&1 || true; fail "launch failed while locked"; }
-ax wait --json --text "Open accessibility settings" --timeout 5000 | jq -e '.found == true' >/dev/null \
+ax open "$PKG" >/dev/null || { ax lock off >/dev/null 2>&1 || true; fail "launch failed while locked"; }
+ax act wait --json --text "Open accessibility settings" --timeout 5000 | jq -e '.found == true' >/dev/null \
   || { ax lock off >/dev/null 2>&1 || true; fail "screen did not return while locked"; }
 ax lock off --json | jq -e '.locked == false and .overlay == null' >/dev/null || fail "lock off"
 ax lock --json | jq -e '.locked == false' >/dev/null || fail "lock status after unlock"
@@ -309,11 +312,11 @@ if AX_TOKEN=bad ax status >/dev/null 2>&1; then fail "bad token was accepted"; f
 ok "unauthorized"
 
 echo "== off switch (runs last: the bench in the same CI job needs the bridge back)"
-ax off --json >"$WORK/off.json" 2>"$WORK/off.err" || fail "ax off failed: $(cat "$WORK/off.err")"
+ax disable --json >"$WORK/off.json" 2>"$WORK/off.err" || fail "ax disable failed: $(cat "$WORK/off.err")"
 jq -e '.ok == true and .off == true' "$WORK/off.json" >/dev/null || fail "off json: $(cat "$WORK/off.json")"
-if ax status >/dev/null 2>&1; then fail "bridge still answered after ax off"; fi
-if curl -s -o /dev/null --max-time 2 "$BASE/health"; then fail "/health still reachable after ax off"; fi
-ok "off"
+if ax status >/dev/null 2>&1; then fail "bridge still answered after ax disable"; fi
+if curl -s -o /dev/null --max-time 2 "$BASE/health"; then fail "/health still reachable after ax disable"; fi
+ok "disable"
 
 echo "== re-enable the service after the off switch"
 enable_service

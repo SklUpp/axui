@@ -1,7 +1,7 @@
 // Whole-screen analysis and flow generation for agents.
-// `ax analyze` reports every node that matches a word (and descendants of a
+// `ax inspect --query` reports every node that matches a word (and descendants of a
 // matching container) with selector candidates checked by the real matcher.
-// `ax do` consumes the same resolver for deterministic execution.
+// `ax auto` consumes the same resolver for deterministic execution.
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";

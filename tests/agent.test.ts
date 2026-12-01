@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient } from "../src/client.ts";
@@ -179,13 +179,13 @@ describe("screen map", () => {
   test("screen command renders human text on stderr and pure JSON on stdout", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const human = await runCli(["screen"], env);
+    const human = await runCli(["inspect"], env);
     expect(human.code).toBe(0);
     expect(human.stdout).toBe("");
     expect(human.stderr).toContain("Login");
     expect(human.stderr).toContain("android.widget.Button");
 
-    const machine = await runCli(["screen", "--json"], env);
+    const machine = await runCli(["inspect", "--json"], env);
     expect(machine.code).toBe(0);
     expect(machine.stderr).toBe("");
     const screen = jsonDoc(machine.stdout);
@@ -196,13 +196,13 @@ describe("screen map", () => {
     expect(String(machineNodes[0]?.sid)).toHaveLength(12);
     expect(typeof machineNodes[0]?.focused).toBe("boolean");
 
-    const tiny = await runCli(["screen", "--json", "--max", "1"], env);
+    const tiny = await runCli(["inspect", "--json", "--max", "1"], env);
     expect(tiny.code).toBe(0);
     const capped = jsonDoc(tiny.stdout);
     expect(capped.truncated).toBe(true);
     expect(list(capped.nodes)).toHaveLength(1);
 
-    const brief = await runCli(["tree", "--brief", "--json"], env);
+    const brief = await runCli(["inspect", "--brief", "--json"], env);
     expect(brief.code).toBe(0);
     const briefDoc = jsonDoc(brief.stdout);
     expect(briefDoc.pkg).toBe(PKG);
@@ -214,7 +214,7 @@ describe("screen map", () => {
 describe("wait", () => {
   test("returns immediately when the selector is present", async () => {
     const fake = await bridge();
-    const result = await runCli(["wait", "--json", "--text", "Login", "--timeout", "2000"], envFor(fake));
+    const result = await runCli(["act", "wait", "--json", "--text", "Login", "--timeout", "2000"], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
@@ -228,7 +228,7 @@ describe("wait", () => {
   test("times out with exit 4 and found:false", async () => {
     const fake = await bridge();
     const result = await runCli(
-      ["wait", "--json", "--text", "Nope", "--timeout", "250", "--interval", "50"],
+      ["act", "wait", "--json", "--text", "Nope", "--timeout", "250"],
       envFor(fake),
     );
     expect(result.code).toBe(4);
@@ -240,11 +240,13 @@ describe("wait", () => {
   test("--gone succeeds once the node disappears", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const typed = await runCli(["type", "#username", "--text", "bob"], env);
+    const typed = await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
     expect(typed.code).toBe(0);
-    const clicked = await runCli(["click", "--text", "Login"], env);
+    const tree = jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout);
+    const loginKey = String(findNode(tree.root, "text", "Login")?.key ?? "");
+    const clicked = await runCli(["act", "click", "--text", "Login"], env);
     expect(clicked.code).toBe(0);
-    const gone = await runCli(["wait", "--json", "--text", "Login", "--gone", "--timeout", "2000"], env);
+    const gone = await runCli(["act", "wait", "--json", "--gone", loginKey, "--timeout", "2000"], env);
     expect(gone.code).toBe(0);
     const doc = jsonDoc(gone.stdout);
     expect(doc.found).toBe(true);
@@ -263,60 +265,47 @@ describe("schema", () => {
     expect(doc.version).toBe("0.1.0");
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
-    expect(names).toHaveLength(34);
-    expect(new Set(names).size).toBe(34);
+    expect(names).toHaveLength(20);
+    expect(new Set(names).size).toBe(20);
     expect([...names].sort()).toEqual(
       [
         "act",
         "apps",
-        "batch",
-        "click",
+        "auto",
         "clipboard",
-        "analyze",
-        "do",
-        "current",
+        "disable",
         "doctor",
-        "find",
         "flow",
-        "gesture",
-        "idle",
+        "help",
         "init",
-        "key",
-        "launch",
+        "inspect",
         "lock",
         "mcp",
-        "off",
+        "open",
         "pair",
-        "record",
-        "run",
-        "scaffold",
         "schema",
-        "screen",
+        "screenshot",
+        "script",
         "shell",
-        "shot",
         "status",
-        "swipe",
-        "tree",
-        "type",
-        "wait",
         "watch",
-        "windows",
       ].sort(),
     );
 
-    const keyCommand = commands.find((command) => command.name === "key");
-    const keyFlags = list(keyCommand?.flags).map(obj);
-    expect(keyFlags.map((flag) => flag.name)).toEqual(["json"]);
+    const inspectCommand = commands.find((command) => command.name === "inspect");
+    const inspectFlags = list(inspectCommand?.flags).map(obj).map((flag) => String(flag.name));
+    expect(inspectFlags).toContain("query");
+    expect(inspectFlags).toContain("windows");
+    expect(inspectFlags).toContain("wait-idle");
+    expect(inspectFlags).toContain("full");
+    expect(inspectFlags).not.toContain("tree");
 
-    const typeCommand = commands.find((command) => command.name === "type");
-    const typeFlags = list(typeCommand?.flags).map(obj);
-    const textFlags = typeFlags.filter((flag) => flag.name === "text");
-    expect(textFlags).toHaveLength(1);
-    expect(textFlags[0]?.required).toBe(true);
-
-    const treeCommand = commands.find((command) => command.name === "tree");
-    expect(list(treeCommand?.flags).map(obj).some((flag) => flag.name === "tree")).toBe(false);
-    const staleFlag = await runCli(["tree", "--tree"], envFor(fake));
+    const actCommand = commands.find((command) => command.name === "act");
+    const actFlags = list(actCommand?.flags).map(obj).map((flag) => String(flag.name));
+    expect(actFlags).toContain("node");
+    expect(actFlags).toContain("steps");
+    expect(actFlags).not.toContain("click");
+    const staleFlag = await runCli(["inspect", "--tree"], envFor(fake));
     expect(staleFlag.code).toBe(2);
     expect(staleFlag.stderr).toContain("unknown flag --tree");
 
@@ -329,30 +318,31 @@ describe("schema", () => {
   test("key accepts a positional name and rejects --name", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const ok = await runCli(["key", "back", "--json"], env);
+    const ok = await runCli(["act", "key", "--name", "back", "--json"], env);
     expect(ok.code).toBe(0);
     expect(ok.stderr).toBe("");
     expect(jsonDoc(ok.stdout)).toEqual({ ok: true, action: "key", name: "back" });
 
-    const bad = await runCli(["key", "--name", "back"], env);
+    const bad = await runCli(["act", "key", "back"], env);
     expect(bad.code).toBe(2);
     expect(bad.stdout).toBe("");
-    expect(bad.stderr).toContain("unknown flag --name");
+    expect(bad.stderr).toContain("unexpected argument back");
   });
 });
 
 describe("JSON failures and empty results", () => {
-  test("find --json with no match prints [] and exits 1", async () => {
+  test("inspect --query with no match reports an empty match set", async () => {
     const fake = await bridge();
-    const result = await runCli(["find", "--json", "--text", "nope"], envFor(fake));
-    expect(result.code).toBe(1);
+    const result = await runCli(["inspect", "--query", "nope", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
-    expect(JSON.parse(result.stdout)).toEqual([]);
+    expect(jsonDoc(result.stdout).matched).toBe(0);
+    expect(list(jsonDoc(result.stdout).matches)).toEqual([]);
   });
 
   test("click --json not_found emits a JSON error document", async () => {
     const fake = await bridge();
-    const result = await runCli(["click", "--json", "--text", "Nope", "--timeout", "80"], envFor(fake));
+    const result = await runCli(["act", "click", "--json", "--text", "Nope", "--timeout", "80"], envFor(fake));
     expect(result.code).toBe(1);
     const doc = jsonDoc(result.stdout);
     expect(doc.ok).toBe(false);
@@ -363,33 +353,16 @@ describe("JSON failures and empty results", () => {
 
   test("literal --json as --text value stays human", async () => {
     const fake = await bridge();
-    const result = await runCli(["type", "--text", "--json"], envFor(fake));
+    const result = await runCli(["act", "type", "--value", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("not_found");
   });
 
-  test("malformed click payload: human logs clicked, --json rejects", async () => {
-    const fake = await bridge({ malformedClick: true });
-    const env = envFor(fake);
-
-    const human = await runCli(["click", "--text", "Login"], env);
-    expect(human.code).toBe(0);
-    expect(human.stdout).toBe("");
-    expect(human.stderr.trim()).toBe("clicked");
-
-    const machine = await runCli(["click", "--json", "--text", "Login"], env);
-    expect(machine.code).toBe(1);
-    const doc = jsonDoc(machine.stdout);
-    expect(doc.ok).toBe(false);
-    expect(doc.code).toBe("bad_response");
-    expect(machine.stderr).toContain("bad_response");
-  });
-
   test("type without a target reports the focused input", async () => {
     const fake = await bridge();
     fake.state.focusedKey = "0.1";
-    const typed = await runCli(["type", "--text", "bob"], envFor(fake));
+    const typed = await runCli(["act", "type", "--value", "bob"], envFor(fake));
     expect(typed.code).toBe(0);
     expect(typed.stderr).toContain("typed into focused input");
     expect(fake.state.fields.username).toBe("bob");
@@ -397,7 +370,7 @@ describe("JSON failures and empty results", () => {
 
   test("type by selector reports the matched key", async () => {
     const fake = await bridge();
-    const typed = await runCli(["type", "#username", "--text", "ann"], envFor(fake));
+    const typed = await runCli(["act", "type", "--id", "username", "--value", "ann"], envFor(fake));
     expect(typed.code).toBe(0);
     expect(typed.stderr).toContain("typed into 0.1");
   });
@@ -406,7 +379,7 @@ describe("JSON failures and empty results", () => {
 describe("mutating commands --json", () => {
   test("click emits one JSON object", async () => {
     const fake = await bridge();
-    const result = await runCli(["click", "--json", "--text", "Login"], envFor(fake));
+    const result = await runCli(["act", "click", "--json", "--text", "Login"], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
@@ -414,14 +387,14 @@ describe("mutating commands --json", () => {
     expect(doc.action).toBe("click");
     expect(doc.key).toBe("0.3");
     expect(doc.text).toBe("Login");
-    expect(doc.bounds).toEqual([100, 760, 980, 880]);
-    expect(doc.byCoord).toBe(false);
+    expect(obj(doc.acted).bounds).toEqual([100, 760, 980, 880]);
+    expect(obj(doc.acted).byCoord).toBe(false);
     expect(typeof doc.ms).toBe("number");
   });
 
   test("type emits key and text", async () => {
     const fake = await bridge();
-    const result = await runCli(["type", "--json", "--key", "0.1", "--text", "bob"], envFor(fake));
+    const result = await runCli(["act", "type", "--json", "--node", "0.1", "--value", "bob"], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
@@ -435,7 +408,7 @@ describe("mutating commands --json", () => {
 
   test("launch emits package and duration", async () => {
     const fake = await bridge();
-    const result = await runCli(["launch", "--json", SETTINGS], envFor(fake));
+    const result = await runCli(["open", "--json", SETTINGS], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
@@ -448,12 +421,12 @@ describe("mutating commands --json", () => {
   test("swipe and key emit JSON without human noise", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const swiped = await runCli(["swipe", "10", "20", "30", "40", "--json"], env);
+    const swiped = await runCli(["act", "swipe", "--from", "10,20", "--to", "30,40", "--json"], env);
     expect(swiped.code).toBe(0);
     expect(swiped.stderr).toBe("");
     expect(jsonDoc(swiped.stdout)).toMatchObject({ ok: true, action: "swipe", x1: 10, y1: 20, x2: 30, y2: 40 });
 
-    const pressed = await runCli(["key", "home", "--json"], env);
+    const pressed = await runCli(["act", "key", "--name", "home", "--json"], env);
     expect(pressed.code).toBe(0);
     expect(pressed.stderr).toBe("");
     expect(jsonDoc(pressed.stdout)).toEqual({ ok: true, action: "key", name: "home" });
@@ -463,7 +436,7 @@ describe("mutating commands --json", () => {
 describe("protocol v3 tree fields", () => {
   test("tree exposes hash and per-node sid/focused", async () => {
     const fake = await bridge();
-    const result = await runCli(["tree", "--json"], envFor(fake));
+    const result = await runCli(["inspect", "--full", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const tree = jsonDoc(result.stdout);
     expect(typeof tree.hash).toBe("string");
@@ -490,24 +463,24 @@ describe("protocol v3 tree fields", () => {
 describe("idle", () => {
   test("reports a stable hash as one JSON document", async () => {
     const fake = await bridge();
-    const result = await runCli(["idle", "--json", "--timeout", "1000", "--quiet", "100"], envFor(fake));
+    const result = await runCli(["inspect", "--wait-idle", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
     expect(doc.stable).toBe(true);
     expect(String(doc.hash)).toHaveLength(16);
-    expect(doc.waitedMs).toBe(100);
+    expect(doc.waitedMs).toBe(300);
   });
 
   test("unstable times out with exit 4 and human text on stderr", async () => {
     const fake = await bridge();
     fake.state.idleStable = false;
-    const human = await runCli(["idle", "--timeout", "200", "--quiet", "50"], envFor(fake));
+    const human = await runCli(["inspect", "--wait-idle"], envFor(fake));
     expect(human.code).toBe(4);
     expect(human.stdout).toBe("");
     expect(human.stderr).toContain("unstable");
 
-    const machine = await runCli(["idle", "--json", "--timeout", "200", "--quiet", "50"], envFor(fake));
+    const machine = await runCli(["inspect", "--wait-idle", "--json"], envFor(fake));
     expect(machine.code).toBe(4);
     expect(jsonDoc(machine.stdout).stable).toBe(false);
   });
@@ -517,9 +490,9 @@ describe("act", () => {
   test("click by selector resolves to a keyed action and verifies text", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["type", "#username", "--text", "bob"], env);
+    await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
     const result = await runCli(
-      ["act", "--text", "Login", "--click", "--json", "--verify-text", "Welcome, bob"],
+      ["act", "click", "--text", "Login", "--json", "--appear", "Welcome, bob"],
       env,
     );
     expect(result.code).toBe(0);
@@ -538,41 +511,41 @@ describe("act", () => {
   test("click by sid acts on the stable node id", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["type", "#username", "--text", "ann"], env);
-    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    await runCli(["act", "type", "--id", "username", "--value", "ann"], env);
+    const tree = jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout);
     const login = findNode(tree.root, "text", "Login");
     const sid = String(login?.sid ?? "");
     expect(sid).toHaveLength(12);
 
-    const result = await runCli(["act", "--sid", sid, "--click", "--json", "--verify-text", "Welcome, ann"], env);
+    const result = await runCli(["act", "click", "--sid", sid, "--json", "--appear", "Welcome, ann"], env);
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
     expect(doc.verified).toBe(true);
     expect(obj(doc.acted).sid).toBe(sid);
-    expect(JSON.stringify(jsonDoc((await runCli(["tree", "--json"], env)).stdout)).includes("Welcome")).toBe(true);
+    expect(JSON.stringify(jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout)).includes("Welcome")).toBe(true);
   });
 
   test("check toggles state and is idempotent when already checked", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["launch", SETTINGS], env);
-    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    await runCli(["open", SETTINGS], env);
+    const tree = jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout);
     const toggle = findNode(tree.root, "id", "wifi-switch");
     const sid = String(toggle?.sid ?? "");
     expect(sid).toHaveLength(12);
 
-    const on = await runCli(["act", "--sid", sid, "--check", "--json"], env);
+    const on = await runCli(["act", "check", "--sid", sid, "--json"], env);
     expect(on.code).toBe(0);
     expect(jsonDoc(on.stdout).verified).toBe(true);
     expect(fake.state.checks["wifi-switch"]).toBe(true);
     expect(fake.state.actionCount).toBe(1);
 
-    const again = await runCli(["act", "--sid", sid, "--check", "--json"], env);
+    const again = await runCli(["act", "check", "--sid", sid, "--json"], env);
     expect(again.code).toBe(0);
     expect(fake.state.checks["wifi-switch"]).toBe(true);
     expect(fake.state.actionCount).toBe(1);
 
-    const off = await runCli(["act", "--sid", sid, "--uncheck", "--json"], env);
+    const off = await runCli(["act", "uncheck", "--sid", sid, "--json"], env);
     expect(off.code).toBe(0);
     expect(fake.state.checks["wifi-switch"]).toBe(false);
     expect(fake.state.actionCount).toBe(2);
@@ -581,12 +554,12 @@ describe("act", () => {
   test("idempotency key replays the result without acting twice", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const first = await runCli(["act", "--key", "0.3", "--click", "--idem", "once", "--json"], env);
+    const first = await runCli(["act", "click", "--node", "0.3", "--idem", "once", "--json"], env);
     expect(first.code).toBe(0);
     expect(jsonDoc(first.stdout).deduped).toBe(false);
     expect(fake.state.actionCount).toBe(1);
 
-    const second = await runCli(["act", "--key", "0.3", "--click", "--idem", "once", "--json"], env);
+    const second = await runCli(["act", "click", "--node", "0.3", "--idem", "once", "--json"], env);
     expect(second.code).toBe(0);
     expect(jsonDoc(second.stdout).deduped).toBe(true);
     expect(fake.state.actionCount).toBe(1);
@@ -594,7 +567,7 @@ describe("act", () => {
 
   test("unknown key keeps the JSON error document and exit 1", async () => {
     const fake = await bridge();
-    const result = await runCli(["act", "--key", "9.9", "--click", "--json"], envFor(fake));
+    const result = await runCli(["act", "click", "--node", "9.9", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     const doc = jsonDoc(result.stdout);
     expect(doc.ok).toBe(false);
@@ -606,8 +579,8 @@ describe("act", () => {
   test("bare --verify-gone proves the acted node left the tree", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["type", "#username", "--text", "bob"], env);
-    const result = await runCli(["act", "--text", "Login", "--click", "--json", "--verify-gone"], env);
+    await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
+    const result = await runCli(["act", "click", "--text", "Login", "--json", "--gone", "0.3"], env);
     expect(result.code).toBe(0);
     expect(jsonDoc(result.stdout).verified).toBe(true);
   });
@@ -615,11 +588,11 @@ describe("act", () => {
   test("sid + bare --verify-gone checks node identity client-side", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["type", "#username", "--text", "bob"], env);
-    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
+    const tree = jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout);
     const sid = String(findNode(tree.root, "text", "Login")?.sid ?? "");
     const result = await runCli(
-      ["act", "--sid", sid, "--click", "--json", "--verify-gone", "--timeout", "500"],
+      ["act", "click", "--sid", sid, "--json", "--gone", "0.3", "--timeout", "500"],
       env,
     );
     expect(result.code).toBe(0);
@@ -628,9 +601,9 @@ describe("act", () => {
 
   test("rejects multiple action flags with a usage error", async () => {
     const fake = await bridge();
-    const result = await runCli(["act", "--key", "0.3", "--click", "--check"], envFor(fake));
+    const result = await runCli(["act", "click", "--node", "0.3", "--check"], envFor(fake));
     expect(result.code).toBe(2);
-    expect(result.stderr).toContain("exactly one action flag");
+    expect(result.stderr).toContain("unknown flag --check");
   });
 });
 
@@ -638,12 +611,12 @@ describe("windows", () => {
   test("lists the active window as JSON and human text", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const human = await runCli(["windows"], env);
+    const human = await runCli(["inspect", "--windows"], env);
     expect(human.code).toBe(0);
     expect(human.stdout).toBe("");
     expect(human.stderr).toContain("application");
 
-    const machine = await runCli(["windows", "--json"], env);
+    const machine = await runCli(["inspect", "--windows", "--json"], env);
     expect(machine.code).toBe(0);
     expect(machine.stderr).toBe("");
     const doc = jsonDoc(machine.stdout);
@@ -675,7 +648,7 @@ describe("protocol version gates", () => {
 
   test("idle against a pre-v3 bridge reports unsupported", async () => {
     const fake = await bridge({ legacyOps: true });
-    const result = await runCli(["idle", "--json", "--timeout", "500"], envFor(fake));
+    const result = await runCli(["inspect", "--wait-idle", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     const doc = jsonDoc(result.stdout);
     expect(doc.ok).toBe(false);
@@ -688,7 +661,7 @@ describe("act edge cases", () => {
   test("bare --verify-gone does not swallow the next --scroll value", async () => {
     const fake = await bridge();
     const result = await runCli(
-      ["act", "--key", "0.4", "--scroll", "--verify-gone", "forward", "--json", "--timeout", "100"],
+      ["act", "scroll", "--node", "0.4", "--direction", "down", "--gone", "0.3", "--json", "--timeout", "100"],
       envFor(fake),
     );
     expect(result.code).toBe(5);
@@ -700,8 +673,8 @@ describe("act edge cases", () => {
   test("active window follows the launched package", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["launch", SETTINGS], env);
-    const doc = jsonDoc((await runCli(["windows", "--json"], env)).stdout);
+    await runCli(["open", SETTINGS], env);
+    const doc = jsonDoc((await runCli(["inspect", "--windows", "--json"], env)).stdout);
     expect(obj(list(doc.windows)[0]).pkg).toBe(SETTINGS);
   });
 });
@@ -710,9 +683,9 @@ describe("act verify forms", () => {
   test("--verify-gone=<key> names the disappeared key", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["type", "#username", "--text", "bob"], env);
+    await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
     const result = await runCli(
-      ["act", "--text", "Login", "--click", "--json", "--verify-gone=0.3"],
+      ["act", "click", "--text", "Login", "--json", "--gone", "0.3"],
       env,
     );
     expect(result.code).toBe(0);
@@ -724,11 +697,11 @@ describe("act verify forms", () => {
   test("sid + bare --verify-gone ANDs with a failing device verify-text", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["type", "#username", "--text", "bob"], env);
-    const tree = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
+    const tree = jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout);
     const sid = String(findNode(tree.root, "text", "Login")?.sid ?? "");
     const result = await runCli(
-      ["act", "--sid", sid, "--click", "--json", "--verify-gone", "--verify-text", "Nope", "--timeout", "100"],
+      ["act", "click", "--sid", sid, "--json", "--gone", "0.3", "--appear", "Nope", "--timeout", "100"],
       env,
     );
     expect(result.code).toBe(5);
@@ -752,8 +725,8 @@ describe("tree efficiency", () => {
   test("--interactive prunes to actionable nodes but keeps the full-tree hash", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const full = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
-    const prunedResult = await runCli(["tree", "--json", "--interactive"], env);
+    const full = jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout);
+    const prunedResult = await runCli(["inspect", "--full", "--json", "--interactive"], env);
     expect(prunedResult.code).toBe(0);
     const pruned = jsonDoc(prunedResult.stdout);
     expect(countTree(pruned.root)).toBeLessThan(countTree(full.root));
@@ -764,15 +737,15 @@ describe("tree efficiency", () => {
   test("--since returns unchanged, then a sid delta after a change", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const first = jsonDoc((await runCli(["tree", "--json"], env)).stdout);
+    const first = jsonDoc((await runCli(["inspect", "--full", "--json"], env)).stdout);
     const hash = String(first.hash);
 
-    const unchanged = jsonDoc((await runCli(["tree", "--json", "--since", hash], env)).stdout);
+    const unchanged = jsonDoc((await runCli(["inspect", "--full", "--json", "--since", hash], env)).stdout);
     expect(unchanged.unchanged).toBe(true);
     expect(unchanged.hash).toBe(hash);
 
-    await runCli(["type", "#username", "--text", "bob"], env);
-    const changedResult = await runCli(["tree", "--json", "--since", hash], env);
+    await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
+    const changedResult = await runCli(["inspect", "--full", "--json", "--since", hash], env);
     expect(changedResult.code).toBe(0);
     const changed = jsonDoc(changedResult.stdout);
     expect(changed.unchanged).toBeUndefined();
@@ -782,13 +755,13 @@ describe("tree efficiency", () => {
     expect(list(delta.added).length).toBeGreaterThan(0);
     expect(list(delta.removed).length).toBeGreaterThan(0);
 
-    const human = await runCli(["tree", "--since", hash], env);
+    const human = await runCli(["inspect", "--full", "--since", hash], env);
     expect(human.stderr).toContain("delta since");
   });
 
   test("unknown --since returns the tree without a delta", async () => {
     const fake = await bridge();
-    const result = await runCli(["tree", "--json", "--since", "deadbeefdeadbeef"], envFor(fake));
+    const result = await runCli(["inspect", "--full", "--json", "--since", "deadbeefdeadbeef"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
     expect(doc.delta).toBeUndefined();
@@ -800,14 +773,14 @@ describe("batch", () => {
   test("runs ordered steps in one JSON result", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    await runCli(["type", "#username", "--text", "bob"], env);
+    await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
     const input = JSON.stringify({
       steps: [
         { op: "act", args: { key: "0.3", action: "click" } },
         { op: "idle", args: { timeoutMs: 500, quietMs: 50 } },
       ],
     });
-    const result = await runCli(["batch", "--json", input], env);
+    const result = await runCli(["act", "--json", "--steps", input], env);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
@@ -826,14 +799,14 @@ describe("batch", () => {
       { op: "act", args: { key: "9.9", action: "click" } },
       { op: "idle", args: { timeoutMs: 100 } },
     ];
-    const stopped = await runCli(["batch", "--json", JSON.stringify(failing)], env);
+    const stopped = await runCli(["act", "--json", "--steps", JSON.stringify(failing)], env);
     expect(stopped.code).toBe(1);
     const stoppedDoc = jsonDoc(stopped.stdout);
     expect(stoppedDoc.ok).toBe(false);
     expect(list(stoppedDoc.results)).toHaveLength(1);
 
     const continued = await runCli(
-      ["batch", "--json", JSON.stringify({ continueOnError: true, steps: failing })],
+      ["act", "--json", "--steps", JSON.stringify({ continueOnError: true, steps: failing })],
       env,
     );
     expect(continued.code).toBe(1);
@@ -843,22 +816,197 @@ describe("batch", () => {
   test("rejects nested batch and out-of-range step counts", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const nested = await runCli(["batch", "--json", JSON.stringify([{ op: "batch", args: { steps: [] } }])], env);
+    const nested = await runCli(["act", "--json", "--steps", JSON.stringify([{ op: "batch", args: { steps: [] } }])], env);
     expect(nested.code).toBe(1);
     const first = obj(list(jsonDoc(nested.stdout).results)[0]);
     expect(first.ok).toBe(false);
     expect(first.code).toBe("bad_request");
 
-    const empty = await runCli(["batch", "--json", "[]"], env);
+    const empty = await runCli(["act", "--json", "--steps", "[]"], env);
     expect(empty.code).toBe(2);
   });
 
   test("accepts steps from stdin with -", async () => {
     const fake = await bridge();
     const input = JSON.stringify([{ op: "idle", args: { timeoutMs: 200 } }]);
-    const result = await runCli(["batch", "--json", "-"], envFor(fake), input);
+    const result = await runCli(["act", "--json", "--steps", "-"], envFor(fake), input);
     expect(result.code).toBe(0);
     expect(jsonDoc(result.stdout).ok).toBe(true);
+  });
+});
+
+describe("act verification failures", () => {
+  function assertAssertionDoc(result: CliResult, action: string): void {
+    expect(result.code).toBe(5);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(false);
+    expect(doc.code).toBe("assertion");
+    expect(doc.error).toBe("verification failed");
+    expect(doc.verified).toBe(false);
+    expect(doc.action).toBe(action);
+  }
+
+  test("type with a failing --appear exits 5 with one error document", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "type", "--id", "username", "--value", "bob", "--appear", "Nope", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "type");
+  });
+
+  test("swipe with a failing --appear exits 5 with one error document", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "swipe", "--from", "10,20", "--to", "30,40", "--appear", "Nope", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "swipe");
+  });
+
+  test("wait with a failing --appear exits 5 with one error document", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "wait", "--text", "Login", "--appear", "Nope", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "wait");
+  });
+
+  test("click --at with a failing --appear exits 5 with one error document", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "click", "--at", "10,20", "--appear", "Nope", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "click");
+  });
+
+  test("key with a failing --appear exits 5 with one error document", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "key", "--name", "back", "--appear", "Nope", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "key");
+  });
+
+  test("gesture with a failing --appear exits 5 with one error document", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "gesture", "--path", "10,10;20,20", "--appear", "Nope", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "gesture");
+  });
+
+  test("wait --gone with a failing --appear exits 5", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "wait", "--gone", "9.9", "--appear", "Nope", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "wait");
+  });
+
+  test("wait --gone with a failing --verify-pkg exits 5", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "wait", "--gone", "9.9", "--verify-pkg", "com.other.app", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    assertAssertionDoc(result, "wait");
+  });
+
+  test("wait --gone succeeds when the key is absent and verification passes", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["act", "wait", "--gone", "9.9", "--verify-pkg", "com.example.app", "--timeout", "100", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(true);
+    expect(doc.found).toBe(true);
+    expect(doc.verified).toBe(true);
+  });
+});
+
+describe("inspect flags", () => {
+  test("--all includes an invisible node in the compact map", async () => {
+    const fake = await bridge();
+    fake.state.screen = "row";
+    const visible = jsonDoc((await runCli(["inspect", "--json"], envFor(fake))).stdout);
+    expect(list(visible.nodes).map(obj).some((node) => node.text === "Invisible note")).toBe(false);
+    const all = jsonDoc((await runCli(["inspect", "--all", "--json"], envFor(fake))).stdout);
+    expect(list(all.nodes).map(obj).some((node) => node.text === "Invisible note")).toBe(true);
+  });
+
+  test("--depth, --interactive, and --since require --full", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    for (const flag of [["--depth", "2"], ["--interactive"], ["--since", "deadbeefdoo"]]) {
+      const result = await runCli(["inspect", ...flag], env);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain("require --full");
+    }
+  });
+});
+
+describe("act retry and steps", () => {
+  test("selector target re-dumps until a delayed node appears", async () => {
+    const fake = await bridge();
+    fake.state.screen = "row";
+    fake.state.delayedNode = { text: "Delayed action", readyAt: Date.now() + 400 };
+    const result = await runCli(
+      ["act", "click", "--text", "Delayed action", "--timeout", "2000", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(true);
+    expect(doc.action).toBe("click");
+  });
+
+  test("act --steps reads @file", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const file = join(String(env.AX_CONFIG_DIR), "steps.json");
+    writeFileSync(file, JSON.stringify([{ op: "idle", args: { timeoutMs: 200, quietMs: 50 } }]));
+    const result = await runCli(["act", "--steps", `@${file}`, "--json"], env);
+    expect(result.code).toBe(0);
+    expect(jsonDoc(result.stdout).ok).toBe(true);
+  });
+
+  test("malformed click --at JSON is a bad_response error", async () => {
+    const fake = await bridge({ malformedClick: true });
+    const result = await runCli(["act", "click", "--at", "10,20", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(false);
+    expect(doc.code).toBe("bad_response");
+  });
+});
+
+describe("removed commands", () => {
+  test("old command names exit 2", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    for (const name of ["tree", "screen", "find", "analyze", "idle", "windows", "current", "click", "type", "swipe", "key", "gesture", "wait", "batch", "do", "run", "record", "scaffold", "shot", "launch", "off"]) {
+      const result = await runCli([name], env);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain("unknown command");
+    }
+  });
+});
+
+describe("flow flag validation", () => {
+  test("subcommands reject flags from another mode", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    expect((await runCli(["flow", "record", "--lock", "--json"], env)).code).toBe(2);
+    expect((await runCli(["flow", "scaffold", "--var", "k=v", "--json"], env)).code).toBe(2);
+    expect((await runCli(["flow", "run", "f.json", "-o", "x.json", "--json"], env)).code).toBe(2);
   });
 });
 

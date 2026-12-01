@@ -10,7 +10,7 @@ interface AsyncFunctionConstructor {
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor as AsyncFunctionConstructor;
 
 const IMPORT_HINT =
-  "require/import are not available inside `ax run` scripts (no module loader); " +
+  "require/import are not available inside `ax script` scripts (no module loader); " +
   "inline the code or use the ax globals.";
 
 function errorMessage(err: unknown): string {
@@ -26,7 +26,7 @@ function importHint(message: string): string {
     /import declarations? may only/i.test(message) ||
     /Unexpected token 'export'/i.test(message)
   ) {
-    return `\nax run: ${IMPORT_HINT}`;
+    return `\nax script: ${IMPORT_HINT}`;
   }
   return "";
 }
@@ -50,7 +50,7 @@ export async function runScript(client: BridgeClient, file: string, argv: string
   try {
     source = readFileSync(file, "utf8");
   } catch (err) {
-    process.stderr.write(`ax run: cannot read ${file}: ${errorMessage(err)}\n`);
+    process.stderr.write(`ax script: cannot read ${file}: ${errorMessage(err)}\n`);
     return 1;
   }
 
@@ -74,7 +74,7 @@ export async function runScript(client: BridgeClient, file: string, argv: string
   } catch (err) {
     if (err instanceof ExitSignal) return err.code;
     const message = errorMessage(err);
-    process.stderr.write(`ax run: ${message}${importHint(message)}\n`);
+    process.stderr.write(`ax script: ${message}${importHint(message)}\n`);
     return exitCodeFor(err);
   } finally {
     for (const [name, descriptor] of saved) {

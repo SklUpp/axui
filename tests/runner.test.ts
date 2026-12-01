@@ -59,7 +59,7 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-describe("ax run", () => {
+describe("ax script", () => {
   test("logs in through the injected async API", async () => {
     const { client, bridge } = makeClient();
     const file = writeScript(`

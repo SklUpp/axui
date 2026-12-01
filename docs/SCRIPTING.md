@@ -1,12 +1,12 @@
-# Scripting with `ax run`
+# Scripting with `ax script`
 
-`ax run <file.js> [-- args...]` runs a Bun script with the UI API injected as globals.
+`ax script <file.js> [-- args...]` runs a Bun script with the UI API injected as globals.
 Every device interaction is one HTTP round trip, so **the whole API is async**: use
 `await` everywhere. The contract is [PROTOCOL.md §6](PROTOCOL.md#6-script-runner-ax-run).
 
 ```sh
-ax run login.js
-ax run scrape.js -- --user bob --out list.json
+ax script login.js
+ax script scrape.js -- --user bob --out list.json
 ```
 
 Arguments after `--` are available in the injected `argv` array. `log(...)` writes to

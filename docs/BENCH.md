@@ -22,8 +22,8 @@ planner would rely on.
 | `accessibility-settings` | Clicks the bridge app's button and lands in accessibility settings. |
 | `selftest-type` | Types into the bridge app's own self-test field and reads it back. |
 | `swipe-list` | Swipes a Settings list using viewport-derived geometry and observes the tree change. |
-| `screen-key-click` | Picks a `key` from `ax screen --json` and clicks that exact node. |
-| `wait-label` | Uses `ax wait --json` for a known label with a timeout. |
+| `screen-key-click` | Picks a `key` from `ax inspect --json` and clicks that exact node. |
+| `wait-label` | Uses `ax act wait --json` for a known label with a timeout. |
 
 All tasks are read-only: navigation, reading trees, and typing into the bridge app's
 own test field. None of them toggle network/battery/locale, install or uninstall
@@ -37,9 +37,9 @@ coordinates come from the tree's reported screen size (`x = w/2`, upward is
 `0.75h -> 0.35h`, downward is the reverse) rather than a fixed resolution.
 
 Failures are self-describing: each failed task records `error` plus `diagnostics`
-with the foreground `pkg`, up to 15 visible text/desc labels, and an `ax windows
+with the foreground `pkg`, up to 15 visible text/desc labels, and an `ax inspect --windows
 --json` summary (`activeId` plus `id/typeName/active/focused/pkg/title` per window).
-`launchBridge` retries once after pressing home when `ax launch` times out, and on a
+`launchBridge` retries once after pressing home when `ax open` times out, and on a
 double failure reports whether any window has package `dev.axui.bridge`.
 `about-phone` matches `^(Android version|Device name|Model)$` and scrolls down up to
 three times before failing. Retries run only on failure.

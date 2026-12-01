@@ -100,7 +100,7 @@ describe("ax CLI", () => {
   test("tree --json emits the dump on stdout", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const result = await runCli(["tree", "--json"], env);
+    const result = await runCli(["inspect", "--full", "--json"], env);
     expect(result.code).toBe(0);
     const tree = obj(JSON.parse(result.stdout));
     const root = obj(tree.root);
@@ -112,63 +112,61 @@ describe("ax CLI", () => {
 
   test("tree default renders human output only on stderr", async () => {
     const fake = await bridge();
-    const result = await runCli(["tree"], envFor(fake));
+    const result = await runCli(["inspect", "--full"], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("Sign in");
   });
 
-  test("find filters with selector flags and prints JSON", async () => {
+  test("inspect --query finds word matches with selector advice", async () => {
     const fake = await bridge();
-    const result = await runCli(["find", "--json", "--text", "Sign in"], envFor(fake));
+    const result = await runCli(["inspect", "--query", "Sign in", "--json"], envFor(fake));
     expect(result.code).toBe(0);
-    const nodes = list(JSON.parse(result.stdout)).map(obj);
-    expect(nodes).toHaveLength(1);
-    expect(nodes[0]?.text).toBe("Sign in");
-    expect(nodes[0]?.key).toBe("0.0");
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.matched).toBeGreaterThan(0);
+    const matches = list(doc.matches).map(obj);
+    expect(matches.some((match) => match.text === "Sign in")).toBe(true);
+    expect(matches[0]?.recommendedKind).toBeDefined();
   });
 
-  test("find positional shorthand and no-match exit code", async () => {
+  test("inspect --query reports an empty match set for an unknown word", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const found = await runCli(["find", "--json", "#username"], env);
-    expect(found.code).toBe(0);
-    const nodes = list(JSON.parse(found.stdout)).map(obj);
-    expect(nodes[0]?.id).toBe("username");
-
-    const missing = await runCli(["find", "--json", "--text", "nope"], env);
-    expect(missing.code).toBe(1);
-    expect(JSON.parse(missing.stdout)).toEqual([]);
+    const missing = await runCli(["inspect", "--query", "nope", "--json"], env);
+    expect(missing.code).toBe(0);
+    const doc = obj(JSON.parse(missing.stdout));
+    expect(doc.matched).toBe(0);
+    expect(list(doc.matches)).toHaveLength(0);
   });
 
   test("type into #username then click Login transitions to Welcome", async () => {
     const fake = await bridge();
     const env = envFor(fake);
 
-    const typed = await runCli(["type", "#username", "--text", "bob"], env);
+    const typed = await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
     expect(typed.code).toBe(0);
     expect(fake.state.fields.username).toBe("bob");
 
-    const clicked = await runCli(["click", "--text", "Login"], env);
+    const clicked = await runCli(["act", "click", "--text", "Login"], env);
     expect(clicked.code).toBe(0);
     expect(fake.state.screen).toBe("welcome");
 
-    const welcome = await runCli(["find", "--json", "--text-contains", "Welcome"], env);
+    const welcome = await runCli(["inspect", "--query", "Welcome, bob", "--json"], env);
     expect(welcome.code).toBe(0);
-    const nodes = list(JSON.parse(welcome.stdout)).map(obj);
-    expect(nodes[0]?.text).toBe("Welcome, bob");
+    const matches = list(obj(JSON.parse(welcome.stdout)).matches).map(obj);
+    expect(matches.some((match) => match.text === "Welcome, bob")).toBe(true);
   });
 
   test("type --key targets an editable node directly", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const tree = await runCli(["tree", "--json"], env);
+    const tree = await runCli(["inspect", "--full", "--json"], env);
     const children = list(obj(obj(JSON.parse(tree.stdout)).root).children).map(obj);
     const field = children.find((child) => child.id === "username");
     expect(field).toBeDefined();
     if (!field) throw new Error("username field missing from tree");
 
-    const typed = await runCli(["type", "--key", String(field.key), "--text", "alice", "--clear"], env);
+    const typed = await runCli(["act", "type", "--node", String(field.key), "--value", "alice", "--clear"], env);
     expect(typed.code).toBe(0);
     expect(fake.state.fields.username).toBe("alice");
   });
@@ -176,16 +174,16 @@ describe("ax CLI", () => {
   test("launch by package switches the active package", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const launched = await runCli(["launch", SETTINGS], env);
+    const launched = await runCli(["open", SETTINGS], env);
     expect(launched.code).toBe(0);
 
-    const tree = await runCli(["tree", "--json"], env);
+    const tree = await runCli(["inspect", "--full", "--json"], env);
     expect(obj(JSON.parse(tree.stdout)).pkg).toBe(SETTINGS);
   });
 
   test("launch by label resolves through apps", async () => {
     const fake = await bridge();
-    const launched = await runCli(["launch", "Settings"], envFor(fake));
+    const launched = await runCli(["open", "Settings"], envFor(fake));
     expect(launched.code).toBe(0);
     expect(fake.state.pkg).toBe(SETTINGS);
   });
@@ -202,7 +200,7 @@ describe("ax CLI", () => {
     const fake = await bridge();
     const env = envFor(fake);
     const target = join(String(env.AX_CONFIG_DIR), "shot.png");
-    const result = await runCli(["shot", "-o", target], env);
+    const result = await runCli(["screenshot", "-o", target], env);
     expect(result.code).toBe(0);
     expect(result.stdout.trim()).toBe(target);
     expect(readFileSync(target).length).toBeGreaterThan(0);
@@ -211,7 +209,7 @@ describe("ax CLI", () => {
   test("watch --json --count 1 reports the change after a click", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const typed = await runCli(["type", "#username", "--text", "bob"], env);
+    const typed = await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
     expect(typed.code).toBe(0);
 
     const proc = Bun.spawn([process.execPath, CLI, "watch", "--json", "--count", "1"], {
@@ -223,7 +221,7 @@ describe("ax CLI", () => {
       const stdoutText = new Response(proc.stdout).text();
       await readUntil(proc.stderr, "watching");
 
-      const clicked = await runCli(["click", "--text", "Login"], env);
+      const clicked = await runCli(["act", "click", "--text", "Login"], env);
       expect(clicked.code).toBe(0);
 
       // Real subprocess against the real clock: the timer is only a hang guard.
@@ -255,11 +253,13 @@ describe("ax CLI", () => {
   test("current reports the foreground package and activity", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const json = await runCli(["current", "--json"], env);
+    const json = await runCli(["inspect", "--json"], env);
     expect(json.code).toBe(0);
-    expect(JSON.parse(json.stdout)).toEqual({ pkg: PKG, activity: `${PKG}/.Main` });
+    const doc = obj(JSON.parse(json.stdout));
+    expect(doc.pkg).toBe(PKG);
+    expect(doc.activity).toBe(`${PKG}/.Main`);
 
-    const human = await runCli(["current"], env);
+    const human = await runCli(["inspect"], env);
     expect(human.code).toBe(0);
     expect(human.stdout).toBe("");
     expect(human.stderr).toContain(PKG);
@@ -281,25 +281,25 @@ describe("ax CLI", () => {
   test("gesture validates its path and sends integer points", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const ok = await runCli(["gesture", "--path", "10,20;30,40;50,60", "--ms", "250", "--json"], env);
+    const ok = await runCli(["act", "gesture", "--path", "10,20;30,40;50,60", "--ms", "250", "--json"], env);
     expect(ok.code).toBe(0);
     const doc = obj(JSON.parse(ok.stdout));
     expect(doc.action).toBe("gesture");
     expect(list(doc.points)).toEqual([[10, 20], [30, 40], [50, 60]]);
     expect(fake.state.lastGesture).toEqual([[10, 20], [30, 40], [50, 60]]);
 
-    const onePoint = await runCli(["gesture", "--path", "10,20"], env);
+    const onePoint = await runCli(["act", "gesture", "--path", "10,20"], env);
     expect(onePoint.code).toBe(2);
-    const fractional = await runCli(["gesture", "--path", "10.5,20;30,40"], env);
+    const fractional = await runCli(["act", "gesture", "--path", "10.5,20;30,40"], env);
     expect(fractional.code).toBe(2);
-    const badMs = await runCli(["gesture", "--path", "10,20;30,40", "--ms", "0"], env);
+    const badMs = await runCli(["act", "gesture", "--path", "10,20;30,40", "--ms", "0"], env);
     expect(badMs.code).toBe(2);
   });
 
   test("batch aliases setText and click through act", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const tree = await runCli(["tree", "--json"], env);
+    const tree = await runCli(["inspect", "--full", "--json"], env);
     const root = obj(obj(JSON.parse(tree.stdout)).root);
     const children = list(root.children).map(obj);
     const username = children.find((child) => child.id === "username");
@@ -312,7 +312,7 @@ describe("ax CLI", () => {
       { op: "setText", args: { key: String(username.key), text: "carol" } },
       { op: "click", args: { key: String(login.key) } },
     ];
-    const result = await runCli(["batch", "--json", JSON.stringify(steps)], env);
+    const result = await runCli(["act", "--json", "--steps", JSON.stringify(steps)], env);
     expect(result.code).toBe(0);
     expect(obj(JSON.parse(result.stdout)).ok).toBe(true);
     expect(fake.state.fields.username).toBe("carol");
@@ -324,14 +324,14 @@ describe("ax CLI", () => {
     const env = envFor(fake);
     const file = join(String(env.AX_CONFIG_DIR), "rec-flow.json");
     const proc = Bun.spawn(
-      [process.execPath, CLI, "record", "--duration", "3000", "-o", file],
+      [process.execPath, CLI, "flow", "record", "--duration", "3000", "-o", file],
       { env, stdout: "pipe", stderr: "pipe" },
     );
     try {
       await readUntil(proc.stderr, "recording for");
-      const typed = await runCli(["type", "#username", "--text", "bob"], env);
+      const typed = await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
       expect(typed.code).toBe(0);
-      const clicked = await runCli(["click", "--text", "Login"], env);
+      const clicked = await runCli(["act", "click", "--text", "Login"], env);
       expect(clicked.code).toBe(0);
       const code = await Promise.race([
         proc.exited,
@@ -378,13 +378,13 @@ describe("ax CLI", () => {
     const env = envFor(fake);
     const file = join(String(env.AX_CONFIG_DIR), "rec-late.json");
     const proc = Bun.spawn(
-      [process.execPath, CLI, "record", "--duration", "2500", "-o", file, "--json"],
+      [process.execPath, CLI, "flow", "record", "--duration", "2500", "-o", file, "--json"],
       { env, stdout: "pipe", stderr: "pipe" },
     );
     try {
       const stdoutText = new Response(proc.stdout).text();
       await readUntil(proc.stderr, "recording for");
-      const typed = await runCli(["type", "#username", "--text", "zed"], env);
+      const typed = await runCli(["act", "type", "--id", "username", "--value", "zed"], env);
       expect(typed.code).toBe(0);
       const code = await Promise.race([
         proc.exited,
@@ -413,14 +413,14 @@ describe("ax CLI", () => {
     const env = envFor(fake);
     const file = join(String(env.AX_CONFIG_DIR), "rec-systemui.json");
     const proc = Bun.spawn(
-      [process.execPath, CLI, "record", "--duration", "1500", "-o", file],
+      [process.execPath, CLI, "flow", "record", "--duration", "1500", "-o", file],
       { env, stdout: "pipe", stderr: "pipe" },
     );
     try {
       await readUntil(proc.stderr, "recording for");
-      const sys = await runCli(["launch", "com.android.systemui"], env);
+      const sys = await runCli(["open", "com.android.systemui"], env);
       expect(sys.code).toBe(0);
-      const ime = await runCli(["launch", "com.google.android.inputmethod.latin"], env);
+      const ime = await runCli(["open", "com.google.android.inputmethod.latin"], env);
       expect(ime.code).toBe(0);
       const code = await Promise.race([
         proc.exited,
@@ -448,14 +448,14 @@ describe("ax CLI", () => {
     const env = envFor(fake);
     const file = join(String(env.AX_CONFIG_DIR), "rec-editable.json");
     const proc = Bun.spawn(
-      [process.execPath, CLI, "record", "--duration", "2500", "-o", file],
+      [process.execPath, CLI, "flow", "record", "--duration", "2500", "-o", file],
       { env, stdout: "pipe", stderr: "pipe" },
     );
     try {
       await readUntil(proc.stderr, "recording for");
-      const typed = await runCli(["type", "#username", "--text", "bob"], env);
+      const typed = await runCli(["act", "type", "--id", "username", "--value", "bob"], env);
       expect(typed.code).toBe(0);
-      const clicked = await runCli(["click", "#username"], env);
+      const clicked = await runCli(["act", "click", "--id", "username"], env);
       expect(clicked.code).toBe(0);
       const code = await Promise.race([
         proc.exited,
@@ -483,7 +483,7 @@ describe("ax CLI", () => {
     const fake = await bridge();
     const env = envFor(fake);
     const file = join(String(env.AX_CONFIG_DIR), "recorded.json");
-    const result = await runCli(["record", "-o", file, "--duration", "500", "--json"], env);
+    const result = await runCli(["flow", "record", "-o", file, "--duration", "500", "--json"], env);
     expect(result.code).toBe(0);
     const doc = obj(JSON.parse(result.stdout));
     expect(doc.ok).toBe(true);
@@ -492,7 +492,7 @@ describe("ax CLI", () => {
     const flow = obj(JSON.parse(readFileSync(file, "utf8")));
     expect(list(flow.steps)).toEqual([{ launch: { app: PKG } }]);
 
-    const inline = await runCli(["record", "--duration", "500", "--json"], env);
+    const inline = await runCli(["flow", "record", "--duration", "500", "--json"], env);
     expect(inline.code).toBe(0);
     const flow2 = obj(JSON.parse(inline.stdout));
     expect(list(flow2.steps)).toHaveLength(1);
@@ -502,7 +502,7 @@ describe("ax CLI", () => {
     const fake = await bridge();
     const env = envFor(fake);
     const result = await runCli(
-      ["batch", "--json", JSON.stringify([{ op: "click", args: { key: "0.3", x: 1 } }])],
+      ["act", "--json", "--steps", JSON.stringify([{ op: "click", args: { key: "0.3", x: 1 } }])],
       env,
     );
     expect(result.code).toBe(1);
@@ -513,7 +513,7 @@ describe("ax CLI", () => {
     expect(String(first.error)).toContain("does not accept arg x");
 
     const missing = await runCli(
-      ["batch", "--json", JSON.stringify([{ op: "setText", args: { key: "0.1" } }])],
+      ["act", "--json", "--steps", JSON.stringify([{ op: "setText", args: { key: "0.1" } }])],
       env,
     );
     expect(missing.code).toBe(1);
@@ -524,7 +524,7 @@ describe("ax CLI", () => {
 
   test("unauthorized token exits 3 with an actionable message", async () => {
     const fake = await bridge();
-    const result = await runCli(["tree"], envFor(fake, "ffffffffffffffff"));
+    const result = await runCli(["inspect", "--full"], envFor(fake, "ffffffffffffffff"));
     expect(result.code).toBe(3);
     expect(result.stdout).toBe("");
     expect(result.stderr.toLowerCase()).toContain("unauthorized");
@@ -535,7 +535,7 @@ describe("ax CLI", () => {
     const fake = await bridge();
     const env = envFor(fake);
     const target = join(String(env.AX_CONFIG_DIR), "scaled.png");
-    const result = await runCli(["shot", "-o", target, "--scale", "0.5", "--json"], env);
+    const result = await runCli(["screenshot", "-o", target, "--scale", "0.5", "--json"], env);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = obj(JSON.parse(result.stdout));
@@ -547,7 +547,7 @@ describe("ax CLI", () => {
     expect(typeof doc.height).toBe("number");
     expect(doc.bytes).toBe(readFileSync(target).length);
 
-    const bad = await runCli(["shot", "--scale", "1.5"], env);
+    const bad = await runCli(["screenshot", "--scale", "1.5"], env);
     expect(bad.code).toBe(2);
   });
 
@@ -574,7 +574,7 @@ describe("ax CLI", () => {
   test("off shuts the bridge down and emits one JSON document", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const result = await runCli(["off", "--json"], env);
+    const result = await runCli(["disable", "--json"], env);
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const lines = result.stdout.trim().split("\n");
@@ -592,7 +592,7 @@ describe("ax CLI", () => {
   test("off against an unreachable bridge exits 0", async () => {
     const fake = await bridge();
     const env = { ...envFor(fake), AX_URL: "http://127.0.0.1:1" };
-    const json = await runCli(["off", "--json"], env);
+    const json = await runCli(["disable", "--json"], env);
     expect(json.code).toBe(0);
     expect(json.stderr).toBe("");
     const doc = obj(JSON.parse(json.stdout));
@@ -600,7 +600,7 @@ describe("ax CLI", () => {
     expect(doc.off).toBe(true);
     expect(typeof doc.ms).toBe("number");
 
-    const human = await runCli(["off"], env);
+    const human = await runCli(["disable"], env);
     expect(human.code).toBe(0);
     expect(human.stdout).toBe("");
     expect(human.stderr).toContain("already off");
@@ -608,7 +608,7 @@ describe("ax CLI", () => {
 
   test("off with a wrong token exits 3 and leaves the bridge running", async () => {
     const fake = await bridge();
-    const result = await runCli(["off", "--json"], envFor(fake, "ffffffffffffffff"));
+    const result = await runCli(["disable", "--json"], envFor(fake, "ffffffffffffffff"));
     expect(result.code).toBe(3);
     const doc = obj(JSON.parse(result.stdout));
     expect(doc.ok).toBe(false);
@@ -619,7 +619,7 @@ describe("ax CLI", () => {
 
   test("off on an old bridge reports the unsupported op", async () => {
     const fake = await bridge(undefined, { legacyOps: true });
-    const result = await runCli(["off", "--json"], envFor(fake));
+    const result = await runCli(["disable", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     const doc = obj(JSON.parse(result.stdout));
     expect(doc.ok).toBe(false);
@@ -629,7 +629,7 @@ describe("ax CLI", () => {
 
   test("off rejects extra arguments as usage", async () => {
     const fake = await bridge();
-    const result = await runCli(["off", "extra"], envFor(fake));
+    const result = await runCli(["disable", "extra"], envFor(fake));
     expect(result.code).toBe(2);
   });
 
@@ -688,18 +688,18 @@ describe("ax CLI", () => {
     const on = await runCli(["lock", "on", "--json"], env);
     expect(on.code).toBe(0);
 
-    const swipe = await runCli(["swipe", "10", "20", "30", "40", "--json"], env);
+    const swipe = await runCli(["act", "swipe", "--from", "10,20", "--to", "30,40", "--json"], env);
     expect(swipe.code).toBe(1);
     expect(obj(JSON.parse(swipe.stdout)).code).toBe("locked");
     expect(swipe.stderr).toContain("gestures are unavailable while input is locked");
     expect(fake.state.swipes).toBe(0);
 
-    const gesture = await runCli(["gesture", "--path", "10,10;20,20", "--json"], env);
+    const gesture = await runCli(["act", "gesture", "--path", "10,10;20,20", "--json"], env);
     expect(gesture.code).toBe(1);
     expect(obj(JSON.parse(gesture.stdout)).code).toBe("locked");
     expect(gesture.stderr).toContain("gestures are unavailable while input is locked");
 
-    const click = await runCli(["click", "--xy", "10,20", "--json"], env);
+    const click = await runCli(["act", "click", "--at", "10,20", "--json"], env);
     expect(click.code).toBe(1);
     expect(obj(JSON.parse(click.stdout)).code).toBe("locked");
     expect(click.stderr).toContain("coordinate clicks are unavailable while input is locked");
@@ -712,13 +712,13 @@ describe("ax CLI", () => {
 
     fake.state.screen = "row";
     fake.state.actClickFailures = 1;
-    const ancestor = await runCli(["act", "--text", "Wi-Fi", "--click", "--json"], env);
+    const ancestor = await runCli(["act", "click", "--text", "Wi-Fi", "--json"], env);
     expect(ancestor.code).toBe(0);
     expect(fake.state.lastAction).toBe("click:android.widget.LinearLayout");
 
     fake.state.screen = "login";
     fake.state.actClickFailures = 1;
-    const noAncestor = await runCli(["act", "--key", "0.3", "--click", "--json"], env);
+    const noAncestor = await runCli(["act", "click", "--node", "0.3", "--json"], env);
     expect(noAncestor.code).toBe(1);
     expect(obj(JSON.parse(noAncestor.stdout)).code).toBe("locked");
     expect(noAncestor.stderr).toContain("coordinate clicks are unavailable while input is locked");
@@ -783,7 +783,7 @@ describe("ax CLI", () => {
 
   test("unknown flag exits 2 with usage", async () => {
     const fake = await bridge();
-    const result = await runCli(["find", "--bogus"], envFor(fake));
+    const result = await runCli(["inspect", "--bogus"], envFor(fake));
     expect(result.code).toBe(2);
     expect(result.stderr).toContain("unknown flag --bogus");
     expect(result.stderr).toContain("Usage".toLowerCase());

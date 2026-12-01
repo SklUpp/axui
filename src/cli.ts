@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // ax — Termux CLI for the axbridge accessibility bridge. Protocol: docs/PROTOCOL.md.
-// Human output goes to stderr; machine output (--json/--flat) goes to stdout.
+// Human output goes to stderr; machine output (--json) goes to stdout.
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,12 +49,12 @@ import {
   withLock,
   type ClickedResult,
 } from "./ops.ts";
-import { diffTrees, nodeLabel, renderFlat, renderTree } from "./render.ts";
+import { diffTrees, nodeLabel, renderTree } from "./render.ts";
 import { analyzeScreen, renderAnalyze } from "./analyze.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
 import { SCHEMA } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
-import { AxSelect, parseSelectorInput, type SelectorEntry } from "./select.ts";
+import { AxSelect, parseSelectorInput } from "./select.ts";
 import type {
   ActAction,
   ActArgs,
@@ -81,51 +81,38 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax init                                  create empty config
   ax doctor [--json]                       check app server, token, service state
   ax status [--json]                       /health summary
-  ax off [--json]                          stop the bridge and disable the accessibility service
-  ax lock [on|off] [--message S] [--timeout 60000] [--json]  block/report/unlock user input
-  ax apps [--json]                         launchable packages
-  ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
-  ax tree [--json|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
-  ax find [selector flags] [--all] [--brief] [--json]
-  ax screen [--json] [--all] [--max N]     compact map of interactive nodes
-  ax analyze [--query WORD] [--depth N] [--all] [--json]  whole-tree search and selector advice
-  ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--shot-on-fail] [--json]
+  ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
+                                           compact map (default), raw tree (--full), or word query (--query);
+                                           --depth/--interactive/--since require --full
+  ax act <action> [target flags] [--json]  one verified action
+  ax act --steps '<json|@file|->' [--json] ordered device-side steps in one round trip
+  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
-  ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]
-  ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000] [--json]
-  ax type [selector flags] [--key K] --text S [--clear] [--json]
-  ax swipe X1 Y1 X2 Y2 [--ms 300] [--json]
-  ax key <name> [--json]
-  ax idle [--timeout 2000] [--quiet 300] [--json]
-  ax act [selector flags | --key K | --sid S] <action> [verify flags] [--json]
-  ax windows [--json]
-  ax current [--json]                     foreground package and activity
+  ax flow run <flow.json> [--lock] [--var k=v ...] [--json]
+  ax flow record [-o flow.json] [--duration 15000] [--json]
+  ax flow scaffold [-o flow.json] [--force] [--json]
+  ax script <file.js> [args...]
+  ax screenshot [-o file.png] [--scale 0<s<=1] [--json]
+  ax open <pkg|label> [--timeout 10000] [--json]  start app and wait until its window is active
+  ax apps [--json]                         launchable packages
+  ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
+  ax disable [--json]                      stop the bridge and disable the accessibility service
+  ax watch [--interval 400] [--count N] [--json]
   ax clipboard [get | set <text>] [--json]
-  ax gesture --path "x,y;x,y;..." [--ms 400] [--json]
-  ax record [-o flow.json] [--duration 15000] [--json]  record input into a flow
-  ax batch <json|-> [--json]              ordered device-side steps in one RTT
-  ax shot [-o file.png] [--scale 1] [--json]
-  ax watch [--interval 400] [--json] [--count N]
-  ax run <file.js> [-- args...]
-  ax flow run <flow.json> [--lock] [--json] [--var k=v ...]
-  ax scaffold [-o flow.json] [--force] [--json]
   ax shell
   ax schema                                machine-readable command catalog (JSON)
   ax mcp                                   MCP stdio server (JSON-RPC, one object per line)
+  ax help                                  this text
 
-Selector flags (one AND-group; --or starts a new group):
-  --text S --text-contains S --text-regex S --id S --id-contains S
-  --desc S --desc-contains S --cls S --pkg S
-  --clickable --scrollable --editable --checked --enabled
-  --bounds L,T,R,B --inside L,T,R,B --area-min N --area-max N --depth N
-
-Positional shorthand when no selector flags:
-  #id  ~desc  .cls  *textContains  ==text  plainText
-
+Act targets: --node <tree key> | --sid <sid> | --text S | --desc S | --id S | --cls S | --at x,y
+Act actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
+  type: --value S [--clear]; key: --name K
+  scroll: --direction up|down|left|right
+  swipe: --direction up|down|left|right | --from x,y --to x,y
+  gesture: --path "x,y;x,y;..." [--ms N]
+  wait: target selector (waits until it appears)
+Act verify: --gone <key> --appear S --verify-pkg P [--timeout 5000]; failure exits 5
 Key names: back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown
-Act actions (exactly one): --click --long --scroll <forward|backward|left|right> --check --uncheck
-  --ime-enter --paste --copy --cut --focus
-Act verify flags: --verify-gone[=<key>] --verify-text S --verify-pkg P [--timeout 3000] [--idem K]
 Exit codes: 0 ok, 1 device/op error, 2 usage, 3 bridge unreachable/service off, 4 timeout, 5 assertion failed`;
 
 const KEY_NAMES: Readonly<Record<string, KeyName>> = {
@@ -149,7 +136,7 @@ function log(message = ""): void {
 }
 
 // Set from raw argv so fatal() can emit a JSON error document. Tokens after
-// `--` belong to `ax run`'s script, not to the CLI.
+// `--` belong to `ax script`'s script, not to the CLI.
 let jsonOutput = false;
 
 /** True when a JSON-capable command actually parsed `--json` or `--brief`. */
@@ -165,20 +152,20 @@ function wantsJsonOutput(argv: string[]): boolean {
   }
 }
 
-function reportClick(clicked: Clicked): void {
-  log(`clicked ${clicked.key} ${JSON.stringify(clicked.text)} at [${clicked.bounds.join(",")}]${clicked.byCoord ? " (coordinate)" : ""}`);
-}
-
 function noExtra(parsed: ParsedArgv): void {
   assertFlags(parsed.flags, []);
   if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
 }
 
-function resolveSelector(parsed: ParsedArgv, allowedFlags: readonly string[]): { selector: Selector; flags: typeof parsed.flags } {
+function resolveSelector(
+  parsed: ParsedArgv,
+  allowedFlags: readonly string[],
+): { selector: Selector; flags: typeof parsed.flags } {
   const result = parseSelectorInput(parsed.positionals, parsed.flags);
   assertFlags(result.rest, allowedFlags);
   return { selector: result.selector, flags: result.rest };
 }
+
 
 // --- commands -------------------------------------------------------------
 
@@ -242,10 +229,10 @@ async function cmdStatus(rest: string[]): Promise<number> {
   return code;
 }
 
-async function cmdOff(rest: string[]): Promise<number> {
+async function cmdDisable(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["json"]);
-  if (parsed.positionals.length > 0) throw new UsageError("off takes no arguments");
+  if (parsed.positionals.length > 0) throw new UsageError("disable takes no arguments");
   const json = hasFlag(parsed.flags, "json");
   const client = clientFromEnv();
   const started = Date.now();
@@ -379,7 +366,7 @@ async function cmdApps(rest: string[]): Promise<number> {
   return 0;
 }
 
-async function cmdLaunch(rest: string[]): Promise<number> {
+async function cmdOpen(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["timeout", "json"]);
   if (parsed.positionals.length !== 1) throw new UsageError("launch needs exactly one package or label");
@@ -390,6 +377,131 @@ async function cmdLaunch(rest: string[]): Promise<number> {
     out(JSON.stringify({ ok: true, action: "launch", pkg: result.pkg, ms: result.ms }) + "\n");
   } else {
     log(`launched ${result.pkg} in ${result.ms}ms`);
+  }
+  return 0;
+}
+
+const INSPECT_FLAGS = [
+  "query",
+  "all",
+  "full",
+  "brief",
+  "windows",
+  "wait-idle",
+  "max",
+  "depth",
+  "interactive",
+  "since",
+  "json",
+];
+
+async function cmdInspect(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, INSPECT_FLAGS);
+  if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
+  const json = hasFlag(parsed.flags, "json");
+  const all = hasFlag(parsed.flags, "all");
+  const brief = hasFlag(parsed.flags, "brief");
+  const depth = intFlag(parsed.flags, "depth");
+  const max = intFlag(parsed.flags, "max", 80) ?? 80;
+  const query = flagValue(parsed.flags, "query");
+  const full = hasFlag(parsed.flags, "full");
+  if (!full && (depth !== undefined || hasFlag(parsed.flags, "interactive") || flagValue(parsed.flags, "since") !== undefined)) {
+    throw new UsageError("--depth, --interactive, and --since require --full");
+  }
+  if (query !== undefined && query.trim() === "") throw new UsageError("--query needs a non-empty word");
+  const client = clientFromEnv();
+
+  let idleResult: { stable: boolean; hash: string; waitedMs: number } | undefined;
+  if (hasFlag(parsed.flags, "wait-idle")) {
+    idleResult = await idle(client);
+    if (!idleResult.stable) {
+      if (json) out(JSON.stringify({ ok: false, stable: false, hash: idleResult.hash, waitedMs: idleResult.waitedMs }) + "\n");
+      else log(`unstable (hash ${idleResult.hash}, ${idleResult.waitedMs}ms)`);
+      return 4;
+    }
+  }
+  let windowList: { activeId: number; windows: unknown[] } | undefined;
+  if (hasFlag(parsed.flags, "windows")) {
+    const result = await windows(client);
+    windowList = { activeId: result.activeId, windows: result.windows };
+  }
+
+  if (query !== undefined) {
+    const { result } = await analyzeScreen(client, { query, depth, all });
+    const payload: Record<string, unknown> = { ...result };
+    if (windowList) {
+      payload.windows = windowList.windows;
+      payload.activeId = windowList.activeId;
+    }
+    if (json) out(JSON.stringify(payload) + "\n");
+    else log(renderAnalyze(result).trimEnd());
+    return 0;
+  }
+
+  if (full) {
+    const since = flagValue(parsed.flags, "since");
+    let tree: TreeInfo | undefined;
+    if (since !== undefined) {
+      const result = await treeQuery(client, {
+        depth,
+        visibleOnly: !all,
+        interactiveOnly: hasFlag(parsed.flags, "interactive"),
+        since,
+      });
+      if (result.unchanged) {
+        if (json) out(JSON.stringify({ unchanged: true, hash: result.hash }) + "\n");
+        else log(`unchanged (hash ${result.hash})`);
+        return 0;
+      }
+      tree = result.tree;
+    } else {
+      tree = await dumpTree(client, {
+        depth,
+        visibleOnly: !all,
+        interactiveOnly: hasFlag(parsed.flags, "interactive"),
+      });
+    }
+    if (!tree) throw new OpError("bad_response", "tree op returned no tree");
+    if (!json && tree.delta) {
+      log(`delta since ${tree.delta.prevHash}: +${tree.delta.added.length} -${tree.delta.removed.length}`);
+    }
+    if (json || brief) {
+      const payload: Record<string, unknown> = { ...tree };
+      if (windowList) {
+        payload.windows = windowList.windows;
+        payload.activeId = windowList.activeId;
+      }
+      out(JSON.stringify(payload, null, 2) + "\n");
+    } else {
+      log(renderTree(tree).trimEnd());
+    }
+    return 0;
+  }
+
+  const tree = await dumpTree(client, {
+    visibleOnly: !all,
+    interactiveOnly: hasFlag(parsed.flags, "interactive"),
+  });
+  const screen = buildScreen(tree, { all: all || brief, max: brief ? Number.MAX_SAFE_INTEGER : max });
+  const doc: Record<string, unknown> = { ...screen, hash: tree.hash };
+  if (idleResult) {
+    doc.stable = idleResult.stable;
+    doc.waitedMs = idleResult.waitedMs;
+  }
+  if (windowList) {
+    doc.windows = windowList.windows;
+    doc.activeId = windowList.activeId;
+  }
+  if (json || brief) {
+    out(JSON.stringify(doc) + "\n");
+  } else {
+    log(`${tree.pkg || "(none)"} ${tree.activity || ""}`.trimEnd());
+    for (const window of windowList?.windows ?? []) {
+      const w = window as { id: number; typeName: string; active: boolean; pkg: string; title: string };
+      log(`${w.id} ${w.typeName} ${w.active ? "active" : "-"} ${w.pkg || "-"} ${w.title || "-"}`);
+    }
+    log(renderScreen(screen).trimEnd());
   }
   return 0;
 }
@@ -448,244 +560,11 @@ async function cmdBatch(rest: string[]): Promise<number> {
   return result.ok ? 0 : result.timedOut ? 4 : 1;
 }
 
-async function cmdTree(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "flat", "depth", "all", "brief", "interactive", "since"]);
-  if (parsed.positionals.length > 0) throw new UsageError("tree takes no positional arguments");
-  const depth = intFlag(parsed.flags, "depth");
-  const visibleOnly = !hasFlag(parsed.flags, "all");
-  const interactiveOnly = hasFlag(parsed.flags, "interactive");
-  const since = flagValue(parsed.flags, "since");
-  const json = hasFlag(parsed.flags, "json");
-  const brief = hasFlag(parsed.flags, "brief");
-  const client = clientFromEnv();
-
-  let tree: TreeInfo | undefined;
-  if (since !== undefined) {
-    const query = await treeQuery(client, { depth, visibleOnly, interactiveOnly, since });
-    if (query.unchanged) {
-      if (json || brief) out(JSON.stringify({ unchanged: true, hash: query.hash }) + "\n");
-      else log(`unchanged (hash ${query.hash})`);
-      return 0;
-    }
-    tree = query.tree;
-  } else {
-    tree = await dumpTree(client, { depth, visibleOnly, interactiveOnly });
-  }
-  if (!tree) throw new OpError("bad_response", "tree op returned no tree");
-
-  if (!json && !brief && tree.delta) {
-    log(`delta since ${tree.delta.prevHash}: +${tree.delta.added.length} -${tree.delta.removed.length}`);
-  }
-  if (brief) {
-    out(JSON.stringify(buildScreen(tree, { all: true, max: Number.MAX_SAFE_INTEGER })) + "\n");
-  } else if (json) {
-    out(JSON.stringify(tree, null, 2) + "\n");
-  } else if (hasFlag(parsed.flags, "flat")) {
-    out(renderFlat(tree));
-  } else {
-    log(renderTree(tree).trimEnd());
-  }
-  return 0;
-}
-
-async function cmdScreen(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "all", "max"]);
-  if (parsed.positionals.length > 0) throw new UsageError("screen takes no positional arguments");
-  const max = intFlag(parsed.flags, "max", 80) ?? 80;
-  if (max < 0) throw new UsageError("--max must be a non-negative integer");
-  const tree = await dumpTree(clientFromEnv());
-  const screen = buildScreen(tree, { all: hasFlag(parsed.flags, "all"), max });
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify(screen) + "\n");
-  } else {
-    log(renderScreen(screen).trimEnd());
-  }
-  return 0;
-}
-
-async function cmdWait(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  const { selector, flags } = resolveSelector(parsed, ["gone", "timeout", "interval", "json"]);
-  if (selector.length === 0) throw new UsageError("wait needs a selector");
-  const timeoutMs = numberFlag(flags, "timeout", 10000) ?? 10000;
-  if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
-  const intervalMs = numberFlag(flags, "interval", 250) ?? 250;
-  if (intervalMs < 0) throw new UsageError("--interval must be non-negative");
-  const json = hasFlag(flags, "json");
-  const result = await waitForSelector(clientFromEnv(), selector, {
-    gone: hasFlag(flags, "gone"),
-    timeoutMs,
-    intervalMs,
-  });
-  if (!result.found) {
-    if (json) {
-      out(JSON.stringify({ found: false, ms: result.ms }) + "\n");
-    } else {
-      log(`timeout: no match after ${result.ms}ms`);
-    }
-    return 4;
-  }
-  if (json) {
-    const payload: Record<string, unknown> = { found: true, ms: result.ms };
-    if (result.node) payload.node = toBriefNode(result.node);
-    out(JSON.stringify(payload) + "\n");
-  } else if (result.node) {
-    log(`found ${result.node.key} ${JSON.stringify(result.node.text || result.node.desc)}`);
-  } else {
-    log(`gone after ${result.ms}ms`);
-  }
-  return 0;
-}
-
 async function cmdSchema(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["json"]);
   if (parsed.positionals.length > 0) throw new UsageError("schema takes no arguments");
   out(JSON.stringify(SCHEMA, null, 2) + "\n");
-  return 0;
-}
-
-async function cmdFind(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  const { selector, flags } = resolveSelector(parsed, ["all", "json", "brief"]);
-  if (selector.length === 0) throw new UsageError("find needs a selector");
-  const tree = await dumpTree(clientFromEnv());
-  const entries = hasFlag(flags, "all") ? AxSelect.find(tree.root, selector) : AxSelect.find(tree.root, selector, { limit: 1 });
-  const brief = hasFlag(flags, "brief");
-  if (brief) {
-    out(JSON.stringify(entries.map((entry) => toBriefNode(entry.node))) + "\n");
-  } else if (hasFlag(flags, "json")) {
-    out(JSON.stringify(entries.map((entry) => entry.node), null, 2) + "\n");
-  } else {
-    for (const entry of entries) log(renderNodeLine(entry));
-  }
-  if (entries.length === 0) {
-    if (!brief && !hasFlag(flags, "json")) log("no match");
-    return 1;
-  }
-  return 0;
-}
-
-function renderNodeLine(entry: SelectorEntry): string {
-  const node = entry.node;
-  const label = node.text ? JSON.stringify(node.text) : node.desc ? `~${JSON.stringify(node.desc)}` : "";
-  return `${node.key}\t${node.cls}${node.id ? `#${node.id}` : ""}${label ? ` ${label}` : ""}\t[${node.bounds.join(",")}]`;
-}
-
-function emitClick(result: ClickedResult, json: boolean): void {
-  if (json) {
-    if (!result.clicked) throw new OpError("bad_response", "click op returned a malformed value");
-    const clicked = result.clicked;
-    out(
-      JSON.stringify({
-        ok: true,
-        action: "click",
-        key: clicked.key,
-        text: clicked.text,
-        bounds: clicked.bounds,
-        byCoord: clicked.byCoord,
-        ms: result.ms,
-      }) + "\n",
-    );
-  } else if (result.clicked) {
-    reportClick(result.clicked);
-  } else {
-    log("clicked");
-  }
-}
-
-async function cmdClick(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  const { selector, flags } = resolveSelector(parsed, ["long", "timeout", "key", "xy", "json"]);
-  const json = hasFlag(flags, "json");
-  const long = hasFlag(flags, "long");
-  const key = flagValue(flags, "key");
-  const xy = flagValue(flags, "xy");
-  const timeoutMs = numberFlag(flags, "timeout", 5000) ?? 5000;
-  if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
-  const client = clientFromEnv();
-
-  if (key !== undefined && xy !== undefined) throw new UsageError("use either --key or --xy");
-  if (key !== undefined || xy !== undefined) {
-    if (selector.length > 0) throw new UsageError("use either a selector or --key/--xy");
-    if (key !== undefined) {
-      emitClick(await clickKey(client, key, { long }), json);
-      return 0;
-    }
-    const [x, y] = numberList(xy, "xy", 2);
-    emitClick(await clickXY(client, x, y, { long }), json);
-    return 0;
-  }
-  if (selector.length === 0) throw new UsageError("click needs a selector, --key or --xy");
-
-  emitClick(await clickSelector(client, selector, { long, timeoutMs }), json);
-  return 0;
-}
-
-async function cmdType(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  // On `type`, --text is the text to type; select the target with other flags.
-  const textFlags = parsed.flags.filter((flag) => flag.name === "text");
-  const textFlag = textFlags[textFlags.length - 1];
-  if (!textFlag) throw new UsageError("type needs --text S");
-  if (textFlag.value === true) throw new UsageError("--text needs a value");
-  const text = textFlag.value;
-  const remaining = parsed.flags.filter((flag) => flag.name !== "text");
-  const { selector, flags } = resolveSelector({ ...parsed, flags: remaining }, ["key", "clear", "json"]);
-  const key = flagValue(flags, "key");
-  const clear = hasFlag(flags, "clear");
-  if (key !== undefined && selector.length > 0) throw new UsageError("use either a selector or --key");
-  const result = await typeText(clientFromEnv(), {
-    selector: selector.length > 0 ? selector : undefined,
-    key,
-    text,
-    clear,
-  });
-  if (hasFlag(flags, "json")) {
-    out(JSON.stringify({ ok: true, action: "type", key: result.key, text, ms: result.ms }) + "\n");
-  } else {
-    log(result.target === "focused" || result.key === null ? "typed into focused input" : `typed into ${result.key}`);
-  }
-  return 0;
-}
-
-async function cmdSwipe(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["ms", "json"]);
-  if (parsed.positionals.length !== 4) throw new UsageError("swipe needs X1 Y1 X2 Y2");
-  const coords = parsed.positionals.map((part) => {
-    const value = Number(part);
-    if (!Number.isFinite(value)) throw new UsageError("swipe coordinates must be numbers");
-    return value;
-  });
-  const [x1, y1, x2, y2] = coords;
-  if (x1 === undefined || y1 === undefined || x2 === undefined || y2 === undefined) {
-    throw new UsageError("swipe needs X1 Y1 X2 Y2");
-  }
-  const ms = numberFlag(parsed.flags, "ms", 300) ?? 300;
-  const result = await swipe(clientFromEnv(), x1, y1, x2, y2, ms);
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify({ ok: true, action: "swipe", x1, y1, x2, y2, ms: result.ms }) + "\n");
-  } else {
-    log(`swiped ${x1},${y1} -> ${x2},${y2} in ${ms}ms`);
-  }
-  return 0;
-}
-
-async function cmdKey(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
-  if (parsed.positionals.length !== 1) throw new UsageError("key needs exactly one key name");
-  const name = KEY_NAMES[parsed.positionals[0]];
-  if (!name) throw new UsageError(`unknown key ${JSON.stringify(parsed.positionals[0])}`);
-  const result = await pressKey(clientFromEnv(), name);
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify({ ok: true, action: "key", name: result.name }) + "\n");
-  } else {
-    log(`pressed ${name}`);
-  }
   return 0;
 }
 
@@ -727,51 +606,6 @@ const SCROLL_DIRECTIONS: Readonly<Record<string, ScrollDirection>> = {
   left: "left",
   right: "right",
 };
-
-async function cmdIdle(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["timeout", "quiet", "json"]);
-  if (parsed.positionals.length > 0) throw new UsageError("idle takes no arguments");
-  const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 2000) ?? 2000, 58000);
-  const quietMs = numberFlag(parsed.flags, "quiet", 300) ?? 300;
-  if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
-  if (quietMs < 0) throw new UsageError("--quiet must be non-negative");
-  const result = await idle(clientFromEnv(), { timeoutMs, quietMs });
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify(result) + "\n");
-  } else {
-    log(`${result.stable ? "stable" : "unstable"} (hash ${result.hash}, ${result.waitedMs}ms)`);
-  }
-  return result.stable ? 0 : 4;
-}
-
-async function cmdWindows(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
-  if (parsed.positionals.length > 0) throw new UsageError("windows takes no arguments");
-  const result = await windows(clientFromEnv());
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify(result) + "\n");
-  } else {
-    for (const window of result.windows) {
-      log(`${window.id} ${window.typeName} ${window.active ? "active" : "-"} ${window.pkg || "-"} ${window.title || "-"}`);
-    }
-  }
-  return 0;
-}
-
-async function cmdCurrent(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
-  if (parsed.positionals.length > 0) throw new UsageError("current takes no arguments");
-  const app = await currentApp(clientFromEnv());
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify({ pkg: app.pkg, activity: app.activity }) + "\n");
-  } else {
-    log(`${app.pkg || "(none)"} ${app.activity || ""}`.trimEnd());
-  }
-  return 0;
-}
 
 async function cmdClipboard(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
@@ -817,24 +651,6 @@ function parseGesturePath(raw: string | undefined): [number, number][] {
 }
 
 const GESTURE_VALUE_FLAGS: Readonly<Record<string, true>> = { ...VALUE_FLAGS, path: true };
-
-async function cmdGesture(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest, GESTURE_VALUE_FLAGS);
-  assertFlags(parsed.flags, ["path", "ms", "json"]);
-  if (parsed.positionals.length > 0) throw new UsageError("gesture takes no positional arguments; use --path");
-  const points = parseGesturePath(flagValue(parsed.flags, "path"));
-  const ms = numberFlag(parsed.flags, "ms", 400) ?? 400;
-  if (!Number.isInteger(ms) || ms < 1 || ms > 10000) {
-    throw new UsageError("--ms must be an integer from 1 to 10000");
-  }
-  const result = await gesture(clientFromEnv(), points, ms);
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify({ ok: true, action: "gesture", points, ms: result.ms }) + "\n");
-  } else {
-    log(`gesture through ${points.length} points in ${ms}ms`);
-  }
-  return 0;
-}
 
 function eventBounds(value: unknown): Bounds | null {
   if (!Array.isArray(value) || value.length !== 4) return null;
@@ -988,7 +804,7 @@ async function cmdRecord(rest: string[]): Promise<number> {
   return 0;
 }
 
-async function cmdAct(rest: string[]): Promise<number> {
+async function cmdDeviceAct(rest: string[]): Promise<number> {
   const pre = splitVerifyGone(rest);
   const parsed = splitArgv(pre.rest);
   const { selector, flags } = resolveSelector(parsed, [
@@ -1144,10 +960,412 @@ async function cmdAct(rest: string[]): Promise<number> {
   return asserted ? 5 : 0;
 }
 
-async function cmdShot(rest: string[]): Promise<number> {
+const ACT_FLAGS = [
+  "node",
+  "sid",
+  "text",
+  "desc",
+  "id",
+  "cls",
+  "at",
+  "value",
+  "name",
+  "direction",
+  "from",
+  "to",
+  "path",
+  "ms",
+  "clear",
+  "gone",
+  "appear",
+  "verify-pkg",
+  "timeout",
+  "steps",
+  "idem",
+  "json",
+];
+
+const SCROLL_BY_DIRECTION: Readonly<Record<string, ScrollDirection>> = {
+  up: "backward",
+  down: "forward",
+  left: "left",
+  right: "right",
+};
+
+type RawFlag = { name: string; value: string | true };
+
+function selectorTokens(flags: RawFlag[]): string[] {
+  const tokens: string[] = [];
+  for (const name of ["text", "desc", "id", "cls"]) {
+    const value = flagValue(flags, name);
+    if (value !== undefined) tokens.push(`--${name}`, value);
+  }
+  return tokens;
+}
+
+function hasSelectorTarget(flags: RawFlag[]): boolean {
+  return ["text", "desc", "id", "cls"].some((name) => flagValue(flags, name) !== undefined);
+}
+
+function pairFlag(raw: string | undefined, name: string): [number, number] | undefined {
+  if (raw === undefined) return undefined;
+  const values = numberList(raw, name, 2);
+  const [x, y] = values;
+  if (x === undefined || y === undefined) throw new UsageError(`--${name} expects x,y`);
+  return [x, y];
+}
+
+function treeContainsText(node: UiNode, text: string): boolean {
+  if (node.text.includes(text) || node.desc.includes(text)) return true;
+  for (const child of node.children) {
+    if (treeContainsText(child, text)) return true;
+  }
+  return false;
+}
+
+async function waitVerification(
+  client: BridgeClient,
+  opts: { gone?: string; appear?: string; pkg?: string },
+  timeoutMs: number,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const tree = await dumpTree(client);
+    let ok = true;
+    if (opts.gone !== undefined && treeHasNode(tree, opts.gone, "")) ok = false;
+    if (opts.appear !== undefined && !treeContainsText(tree.root, opts.appear)) ok = false;
+    if (opts.pkg !== undefined && tree.pkg !== opts.pkg) ok = false;
+    if (ok) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(120);
+  }
+}
+
+type Verification = { gone?: string; appear?: string; pkg?: string };
+
+function selectorFromFlags(flags: RawFlag[]): Selector {
+  const selector: Selector = [];
+  for (const name of ["text", "desc", "id", "cls"] as const) {
+    const value = flagValue(flags, name);
+    if (value !== undefined) selector.push({ [name]: value });
+  }
+  return selector;
+}
+
+/** Waits for the first selector match, re-dumping every 120 ms until the deadline. */
+async function resolveSelectorFirst(
+  client: BridgeClient,
+  selector: Selector,
+  timeoutMs: number,
+): Promise<UiNode> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const tree = await dumpTree(client);
+    const entry = AxSelect.first(tree.root, selector);
+    if (entry) return entry.node;
+    if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
+    await sleep(120);
+  }
+}
+
+/** Emits one action document; a failed verification is always ok:false + exit 5. */
+async function emitAction(
+  client: BridgeClient,
+  json: boolean,
+  action: string,
+  base: Record<string, unknown>,
+  verification: Verification,
+  timeoutMs: number,
+  human: string,
+): Promise<number> {
+  const requested =
+    verification.gone !== undefined || verification.appear !== undefined || verification.pkg !== undefined;
+  const verified = requested ? await waitVerification(client, verification, timeoutMs) : true;
+  const asserted = requested && !verified;
+  if (json) {
+    const doc: Record<string, unknown> = {
+      ok: !asserted,
+      ...(asserted ? { code: "assertion", error: "verification failed" } : {}),
+      action,
+      ...base,
+    };
+    if (requested) doc.verified = verified;
+    out(JSON.stringify(doc) + "\n");
+  } else {
+    log(human);
+    if (asserted) log("assertion: verification failed");
+  }
+  return asserted ? 5 : 0;
+}
+
+async function cmdAct(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ACT_FLAGS);
+  const json = hasFlag(parsed.flags, "json");
+  const jsonArg = json ? ["--json"] : [];
+  const stepsRaw = flagValue(parsed.flags, "steps");
+  if (stepsRaw !== undefined) {
+    if (parsed.positionals.length > 0) throw new UsageError("act --steps takes no action");
+    const input =
+      stepsRaw === "-"
+        ? readFileSync(0, "utf8")
+        : stepsRaw.startsWith("@")
+          ? readFileSync(stepsRaw.slice(1), "utf8")
+          : stepsRaw;
+    return cmdBatch([...jsonArg, input]);
+  }
+
+  const action = parsed.positionals[0];
+  if (action === undefined) throw new UsageError("act needs an action");
+  if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
+
+  const nodeKey = flagValue(parsed.flags, "node");
+  const sid = flagValue(parsed.flags, "sid");
+  const atRaw = flagValue(parsed.flags, "at");
+  const gone = flagValue(parsed.flags, "gone");
+  const appear = flagValue(parsed.flags, "appear");
+  const verifyPkg = flagValue(parsed.flags, "verify-pkg");
+  const verification = {
+    ...(gone === undefined ? {} : { gone }),
+    ...(appear === undefined ? {} : { appear }),
+    ...(verifyPkg === undefined ? {} : { pkg: verifyPkg }),
+  };
+  const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 5000) ?? 5000, 55000);
+  if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
+  const retryTimeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 5000) ?? 5000, 55000);
+  const client = clientFromEnv();
+
+  const deviceAction: Readonly<Record<string, string>> = {
+    click: "--click",
+    long: "--long",
+    check: "--check",
+    uncheck: "--uncheck",
+    imeEnter: "--ime-enter",
+    paste: "--paste",
+    copy: "--copy",
+    cut: "--cut",
+    focus: "--focus",
+  };
+  const deviceFlag = deviceAction[action];
+  if (deviceFlag !== undefined) {
+    if (atRaw !== undefined) {
+      if (action !== "click" && action !== "long") throw new UsageError(`--at is not valid for ${action}`);
+      const xy = pairFlag(atRaw, "at");
+      if (!xy) throw new UsageError("--at expects x,y");
+      const result = await clickXY(client, xy[0], xy[1], { long: action === "long" });
+      const clicked = result.clicked;
+      if (!clicked) {
+        if (json) throw new OpError("bad_response", "click op returned a malformed value");
+        return emitAction(client, json, action, { ms: result.ms }, verification, timeoutMs, "clicked");
+      }
+      return emitAction(
+        client,
+        json,
+        action,
+        {
+          key: clicked.key,
+          text: clicked.text,
+          bounds: clicked.bounds,
+          byCoord: clicked.byCoord,
+          ms: result.ms,
+        },
+        verification,
+        timeoutMs,
+        `clicked ${clicked.key} ${JSON.stringify(clicked.text)} at [${clicked.bounds.join(",")}]${clicked.byCoord ? " (coordinate)" : ""}`,
+      );
+    }
+    const args = [deviceFlag];
+    if (nodeKey !== undefined) args.push("--key", nodeKey);
+    else if (sid !== undefined) args.push("--sid", sid);
+    else if (hasSelectorTarget(parsed.flags)) {
+      await resolveSelectorFirst(client, selectorFromFlags(parsed.flags), retryTimeoutMs);
+      args.push(...selectorTokens(parsed.flags));
+    } else throw new UsageError("act needs a target: --node, --sid, a selector, or --at");
+    if (gone !== undefined) args.push(`--verify-gone=${gone}`);
+    if (appear !== undefined) args.push("--verify-text", appear);
+    if (verifyPkg !== undefined) args.push("--verify-pkg", verifyPkg);
+    const idem = flagValue(parsed.flags, "idem");
+    if (idem !== undefined) args.push("--idem", idem);
+    args.push("--timeout", String(timeoutMs), ...jsonArg);
+    return cmdDeviceAct(args);
+  }
+
+  if (action === "scroll") {
+    const directionRaw = flagValue(parsed.flags, "direction");
+    if (directionRaw === undefined) throw new UsageError("scroll needs --direction up|down|left|right");
+    const direction = SCROLL_BY_DIRECTION[directionRaw];
+    if (!direction) throw new UsageError("--direction expects up, down, left, or right");
+    const args = ["--scroll", direction];
+    if (nodeKey !== undefined) args.push("--key", nodeKey);
+    else if (sid !== undefined) args.push("--sid", sid);
+    else if (hasSelectorTarget(parsed.flags)) {
+      await resolveSelectorFirst(client, selectorFromFlags(parsed.flags), retryTimeoutMs);
+      args.push(...selectorTokens(parsed.flags));
+    } else throw new UsageError("act needs a target: --node, --sid, or a selector");
+    if (gone !== undefined) args.push(`--verify-gone=${gone}`);
+    if (appear !== undefined) args.push("--verify-text", appear);
+    if (verifyPkg !== undefined) args.push("--verify-pkg", verifyPkg);
+    args.push("--timeout", String(timeoutMs), ...jsonArg);
+    return cmdDeviceAct(args);
+  }
+
+  if (action === "type") {
+    const value = flagValue(parsed.flags, "value");
+    if (value === undefined) throw new UsageError("type needs --value S");
+    let key = nodeKey;
+    if (key === undefined && sid !== undefined) {
+      const tree = await dumpTree(client);
+      key = findBySid(tree, sid)?.key;
+      if (key === undefined) throw new OpError("not_found", "no node with that sid");
+    }
+    const selector = hasSelectorTarget(parsed.flags) ? selectorFromFlags(parsed.flags) : undefined;
+    if (key === undefined && selector) key = (await resolveSelectorFirst(client, selector, retryTimeoutMs)).key;
+    const result = await typeText(client, {
+      ...(key === undefined ? {} : { key }),
+      ...(key === undefined && selector ? { selector } : {}),
+      text: value,
+      clear: hasFlag(parsed.flags, "clear"),
+    });
+    const human = result.target === "focused" || result.key === null ? "typed into focused input" : `typed into ${result.key}`;
+    return emitAction(
+      client,
+      json,
+      "type",
+      { key: result.key, text: value, ms: result.ms },
+      verification,
+      timeoutMs,
+      human,
+    );
+  }
+
+  if (action === "swipe") {
+    const ms = numberFlag(parsed.flags, "ms", 300) ?? 300;
+    let start = pairFlag(flagValue(parsed.flags, "from"), "from");
+    let end = pairFlag(flagValue(parsed.flags, "to"), "to");
+    if ((start === undefined) !== (end === undefined)) throw new UsageError("swipe needs both --from and --to");
+    if (start === undefined || end === undefined) {
+      const directionRaw = flagValue(parsed.flags, "direction");
+      if (directionRaw === undefined) throw new UsageError("swipe needs --direction or --from/--to");
+      if (!["up", "down", "left", "right"].includes(directionRaw)) {
+        throw new UsageError("--direction expects up, down, left, or right");
+      }
+      const tree = await dumpTree(client);
+      const cx = Math.round(tree.screen.width / 2);
+      const cy = Math.round(tree.screen.height / 2);
+      const dx = Math.round(tree.screen.width * 0.4);
+      const dy = Math.round(tree.screen.height * 0.4);
+      if (directionRaw === "up") {
+        start = [cx, cy + dy];
+        end = [cx, cy - dy];
+      } else if (directionRaw === "down") {
+        start = [cx, cy - dy];
+        end = [cx, cy + dy];
+      } else if (directionRaw === "left") {
+        start = [cx + dx, cy];
+        end = [cx - dx, cy];
+      } else {
+        start = [cx - dx, cy];
+        end = [cx + dx, cy];
+      }
+    }
+    const result = await swipe(client, start[0], start[1], end[0], end[1], ms);
+    return emitAction(
+      client,
+      json,
+      "swipe",
+      { x1: start[0], y1: start[1], x2: end[0], y2: end[1], ms: result.ms },
+      verification,
+      timeoutMs,
+      `swiped ${start[0]},${start[1]} -> ${end[0]},${end[1]} in ${ms}ms`,
+    );
+  }
+
+  if (action === "key") {
+    const name = flagValue(parsed.flags, "name");
+    if (name === undefined) throw new UsageError("key needs --name K");
+    const keyName = KEY_NAMES[name];
+    if (!keyName) throw new UsageError(`unknown key ${JSON.stringify(name)}`);
+    const result = await pressKey(client, keyName);
+    return emitAction(
+      client,
+      json,
+      "key",
+      { name: result.name },
+      verification,
+      timeoutMs,
+      `pressed ${keyName}`,
+    );
+  }
+
+  if (action === "gesture") {
+    const path = flagValue(parsed.flags, "path");
+    if (path === undefined) throw new UsageError('gesture needs --path "x,y;x,y;..."');
+    const points = parseGesturePath(path);
+    const ms = numberFlag(parsed.flags, "ms", 400) ?? 400;
+    if (!Number.isInteger(ms) || ms < 1 || ms > 10000) {
+      throw new UsageError("--ms must be an integer from 1 to 10000");
+    }
+    const result = await gesture(client, points, ms);
+    return emitAction(
+      client,
+      json,
+      "gesture",
+      { points, ms: result.ms },
+      verification,
+      timeoutMs,
+      `gesture through ${points.length} points in ${ms}ms`,
+    );
+  }
+
+  if (action === "wait") {
+    if (gone !== undefined) {
+      const started = Date.now();
+      const deadline = started + timeoutMs;
+      for (;;) {
+        const tree = await dumpTree(client);
+        if (!treeHasNode(tree, gone, "")) {
+          const ms = Date.now() - started;
+          return emitAction(client, json, "wait", { found: true, ms }, verification, timeoutMs, `gone after ${ms}ms`);
+        }
+        if (Date.now() >= deadline) {
+          if (json) out(JSON.stringify({ ok: false, action: "wait", found: false, ms: Date.now() - started }) + "\n");
+          else log(`timeout: node still present after ${timeoutMs}ms`);
+          return 4;
+        }
+        await sleep(120);
+      }
+    }
+    const selector = selectorFromFlags(parsed.flags);
+    if (selector.length === 0 && appear !== undefined) selector.push({ text: appear });
+    if (selector.length === 0) throw new UsageError("wait needs a target selector or --gone");
+    const result = await waitForSelector(client, selector, { timeoutMs: retryTimeoutMs, intervalMs: 250 });
+    if (!result.found) {
+      if (json) out(JSON.stringify({ found: false, ms: result.ms }) + "\n");
+      else log(`timeout: no match after ${result.ms}ms`);
+      return 4;
+    }
+    return emitAction(
+      client,
+      json,
+      "wait",
+      {
+        found: true,
+        ms: result.ms,
+        ...(result.node ? { node: toBriefNode(result.node) } : {}),
+      },
+      verification,
+      timeoutMs,
+      result.node ? `found ${result.node.key} ${JSON.stringify(result.node.text || result.node.desc)}` : "wait ok",
+    );
+  }
+
+  throw new UsageError(`unknown act action ${JSON.stringify(action)}`);
+}
+
+async function cmdScreenshot(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["o", "output", "scale", "json"]);
-  if (parsed.positionals.length > 0) throw new UsageError("shot takes no positional arguments");
+  if (parsed.positionals.length > 0) throw new UsageError("screenshot takes no positional arguments");
   const scaleRaw = flagValue(parsed.flags, "scale");
   let scale: number | undefined;
   if (scaleRaw !== undefined) {
@@ -1266,17 +1484,17 @@ function moduleError(label: string, err: unknown): OpError {
   return new OpError("unsupported", `${label} is unavailable: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-async function cmdRun(rest: string[]): Promise<number> {
+async function cmdScript(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, []);
   const file = parsed.positionals[0];
-  if (!file) throw new UsageError("run needs a script file");
+  if (!file) throw new UsageError("script needs a script file");
   const args = parsed.positionals.slice(1);
   let mod: RunModule;
   try {
     mod = (await import("./run.ts")) as unknown as RunModule;
   } catch (err) {
-    throw moduleError("ax run", err);
+    throw moduleError("ax script", err);
   }
   if (typeof mod.runScript !== "function") throw new OpError("unsupported", "run.ts does not export runScript");
   const code = await mod.runScript(clientFromEnv(), file, args);
@@ -1284,6 +1502,48 @@ async function cmdRun(rest: string[]): Promise<number> {
 }
 
 async function cmdFlow(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json", "var", "lock", "o", "output", "duration", "force"]);
+  const sub = parsed.positionals[0];
+  const selected = (allowed: readonly string[]): string[] => {
+    const tokens: string[] = [];
+    for (const flag of parsed.flags) {
+      if (!allowed.includes(flag.name)) continue;
+      if (flag.value === true) tokens.push(`--${flag.name}`);
+      else tokens.push(`--${flag.name}`, flag.value);
+    }
+    return tokens;
+  };
+  const accept = (allowed: readonly string[]): void => {
+    for (const flag of parsed.flags) {
+      if (!allowed.includes(flag.name)) {
+        throw new UsageError(`flow ${sub} does not accept --${flag.name}`);
+      }
+    }
+  };
+  if (sub === "run") {
+    accept(["json", "var", "lock"]);
+    if (parsed.positionals.length < 2) throw new UsageError("flow run needs a flow file");
+    if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument ${parsed.positionals[2]}`);
+    const file = parsed.positionals[1];
+    if (file === undefined) throw new UsageError("flow run needs a flow file");
+    return cmdFlowRun([file, ...selected(["json", "var", "lock"])]);
+  }
+  if (sub === "record") {
+    accept(["json", "o", "output", "duration"]);
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
+    return cmdRecord(selected(["json", "o", "output", "duration"]));
+  }
+  if (sub === "scaffold") {
+    accept(["json", "o", "output", "force"]);
+    if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
+    return cmdScaffold(selected(["json", "o", "output", "force"]));
+  }
+  if (sub === undefined) throw new UsageError("flow needs run, record, or scaffold");
+  throw new UsageError(`flow expects run, record, or scaffold, got ${JSON.stringify(sub)}`);
+}
+
+async function cmdFlowRun(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["json", "var", "lock"]);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
@@ -1365,33 +1625,8 @@ async function cmdScaffold(rest: string[]): Promise<number> {
   return 0;
 }
 
-async function cmdAnalyze(rest: string[]): Promise<number> {
+async function cmdAuto(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["query", "depth", "all", "json"]);
-  const queryFlag = flagValue(parsed.flags, "query");
-  if (queryFlag !== undefined && parsed.positionals.length > 0) {
-    throw new UsageError("analyze: pass the word either as --query or positionally, not both");
-  }
-  if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
-  const query = queryFlag ?? parsed.positionals[0];
-  if (query !== undefined && query.trim() === "") throw new UsageError("analyze: --query needs a non-empty word");
-  const depth = intFlag(parsed.flags, "depth");
-  if (depth !== undefined && depth < 0) throw new UsageError("--depth must be non-negative");
-  const { result } = await analyzeScreen(clientFromEnv(), {
-    query,
-    depth,
-    all: hasFlag(parsed.flags, "all"),
-  });
-  if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify(result) + "\n");
-  } else {
-    log(renderAnalyze(result).trimEnd());
-  }
-  return 0;
-}
-
-async function cmdDo(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest, { ...VALUE_FLAGS, "lock-message": true });
   assertFlags(parsed.flags, [
     "dry-run",
     "json",
@@ -1400,11 +1635,10 @@ async function cmdDo(rest: string[]): Promise<number> {
     "max-scroll",
     "max-actions",
     "lock",
-    "lock-message",
     "shot-on-fail",
   ]);
   const goal = parsed.positionals.join(" ").trim();
-  if (goal === "") throw new UsageError('do needs a goal, e.g. ax do "open Settings; click Wi-Fi"');
+  if (goal === "") throw new UsageError('auto needs a goal, e.g. ax auto "open Settings; click Wi-Fi"');
   const timeoutMs = intFlag(parsed.flags, "timeout", 30000) ?? 30000;
   if (timeoutMs <= 0) throw new UsageError("--timeout must be positive");
   const maxScroll = intFlag(parsed.flags, "max-scroll", 5) ?? 5;
@@ -1412,8 +1646,6 @@ async function cmdDo(rest: string[]): Promise<number> {
   const maxActions = intFlag(parsed.flags, "max-actions", 25) ?? 25;
   if (maxActions < 0) throw new UsageError("--max-actions must be non-negative");
   const lock = hasFlag(parsed.flags, "lock");
-  const lockMessage = flagValue(parsed.flags, "lock-message");
-  if (lockMessage !== undefined && !lock) throw new UsageError("--lock-message requires --lock");
   const dryRun = hasFlag(parsed.flags, "dry-run");
   if (lock && dryRun) log("lock: skipped during --dry-run");
   const client = clientFromEnv();
@@ -1427,7 +1659,7 @@ async function cmdDo(rest: string[]): Promise<number> {
     lock: lock && !dryRun,
   });
   const result = lock && !dryRun
-    ? await withLock(client, { ...lockNotes(), ...(lockMessage === undefined ? {} : { message: lockMessage }), signals: true }, run)
+    ? await withLock(client, { ...lockNotes(), signals: true }, run)
     : await run();
   let shotPath: string | undefined;
   if (result.exitCode !== 0 && hasFlag(parsed.flags, "shot-on-fail")) {
@@ -1445,8 +1677,8 @@ async function cmdDo(rest: string[]): Promise<number> {
     );
   } else {
     log(summarizeDo(result));
-    if (result.kept) log(`do: flow ${result.tempPath} (kept)`);
-    if (shotPath !== undefined) log(`do: failure screenshot ${shotPath}`);
+    if (result.kept) log(`auto: flow ${result.tempPath} (kept)`);
+    if (shotPath !== undefined) log(`auto: failure screenshot ${shotPath}`);
   }
   return result.exitCode;
 }
@@ -1502,6 +1734,9 @@ async function main(argv: string[]): Promise<number> {
     return command ? 0 : 2;
   }
   switch (command) {
+    case "help":
+      out(USAGE + "\n");
+      return 0;
     case "pair":
       return cmdPair(rest);
     case "init":
@@ -1510,60 +1745,30 @@ async function main(argv: string[]): Promise<number> {
       return cmdDoctor(rest);
     case "status":
       return cmdStatus(rest);
-    case "off":
-      return cmdOff(rest);
-    case "lock":
-      return cmdLock(rest);
-    case "apps":
-      return cmdApps(rest);
-    case "launch":
-      return cmdLaunch(rest);
-    case "tree":
-      return cmdTree(rest);
-    case "find":
-      return cmdFind(rest);
-    case "screen":
-      return cmdScreen(rest);
-    case "analyze":
-      return cmdAnalyze(rest);
-    case "do":
-      return cmdDo(rest);
-    case "wait":
-      return cmdWait(rest);
-    case "click":
-      return cmdClick(rest);
-    case "type":
-      return cmdType(rest);
-    case "swipe":
-      return cmdSwipe(rest);
-    case "key":
-      return cmdKey(rest);
-    case "idle":
-      return cmdIdle(rest);
+    case "inspect":
+      return cmdInspect(rest);
     case "act":
       return cmdAct(rest);
-    case "windows":
-      return cmdWindows(rest);
-    case "current":
-      return cmdCurrent(rest);
-    case "clipboard":
-      return cmdClipboard(rest);
-    case "gesture":
-      return cmdGesture(rest);
-    case "record":
-      return cmdRecord(rest);
-    case "batch":
-      return cmdBatch(rest);
-    case "shot":
-      return cmdShot(rest);
-    case "watch":
-      return cmdWatch(rest);
-    case "run":
-      return cmdRun(rest);
+    case "auto":
+      return cmdAuto(rest);
     case "flow":
       return cmdFlow(rest);
-    case "scaffold":
-      return cmdScaffold(rest);
+    case "script":
+      return cmdScript(rest);
+    case "screenshot":
+      return cmdScreenshot(rest);
+    case "open":
+      return cmdOpen(rest);
+    case "apps":
+      return cmdApps(rest);
+    case "lock":
+      return cmdLock(rest);
+    case "disable":
+      return cmdDisable(rest);
+    case "watch":
+      return cmdWatch(rest);
+    case "clipboard":
+      return cmdClipboard(rest);
     case "shell":
       return cmdShell(rest);
     case "schema":

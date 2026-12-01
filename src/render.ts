@@ -1,5 +1,5 @@
 // Human and machine renderings of a dumped tree. Human output goes to stderr;
-// `--json`/`--flat` renderings are written to stdout by the CLI.
+// `--json` renderings are written to stdout by the CLI.
 import type { TreeInfo, UiNode } from "./types.ts";
 
 export function nodeLabel(node: UiNode): string {

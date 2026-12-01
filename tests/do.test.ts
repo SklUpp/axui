@@ -69,11 +69,11 @@ afterEach(() => {
   for (const fake of bridges.splice(0)) fake.stop();
 });
 
-describe("ax do", () => {
+describe("ax auto", () => {
   test("open, type, and click a goal string with Russian aliases", async () => {
     const fake = await bridge();
     const result = await runCli(
-      ["do", "open com.example.app; введи bob в username; нажми Login", "--json"],
+      ["auto", "open com.example.app; введи bob в username; нажми Login", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(0);
@@ -89,18 +89,18 @@ describe("ax do", () => {
   test("resolves app labels and rejects ambiguous labels", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const opened = await runCli(["do", "open Settings", "--json"], env);
+    const opened = await runCli(["auto", "open Settings", "--json"], env);
     expect(opened.code).toBe(0);
     expect(fake.state.pkg).toBe("com.android.settings");
 
-    const ambiguous = await runCli(["do", "open e", "--json"], env);
+    const ambiguous = await runCli(["auto", "open e", "--json"], env);
     expect(ambiguous.code).toBe(2);
     expect(`${ambiguous.stdout}${ambiguous.stderr}`).toContain("ambiguous");
   });
 
   test("scrolls to find a target that is initially absent", async () => {
     const fake = await bridge();
-    const result = await runCli(["do", "click Hidden action", "--json", "--max-scroll", "3"], envFor(fake));
+    const result = await runCli(["auto", "click Hidden action", "--json", "--max-scroll", "3"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = obj(JSON.parse(result.stdout));
     const steps = list(doc.steps).map(obj);
@@ -112,7 +112,7 @@ describe("ax do", () => {
   test("dry-run plans without mutating and reports the flow", async () => {
     const fake = await bridge();
     const result = await runCli(
-      ["do", "open com.example.app; click Login", "--dry-run", "--json"],
+      ["auto", "open com.example.app; click Login", "--dry-run", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(0);
@@ -131,7 +131,7 @@ describe("ax do", () => {
   test("keeps the audit flow only with --keep", async () => {
     const fake = await bridge();
     const result = await runCli(
-      ["do", "open com.example.app", "--dry-run", "--keep", "--json"],
+      ["auto", "open com.example.app", "--dry-run", "--keep", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(0);
@@ -145,12 +145,12 @@ describe("ax do", () => {
   test("max-actions and max-scroll limits fail with a clear message", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const limited = await runCli(["do", "open com.example.app; click Login", "--max-actions", "1", "--json"], env);
+    const limited = await runCli(["auto", "open com.example.app; click Login", "--max-actions", "1", "--json"], env);
     expect(limited.code).toBe(1);
     expect(limited.stdout).toContain("max-actions");
 
     const notFound = await runCli(
-      ["do", "click definitely-absent", "--max-scroll", "0", "--json"],
+      ["auto", "click definitely-absent", "--max-scroll", "0", "--json"],
       env,
     );
     expect(notFound.code).toBe(1);
@@ -161,7 +161,7 @@ describe("ax do", () => {
     const fake = await bridge();
     const env = envFor(fake);
     const failed = await runCli(
-      ["do", "click definitely-absent", "--max-scroll", "0", "--shot-on-fail", "--json"],
+      ["auto", "click definitely-absent", "--max-scroll", "0", "--shot-on-fail", "--json"],
       env,
     );
     expect(failed.code).toBe(1);
@@ -171,7 +171,7 @@ describe("ax do", () => {
     expect(existsSync(shotPath)).toBe(true);
     rmSync(dirname(shotPath), { recursive: true, force: true });
 
-    const ok = await runCli(["do", "open com.example.app", "--shot-on-fail", "--json"], env);
+    const ok = await runCli(["auto", "open com.example.app", "--shot-on-fail", "--json"], env);
     expect(ok.code).toBe(0);
     expect(obj(JSON.parse(ok.stdout)).shotPath).toBeUndefined();
   });
@@ -180,7 +180,7 @@ describe("ax do", () => {
     const fake = await bridge();
     const started = Date.now();
     const result = await runCli(
-      ["do", "wait Hidden action", "--timeout", "500", "--json"],
+      ["auto", "wait Hidden action", "--timeout", "500", "--json"],
       envFor(fake),
     );
     const elapsed = Date.now() - started;
@@ -194,7 +194,7 @@ describe("ax do", () => {
     const fake = await bridge();
     fake.state.clickFailures = 1;
     const result = await runCli(
-      ["do", "open com.example.app; введи bob в username; click Login", "--json"],
+      ["auto", "open com.example.app; введи bob в username; click Login", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(0);
@@ -209,7 +209,7 @@ describe("ax do", () => {
     const fake = await bridge();
     fake.state.screen = "dupes";
     fake.state.clickFailures = 1;
-    const result = await runCli(["do", "click Ghost", "--json"], envFor(fake));
+    const result = await runCli(["auto", "click Ghost", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     const doc = obj(JSON.parse(result.stdout));
     const clickSteps = list(obj(doc.flow).steps).map(obj).filter((step) => step.click !== undefined);
@@ -221,7 +221,7 @@ describe("ax do", () => {
   test("empty hash snapshots detect text and checked mutations", async () => {
     const fake = await bridge({ emptyHash: true });
     fake.state.screen = "row";
-    const result = await runCli(["do", "click Rename; click Feature", "--json"], envFor(fake));
+    const result = await runCli(["auto", "click Rename; click Feature", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = obj(JSON.parse(result.stdout));
     for (const step of list(doc.steps).map(obj)) expect(step.verified).toBe(true);
@@ -233,7 +233,7 @@ describe("ax do", () => {
     const fake = await bridge();
     const env = envFor(fake);
     for (const goal of ["type into username", "type hello", "type hello into", "введи привет"]) {
-      const result = await runCli(["do", goal], env);
+      const result = await runCli(["auto", goal], env);
       expect(result.code).toBe(2);
       expect(`${result.stdout}${result.stderr}`).toContain("type needs");
     }
@@ -242,7 +242,7 @@ describe("ax do", () => {
   test("waits for a delayed fragment transition after a click", async () => {
     const fake = await bridge({ uiDelayMs: 300 });
     const result = await runCli(
-      ["do", "open com.example.app; type bob into username; click Login", "--json"],
+      ["auto", "open com.example.app; type bob into username; click Login", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(0);
@@ -257,7 +257,7 @@ describe("ax do", () => {
   test("prefers the larger clickable row over a header with the same label", async () => {
     const fake = await bridge();
     fake.state.screen = "headerrow";
-    const result = await runCli(["do", "click Wi-Fi", "--json"], envFor(fake));
+    const result = await runCli(["auto", "click Wi-Fi", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = obj(JSON.parse(result.stdout));
     const steps = list(doc.steps).map(obj);
@@ -275,13 +275,13 @@ describe("ax do", () => {
     const fake = await bridge();
     const env = envFor(fake);
     fake.state.screen = "dupes";
-    const clicked = await runCli(["do", 'click "Save; draft"', "--json"], env);
+    const clicked = await runCli(["auto", 'click "Save; draft"', "--json"], env);
     expect(clicked.code).toBe(0);
     expect(fake.state.screen).toBe("welcome");
 
     fake.state.screen = "login";
     const typed = await runCli(
-      ["do", 'open com.example.app; type "a into b" into username; click Login', "--json"],
+      ["auto", 'open com.example.app; type "a into b" into username; click Login', "--json"],
       env,
     );
     expect(typed.code).toBe(0);
@@ -290,14 +290,14 @@ describe("ax do", () => {
 
   test("falls back to sid and target-presence checks when the tree hash is empty", async () => {
     const fake = await bridge({ emptyHash: true });
-    const result = await runCli(["do", "click Hidden action", "--json"], envFor(fake));
+    const result = await runCli(["auto", "click Hidden action", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     expect(fake.state.screen).toBe("welcome");
   });
 
   test("unsupported goal segments are usage errors", async () => {
     const fake = await bridge();
-    const result = await runCli(["do", "teleport home"], envFor(fake));
+    const result = await runCli(["auto", "teleport home"], envFor(fake));
     expect(result.code).toBe(2);
     expect(`${result.stdout}${result.stderr}`).toContain("unsupported goal segment");
   });
@@ -305,7 +305,7 @@ describe("ax do", () => {
   test("--lock unlocks after a successful run", async () => {
     const fake = await bridge();
     const result = await runCli(
-      ["do", "open com.example.app; type bob into username", "--lock", "--lock-message", "e2e", "--json"],
+      ["auto", "open com.example.app; type bob into username", "--lock", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(0);
@@ -317,7 +317,7 @@ describe("ax do", () => {
 
   test("--lock unlocks after a forced failure", async () => {
     const fake = await bridge();
-    const result = await runCli(["do", "click Missing", "--lock", "--json"], envFor(fake));
+    const result = await runCli(["auto", "click Missing", "--lock", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     expect(result.stderr).toContain("lock: input locked");
     expect(result.stderr).toContain("lock: input unlocked");
@@ -326,7 +326,7 @@ describe("ax do", () => {
 
   test("--lock scrolls to find through the node and unlocks", async () => {
     const fake = await bridge();
-    const result = await runCli(["do", "click Hidden action", "--lock", "--json"], envFor(fake));
+    const result = await runCli(["auto", "click Hidden action", "--lock", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = obj(JSON.parse(result.stdout));
     expect(doc.ok).toBe(true);
@@ -342,7 +342,7 @@ describe("ax do", () => {
 
   test("explicit swipe fails fast while locked", async () => {
     const fake = await bridge();
-    const result = await runCli(["do", "swipe up", "--lock", "--json"], envFor(fake));
+    const result = await runCli(["auto", "swipe up", "--lock", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     const doc = obj(JSON.parse(result.stdout));
     expect(list(doc.errors ?? []).join(" ")).toContain("gestures are unavailable while input is locked");
@@ -352,7 +352,7 @@ describe("ax do", () => {
 
   test("scroll goal uses the node while locked", async () => {
     const fake = await bridge();
-    const result = await runCli(["do", "scroll down", "--lock", "--json"], envFor(fake));
+    const result = await runCli(["auto", "scroll down", "--lock", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     expect(fake.state.swipes).toBeGreaterThan(0);
     expect(fake.state.lock).toBeNull();
@@ -360,7 +360,7 @@ describe("ax do", () => {
 
   test("--dry-run never locks", async () => {
     const fake = await bridge();
-    const result = await runCli(["do", "click Login", "--dry-run", "--lock", "--json"], envFor(fake));
+    const result = await runCli(["auto", "click Login", "--dry-run", "--lock", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stderr).toContain("lock: skipped during --dry-run");
     expect(fake.state.lock).toBeNull();

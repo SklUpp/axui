@@ -88,9 +88,9 @@ Cause: the tree changes between the dump and the action (animations, live lists,
 async loading), or the selector matches a node that is replaced each frame.
 
 ```sh
-ax tree --json | jq 'del(.ts)' > /tmp/ax-a.json
+ax inspect --full --json | jq 'del(.ts)' > /tmp/ax-a.json
 sleep 1
-ax tree --json | jq 'del(.ts)' > /tmp/ax-b.json
+ax inspect --full --json | jq 'del(.ts)' > /tmp/ax-b.json
 diff -u /tmp/ax-a.json /tmp/ax-b.json | head -40
 ```
 
@@ -100,7 +100,7 @@ re-locate by id/text/bounds`) resolve one-off races.
 
 ## Clicks do nothing
 
-Symptom: `ax click` exits `0`, `clicked.byCoord` is set or the wrong element reacts, but
+Symptom: `ax act click` exits `0`, `acted.byCoord` is set or the wrong element reacts, but
 the app state does not change.
 
 Causes:
@@ -111,31 +111,31 @@ Causes:
 - A coordinate click landed on the wrong pixel after rotation or a scaled screen.
 
 ```sh
-ax find --text OK --json
-ax find --clickable --all --json
-ax tree --json | jq '.rotation, .screen'
+ax inspect --query OK --json
+ax inspect --full --all --interactive --json
+ax inspect --full --json | jq '.rotation, .screen'
 ```
 
-`ax click --text OK` targets a node action on the nearest clickable self-or-ancestor;
-`ax click --xy X,Y` is a raw tap and always hits that pixel. If node clicks fail, inspect
-the tree for the clickable ancestor and select it directly (`--cls`, `--id`,
-`--bounds`). Keep `--timeout` short for coordinate clicks so a retry does not repeat a
-tap on a changed screen.
+`ax act click --text OK` targets a node action on the nearest clickable self-or-ancestor;
+`ax act click --at X,Y` is a raw tap and always hits that pixel. If node clicks fail, inspect
+the tree for the clickable ancestor and select it directly with `--node`, `--sid`, `--cls`,
+or `--id`. Selector targets re-dump every 120 ms until `--timeout`, so a delayed screen is
+not mistaken for a missing node.
 
 ## Screenshot unsupported
 
-Symptom: `ax shot` fails with `code:"unsupported"` (or an empty result).
+Symptom: `ax screenshot` fails with `code:"unsupported"` (or an empty result).
 
 Cause: screenshots need Android 11+ (API 30) and the accessibility service's
 screenshot capability. It is best effort.
 
 ```sh
 getprop ro.build.version.sdk
-ax shot -o /tmp/ax-shot.png; echo "exit=$?"; ls -l /tmp/ax-shot.png 2>/dev/null
+ax screenshot -o /tmp/ax-shot.png; echo "exit=$?"; ls -l /tmp/ax-shot.png 2>/dev/null
 ```
 
 On API < 30 there is no supported path. On API 30+ a failure is a device/service
-limitation, not a CLI problem — use `ax tree` for inspection instead.
+limitation, not a CLI problem — use `ax inspect --full` for inspection instead.
 
 ## `ax apps` lists nothing
 
@@ -146,10 +146,10 @@ declares in its manifest `<queries>` (or all packages, if permitted) are returne
 
 ```sh
 ax apps
-ax launch com.example.app        # direct package launch still works
+ax open com.example.app        # direct package launch still works
 ```
 
-Use `ax launch <pkg>` with a known package name; the app list is a convenience, not
+Use `ax open <pkg>` with a known package name; the app list is a convenience, not
 required for automation.
 
 ## MIUI killing the service
@@ -198,7 +198,7 @@ is being restarted (see [MIUI killing the service](#miui-killing-the-service)).
 ```sh
 ax doctor                                   # overall health
 ax status                                   # /health JSON-ish summary
-ax tree --depth 3                           # is the tree readable?
-ax find --text "Any" --json                 # selector sanity check
+ax inspect --full --depth 3                           # is the tree readable?
+ax inspect --query "Any" --json                 # selector sanity check
 curl -sS http://127.0.0.1:9318/            # bridge name + version + ops
 ```

@@ -40,6 +40,7 @@ export interface FakeState {
   off: boolean;
   lock: { message: string; expiresAt: number; overlay: "accessibility" | "application" } | null;
   lockFails: boolean;
+  delayedNode: { text: string; readyAt: number } | null;
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -66,6 +67,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     off: false,
     lock: null,
     lockFails: false,
+    delayedNode: null,
     ...overrides,
   };
 }
@@ -317,6 +319,11 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
               : state.screen === "headerrow"
                 ? headerRowScreen()
                 : genericScreen(state.pkg);
+  if (state.delayedNode && Date.now() >= state.delayedNode.readyAt) {
+    root.children.push(
+      node({ cls: "android.widget.Button", text: state.delayedNode.text, clickable: true, bounds: [100, 1200, 980, 1300] }),
+    );
+  }
   indexNode(root, state.pkg, "0", 0);
   const mark = (n: UiNode): void => {
     n.sid = nodeSid(n);

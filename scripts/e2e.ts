@@ -73,24 +73,24 @@ check("help exits 0", help.code === 0 && help.out.includes("ax pair"), `code=${h
 const status = await cli(["status"]);
 check("status ok", status.code === 0 && `${status.out}${status.err}`.includes("service"), `code=${status.code}`);
 
-const tree = await cli(["tree", "--json"]);
+const tree = await cli(["inspect", "--full", "--json"]);
 check("tree json", tree.code === 0 && json<{ pkg: string }>(tree.out)?.pkg === "com.example.app");
 
-const find = await cli(["find", "*Item", "--all", "--json"]);
-check("find textContains --all", find.code === 0 && (json<unknown[]>(find.out)?.length ?? -1) === 3);
+const find = await cli(["inspect", "--query", "Item", "--all", "--json"]);
+check("inspect query --all", find.code === 0 && (json<{ matched: number }>(find.out)?.matched ?? -1) === 3);
 
-const run = await cli(["run", join(dir, "login.js")]);
+const run = await cli(["script", join(dir, "login.js")]);
 check("run script", run.code === 0 && `${run.out}${run.err}`.includes("login ok"), `code=${run.code}`);
-const welcome = await cli(["find", "Welcome, bob", "--json"]);
-check("run reached welcome", welcome.code === 0 && (json<unknown[]>(welcome.out)?.length ?? -1) === 1);
+const welcome = await cli(["inspect", "--query", "Welcome, bob", "--json"]);
+check("run reached welcome", welcome.code === 0 && (json<{ matched: number }>(welcome.out)?.matched ?? 0) === 1);
 
 const flow = await cli(["flow", "run", join(dir, "login.json"), "--json"]);
 check("flow run", flow.code === 0 && flow.out.includes('"ok":true'), `code=${flow.code}`);
 const shot = Bun.file(join(dir, "shot.png"));
 check("flow screenshot file", (await shot.exists()) && (await shot.bytes())[0] === 0x89);
 
-const launch = await cli(["launch", "Settings"]);
-const settings = await cli(["tree", "--json"]);
+const launch = await cli(["open", "Settings"]);
+const settings = await cli(["inspect", "--full", "--json"]);
 check(
   "launch by label",
   launch.code === 0 && json<{ pkg: string }>(settings.out)?.pkg === "com.android.settings",
@@ -102,16 +102,16 @@ const watch = Bun.spawn(["bun", "src/cli.ts", "watch", "--json", "--count", "1"]
   stderr: "pipe",
 });
 await Bun.sleep(500);
-await cli(["launch", "com.example.app"]);
+await cli(["open", "com.example.app"]);
 await Bun.sleep(200);
-await cli(["key", "home"]);
+await cli(["act", "key", "--name", "home"]);
 const watchOut = (await new Response(watch.stdout).text()).trim();
 check(
   "watch jsonl",
   (await watch.exited) === 0 && watchOut.split("\n").some((line) => line.includes('"kind":"ui"')),
 );
 
-const cliShot = await cli(["shot", "-o", join(dir, "cli-shot.png")]);
+const cliShot = await cli(["screenshot", "-o", join(dir, "cli-shot.png")]);
 check("shot", cliShot.code === 0 && (await Bun.file(join(dir, "cli-shot.png")).exists()));
 
 const doctor = await cli(["doctor"]);
@@ -120,7 +120,7 @@ check("doctor", doctor.code === 0, `code=${doctor.code}`);
 const bad = await cli(["status"], { AX_TOKEN: "nope" });
 check("unauthorized exit 3", bad.code === 3, `code=${bad.code}`);
 
-const screenMap = await cli(["screen", "--json"]);
+const screenMap = await cli(["inspect", "--json"]);
 const screenDoc = json<{ pkg: string; nodes: unknown[]; truncated: boolean }>(screenMap.out);
 check(
   "screen json",
@@ -128,7 +128,7 @@ check(
   `code=${screenMap.code}`,
 );
 
-const analysisRes = await cli(["analyze", "--query", "Login", "--json"]);
+const analysisRes = await cli(["inspect", "--query", "Login", "--json"]);
 const analysisDoc = json<{ matched: number; matches: { recommendedKind: string }[] }>(analysisRes.out);
 check(
   "analyze query",
@@ -136,11 +136,11 @@ check(
   `code=${analysisRes.code}`,
 );
 
-const doDry = await cli(["do", "open com.example.app; click Login", "--dry-run", "--json"]);
+const doDry = await cli(["auto", "open com.example.app; click Login", "--dry-run", "--json"]);
 const doDryDoc = json<{ ok: boolean; steps: unknown[] }>(doDry.out);
 check("do dry-run", doDry.code === 0 && doDryDoc?.ok === true && (doDryDoc?.steps.length ?? 0) === 2, `code=${doDry.code}`);
 
-const doRun = await cli(["do", "open com.example.app; введи eve в username; нажми Login", "--json"]);
+const doRun = await cli(["auto", "open com.example.app; введи eve в username; нажми Login", "--json"]);
 const doRunDoc = json<{ ok: boolean; steps: { verified: boolean }[] }>(doRun.out);
 check(
   "do run",
@@ -148,14 +148,14 @@ check(
   `code=${doRun.code}`,
 );
 
-await cli(["launch", "com.example.app"]);
-const waited = await cli(["wait", "--json", "--text", "Login", "--timeout", "2000"]);
+await cli(["open", "com.example.app"]);
+const waited = await cli(["act", "wait", "--json", "--text", "Login", "--timeout", "2000"]);
 const waitDoc = json<{ found: boolean }>(waited.out);
 check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.code}`);
 
 const schema = await cli(["schema"]);
 const schemaDoc = json<{ commands: unknown[] }>(schema.out);
-check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 34, `code=${schema.code}`);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 20, `code=${schema.code}`);
 
 const lockOn = await cli(["lock", "on", "--message", "e2e", "--timeout", "60000", "--json"]);
 const lockOnDoc = json<{ locked: boolean; overlay: string | null; expiresAt?: number }>(lockOn.out);
@@ -176,7 +176,7 @@ check(
   `code=${lockOff.code}`,
 );
 
-const current = await cli(["current", "--json"]);
+const current = await cli(["inspect", "--json"]);
 const currentDoc = json<{ pkg: string; activity: string }>(current.out);
 check(
   "current json",
@@ -193,7 +193,7 @@ check(
   `code=${clipGet.code}`,
 );
 
-const gestureRes = await cli(["gesture", "--path", "100,100;200,300;300,500", "--ms", "200", "--json"]);
+const gestureRes = await cli(["act", "gesture", "--path", "100,100;200,300;300,500", "--ms", "200", "--json"]);
 const gestureDoc = json<{ action: string; points: unknown[] }>(gestureRes.out);
 check(
   "gesture json",
@@ -201,7 +201,7 @@ check(
   `code=${gestureRes.code}`,
 );
 
-const recorded = await cli(["record", "--duration", "500", "--json"]);
+const recorded = await cli(["flow", "record", "--duration", "500", "--json"]);
 const recordedDoc = json<{ steps: { launch?: { app: string } }[] }>(recorded.out);
 check(
   "record empty flow",
@@ -211,7 +211,7 @@ check(
   `code=${recorded.code}`,
 );
 
-const idle = await cli(["idle", "--json", "--timeout", "1000", "--quiet", "100"]);
+const idle = await cli(["inspect", "--wait-idle", "--json"]);
 const idleDoc = json<{ stable: boolean; hash: string }>(idle.out);
 check(
   "idle json",
@@ -219,7 +219,7 @@ check(
   `code=${idle.code}`,
 );
 
-const windows = await cli(["windows", "--json"]);
+const windows = await cli(["inspect", "--windows", "--json"]);
 const windowsDoc = json<{ activeId: number; windows: unknown[] }>(windows.out);
 check(
   "windows json",
@@ -227,9 +227,9 @@ check(
   `code=${windows.code}`,
 );
 
-const fullTreeRes = await cli(["tree", "--json"]);
+const fullTreeRes = await cli(["inspect", "--full", "--json"]);
 const fullTree = json<{ hash: string; root: unknown }>(fullTreeRes.out);
-const interactiveRes = await cli(["tree", "--json", "--interactive"]);
+const interactiveRes = await cli(["inspect", "--full", "--json", "--interactive"]);
 const interactiveTree = json<{ root: unknown }>(interactiveRes.out);
 const countNodes = (value: unknown): number => {
   if (!value || typeof value !== "object") return 0;
@@ -247,7 +247,7 @@ check(
   `code=${interactiveRes.code}`,
 );
 
-const sinceRes = await cli(["tree", "--json", "--since", fullTree?.hash ?? ""]);
+const sinceRes = await cli(["inspect", "--full", "--json", "--since", fullTree?.hash ?? ""]);
 const sinceDoc = json<{ unchanged?: boolean; hash?: string }>(sinceRes.out);
 check(
   "tree since unchanged",
@@ -256,8 +256,9 @@ check(
 );
 
 const batchRes = await cli([
-  "batch",
+  "act",
   "--json",
+  "--steps",
   JSON.stringify([{ op: "idle", args: { timeoutMs: 200, quietMs: 50 } }]),
 ]);
 const batchDoc = json<{ ok?: boolean; results?: unknown[] }>(batchRes.out);

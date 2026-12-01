@@ -497,7 +497,7 @@ describe("ax flow", () => {
 
   test("scaffold prints a flow skeleton and writes it with -o", async () => {
     const { bridge } = makeClient();
-    const printed = await runCli(["scaffold", "--json"], bridge);
+    const printed = await runCli(["flow", "scaffold", "--json"], bridge);
     expect(printed.code).toBe(0);
     expect(printed.stderr).toBe("");
     const flow = JSON.parse(printed.stdout) as {
@@ -516,7 +516,7 @@ describe("ax flow", () => {
     }
 
     const file = join(dir, "scaffold.json");
-    const written = await runCli(["scaffold", "-o", file, "--json"], bridge);
+    const written = await runCli(["flow", "scaffold", "-o", file, "--json"], bridge);
     expect(written.code).toBe(0);
     const doc = JSON.parse(written.stdout) as { ok?: boolean; path?: string };
     expect(doc).toMatchObject({ ok: true, path: file });
@@ -725,7 +725,7 @@ describe("ax flow", () => {
     });
     const stub = { url: `http://127.0.0.1:${server.port}`, token: "stub-token" };
     try {
-      const printed = await runCli(["scaffold", "--json"], stub);
+      const printed = await runCli(["flow", "scaffold", "--json"], stub);
       expect(printed.code).toBe(0);
       const flow = JSON.parse(printed.stdout) as { steps: { waitFor?: { sel: unknown[] } }[] };
       const selectors = flow.steps.filter((step) => step.waitFor).map((step) => step.waitFor?.sel[0]);
@@ -734,15 +734,15 @@ describe("ax flow", () => {
 
       const file = join(dir, "overwrite.json");
       writeFileSync(file, "keep me");
-      const refused = await runCli(["scaffold", "-o", file, "--json"], stub);
+      const refused = await runCli(["flow", "scaffold", "-o", file, "--json"], stub);
       expect(refused.code).toBe(2);
       expect(readFileSync(file, "utf8")).toBe("keep me");
-      const forced = await runCli(["scaffold", "-o", file, "--force", "--json"], stub);
+      const forced = await runCli(["flow", "scaffold", "-o", file, "--force", "--json"], stub);
       expect(forced.code).toBe(0);
       const written = JSON.parse(readFileSync(file, "utf8")) as { app?: string };
       expect(written.app).toBe("com.stub.app");
 
-      const empty = await runCli(["scaffold", "-o", "", "--json"], stub);
+      const empty = await runCli(["flow", "scaffold", "-o", "", "--json"], stub);
       expect(empty.code).toBe(2);
     } finally {
       server.stop(true);

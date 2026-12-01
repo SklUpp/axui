@@ -35,7 +35,7 @@ service (or force-stopping the app) closes the port.
 
 There are three equivalent off switches:
 
-1. `ax off` from Termux (or the `ax_service {op:"disable"}` MCP tool) — the remote switch. It answers
+1. `ax disable` from Termux (or the `ax_service {op:"disable"}` MCP tool) — the remote switch. It answers
    immediately, then closes the port and disables the service. It exits 0 once
    `/health` stops answering (already off is also 0), 1 if still reachable after 3 s,
    and 3 if the token is rejected.
@@ -70,12 +70,12 @@ and typing work without them — but `launch` reliability depends on both.
 ongoing notification to "Input locked — automation running" with an **Unlock** action.
 The overlay prefers the accessibility-overlay window type (no extra permission) and falls
 back to the `SYSTEM_ALERT_WINDOW` application overlay; if neither is accepted the op fails
-with `unsupported`. `ax do --lock` and `ax flow run --lock` wrap a run the same way and
+with `unsupported`. `ax auto --lock` and `ax flow run --lock` wrap a run the same way and
 unlock in a `finally` (including errors and SIGINT/SIGTERM).
 
 - **Immediate.** `lock` is answered off the device-op queue, like `disable`: the response
   is written only after the window manager has accepted the overlay, so `locked:true` in
-  that one response means the overlay is already installed. A queued `launch` or `batch`
+  that one response means the overlay is already installed. A queued `open` or `act --steps`
   can never make the lock land after the first actions. Repeating `lock on` while locked
   serializes on the main thread only to re-check the overlay, does no window work, and
   just bumps `expiresAt` (and the message).
@@ -89,14 +89,14 @@ unlock in a `finally` (including errors and SIGINT/SIGTERM).
   focusable and does not grab the system keys). The overlay also auto-expires after
   `--timeout` (default 5 minutes, max 10 minutes); repeating `lock on` refreshes it. The
   overlay disappears when the service stops or unbinds.
-- **What still works while locked:** accessibility node actions — `ax act --click`,
-  `setText`, node `scroll` (including `ax do`'s scroll-to-find, which now uses node
+- **What still works while locked:** accessibility node actions — `ax act click`,
+  `setText`, node `scroll` (including `ax auto`'s scroll-to-find, which now uses node
   scroll and only falls back to a swipe when unlocked), and flows that click/type nodes.
   A locked node click whose `ACTION_CLICK` fails retries the nearest clickable ancestor.
-- **What fails while locked:** `ax swipe`, `ax gesture`, `ax click --xy`, and any click
+- **What fails while locked:** `ax act swipe`, `ax act gesture`, `ax act click --at`, and any click
   that would fall back to coordinates — the bridge returns `code:"locked"` with
   "gestures are unavailable while input is locked" or "coordinate clicks are unavailable
-  while input is locked". `ax do`'s explicit `swipe`/`swipe up|down` goal fails fast with
+  while input is locked". `ax auto`'s explicit `swipe`/`swipe up|down` goal fails fast with
   the same message; `scroll up|down` goals use node scroll instead. Flow `swipe` steps
   fail with the same clear error.
 - Locking is a convenience against accidental taps, not a security boundary: a user can
@@ -115,24 +115,24 @@ Expected: `smoke PASS`, `ax status` exits 0, `/health` shows `ready: true`.
 
 ## 4. Functional checklist
 
-Run each row from Termux and confirm the UI reaction. `ax tree --json` gives the node
+Run each row from Termux and confirm the UI reaction. `ax inspect --full --json` gives the node
 keys/text used below.
 
 | # | Command | Expected |
 |---|---|---|
-| 1 | `ax tree --depth 4` | indented tree of the current screen, non-zero nodes |
-| 2 | `ax find --clickable --all` | list of clickable nodes with keys |
-| 3 | `ax click "OK"` | node pressed; `clicked.byCoord:false` when the node is clickable |
-| 4 | `ax click --xy 540,1200` | tap at that point; `clicked.byCoord:true` |
-| 5 | `ax click "…" --long` | long-press opens the context menu |
-| 6 | `ax type --desc selftest-input --text hello` | the app's "Test input" field shows `hello` (`ax find --desc selftest-input --json`) |
-| 7 | `ax swipe 540 1800 540 600 --ms 300` | list scrolls |
-| 8 | `ax key back` / `ax key home` | navigation works |
-| 9 | `ax launch com.android.settings` | settings window becomes active, `ax tree --json` pkg matches |
-| 10 | `ax shot -o /sdcard/Download/shot.png` | PNG file, correct screen (API 30+ only) |
+| 1 | `ax inspect --full --depth 4` | indented tree of the current screen, non-zero nodes |
+| 2 | `ax inspect --full --all --interactive` | list of actionable nodes with keys |
+| 3 | `ax act click --text "OK"` | node pressed; `acted.byCoord:false` when the node is clickable |
+| 4 | `ax act click --at 540,1200` | tap at that point; `acted.byCoord:true` |
+| 5 | `ax act long --text "…"` | long-press opens the context menu |
+| 6 | `ax act type --desc selftest-input --value hello` | the app's "Test input" field shows `hello` (`ax inspect --full --json` + jq by desc) |
+| 7 | `ax act swipe --from 540,1800 --to 540,600 --ms 300` | list scrolls |
+| 8 | `ax act key --name back` / `ax act key --name home` | navigation works |
+| 9 | `ax open com.android.settings` | settings window becomes active, `ax inspect --full --json` pkg matches |
+| 10 | `ax screenshot -o /sdcard/Download/shot.png` | PNG file, correct screen (API 30+ only) |
 | 11 | `ax watch --json --count 3` (interact meanwhile) | JSONL `ui`/`app` events |
 | 12 | `ax apps` | launchable packages with labels |
-| 13 | `ax run script.js` | script's `await text(...).click()` acts on the device |
+| 13 | `ax script script.js` | script's `await text(...).click()` acts on the device |
 | 14 | `ax flow run flow.json --json` | one JSON line per step, all `ok:true` |
 | 15 | `ax lock on --timeout 30000` | full-screen overlay, `lock` status reports `locked:true`; `lock off` removes it |
 | 16 | `ax shell` → `tree`, `find`, `click <n>` | REPL drives the device |
@@ -148,7 +148,7 @@ await text("Login").click();
 await textContains("Welcome").waitFor(5000);
 log("ok");
 EOF
-ax run login.js
+ax script login.js
 ```
 
 ## 5. Known limits
@@ -158,7 +158,7 @@ ax run login.js
 - **Loopback only.** The server binds `127.0.0.1`; nothing is reachable from the LAN.
   The token is a local secret — keep `~/.config/axui/config.json` at `0600`.
 - **Screenshot needs Android 11+ (API 30)** and the `canTakeScreenshot` capability; some
-  OEM builds still refuse. `ax shot` returns `unsupported`/`permission` otherwise.
+  OEM builds still refuse. `ax screenshot` returns `unsupported`/`permission` otherwise.
 - **Clipboard**: reading on API 29+ without window focus may return an empty string.
 - **One command in flight.** Device ops run on a single executor; a long `launch` blocks
   other commands until it finishes or times out. `lock` (like `disable`) is answered off

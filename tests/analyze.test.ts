@@ -79,11 +79,11 @@ function findMatch(doc: Record<string, unknown>, id: string): Record<string, unk
   return list(doc.matches).map(obj).find((match) => match.id === id) ?? null;
 }
 
-describe("ax analyze", () => {
+describe("ax inspect --query", () => {
   test("reports unique id selectors and boundsInside fallbacks for duplicate text", async () => {
     const fake = await bridge();
     fake.state.screen = "dupes";
-    const result = await runCli(["analyze", "--query", "Open", "--json"], envFor(fake));
+    const result = await runCli(["inspect", "--query", "Open", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
@@ -108,7 +108,7 @@ describe("ax analyze", () => {
   test("reports descendants of a matching container as ancestor matches", async () => {
     const fake = await bridge();
     fake.state.screen = "dupes";
-    const result = await runCli(["analyze", "--query", "account", "--json"], envFor(fake));
+    const result = await runCli(["inspect", "--query", "account", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
     expect(doc.matched).toBe(4);
@@ -121,27 +121,22 @@ describe("ax analyze", () => {
     expect(path.some((entry) => entry.label === "Account row")).toBe(true);
   });
 
-  test("summary mode lists counts, interactive nodes, and duplicate labels", async () => {
+  test("default inspect returns the compact interactive map with a tree hash", async () => {
     const fake = await bridge();
     fake.state.screen = "dupes";
-    const result = await runCli(["analyze", "--json"], envFor(fake));
+    const result = await runCli(["inspect", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
-    expect(doc.mode).toBe("summary");
-    expect(doc.query).toBeNull();
-    expect(doc.matched).toBe(0);
-    expect(list(doc.matches)).toHaveLength(0);
-    expect(list(obj(doc.counts).byClass).length).toBeGreaterThan(0);
-    expect(list(obj(doc.counts).byDepth).length).toBeGreaterThan(0);
-    expect(list(doc.interactiveNodes).length).toBeGreaterThan(0);
-    const duplicates = list(doc.duplicates).map(obj);
-    expect(duplicates.some((entry) => entry.label === "Open" && entry.count === 2)).toBe(true);
+    expect(doc.pkg).toBe("com.example.app");
+    expect(typeof doc.hash).toBe("string");
+    expect(list(doc.nodes).length).toBeGreaterThan(0);
+    expect(doc.total).toBeGreaterThan(0);
   });
 
   test("clickable ancestors use the matched child text as a selector", async () => {
     const fake = await bridge();
     fake.state.screen = "row";
-    const result = await runCli(["analyze", "--query", "Wi-Fi", "--json"], envFor(fake));
+    const result = await runCli(["inspect", "--query", "Wi-Fi", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
     const wifi = list(doc.matches).map(obj).find((match) => match.text === "Wi-Fi");
@@ -157,10 +152,10 @@ describe("ax analyze", () => {
   test("includes invisible nodes only with --all", async () => {
     const fake = await bridge();
     fake.state.screen = "row";
-    const visible = await runCli(["analyze", "--query", "Invisible", "--json"], envFor(fake));
+    const visible = await runCli(["inspect", "--query", "Invisible", "--json"], envFor(fake));
     expect(visible.code).toBe(0);
     expect(list(jsonDoc(visible.stdout).matches)).toHaveLength(0);
-    const result = await runCli(["analyze", "--query", "Invisible", "--all", "--json"], envFor(fake));
+    const result = await runCli(["inspect", "--query", "Invisible", "--all", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
     expect(list(doc.matches).map(obj).some((match) => match.text === "Invisible note")).toBe(true);
@@ -168,7 +163,7 @@ describe("ax analyze", () => {
 
   test("unknown words return an empty match set with exit 0", async () => {
     const fake = await bridge();
-    const result = await runCli(["analyze", "--query", "definitely-absent", "--json"], envFor(fake));
+    const result = await runCli(["inspect", "--query", "definitely-absent", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
     expect(doc.matched).toBe(0);

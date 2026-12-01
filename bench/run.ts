@@ -3,7 +3,7 @@
 //
 // Ten scripted tasks drive a real Android system through `ax` (src/cli.ts): open
 // Settings, visit pages, navigate back, type into the bridge app's own self-test
-// field, swipe a list, click a keyed node from `ax screen`, and wait for a label.
+// field, swipe a list, click a keyed node from `ax inspect`, and wait for a label.
 // Every pass/fail decision comes from CLI JSON output — never a screenshot.
 //
 // Usage:
@@ -49,7 +49,15 @@ interface UiNode {
   text: string;
   desc: string;
   label: string;
+  pkg?: string;
   children: UiNode[];
+}
+
+interface BenchCondition {
+  text?: string;
+  textMatches?: string;
+  desc?: string;
+  pkg?: string;
 }
 
 interface TreeInfo {
@@ -245,7 +253,10 @@ class Ctx {
     const near = Math.round(height * 0.75);
     const far = Math.round(height * 0.35);
     const [fromY, toY] = direction === "up" ? [near, far] : [far, near];
-    await this.ax(["swipe", x, String(fromY), x, String(toY), "--ms", String(ms)], { timeoutMs: 8000 });
+    await this.ax(
+      ["act", "swipe", "--from", `${x},${fromY}`, "--to", `${x},${toY}`, "--ms", String(ms)],
+      { timeoutMs: 8000 },
+    );
   }
 
   private callTimeout(asked: number): number {
@@ -283,21 +294,50 @@ class Ctx {
 }
 
 async function tree(ctx: Ctx): Promise<TreeInfo> {
-  return ctx.axJson<TreeInfo>(["tree", "--json"], { timeoutMs: 8000 });
+  return ctx.axJson<TreeInfo>(["inspect", "--full", "--json"], { timeoutMs: 8000 });
 }
 
 async function screen(ctx: Ctx): Promise<ScreenInfo> {
-  return ctx.axJson<ScreenInfo>(["screen", "--json"], { timeoutMs: 8000 });
+  return ctx.axJson<ScreenInfo>(["inspect", "--json"], { timeoutMs: 8000 });
+}
+
+/** Parses the bench's small selector-flag vocabulary into AND conditions. */
+function benchSelector(args: string[]): BenchCondition[] {
+  const selector: BenchCondition[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const flag = args[index];
+    const value = args[index + 1];
+    if (value === undefined) fail(`selector flag ${flag} needs a value`);
+    if (flag === "--text") selector.push({ text: value });
+    else if (flag === "--text-regex") selector.push({ textMatches: value });
+    else if (flag === "--desc") selector.push({ desc: value });
+    else if (flag === "--pkg") selector.push({ pkg: value });
+    else fail(`unsupported bench selector ${flag}`);
+    index++;
+  }
+  return selector;
+}
+
+function nodeMatches(node: UiNode, selector: BenchCondition[]): boolean {
+  return selector.every((condition) => {
+    if (condition.text !== undefined && node.text !== condition.text) return false;
+    if (condition.textMatches !== undefined && !new RegExp(condition.textMatches).test(node.text)) return false;
+    if (condition.desc !== undefined && node.desc !== condition.desc) return false;
+    if (condition.pkg !== undefined && node.pkg !== condition.pkg) return false;
+    return true;
+  });
 }
 
 async function findNodes(ctx: Ctx, selectorArgs: string[]): Promise<UiNode[]> {
-  const result = await ctx.ax(["find", "--json", ...selectorArgs], { timeoutMs: 8000, ok: [0, 1] });
-  if (result.code === 1) return [];
-  try {
-    return JSON.parse(result.stdout) as UiNode[];
-  } catch {
-    fail(`ax find returned non-JSON stdout: ${result.stdout.slice(0, 200)}`);
-  }
+  const selector = benchSelector(selectorArgs);
+  const current = await tree(ctx);
+  const found: UiNode[] = [];
+  const walk = (node: UiNode): void => {
+    if (nodeMatches(node, selector)) found.push(node);
+    for (const child of node.children ?? []) walk(child);
+  };
+  walk(current.root);
+  return found;
 }
 
 async function findExists(ctx: Ctx, selectorArgs: string[]): Promise<boolean> {
@@ -305,16 +345,20 @@ async function findExists(ctx: Ctx, selectorArgs: string[]): Promise<boolean> {
 }
 
 async function waitFound(ctx: Ctx, selectorArgs: string[], timeoutMs: number): Promise<boolean> {
-  const result = await ctx.ax(
-    ["wait", "--json", ...selectorArgs, "--timeout", String(timeoutMs)],
-    { timeoutMs: timeoutMs + 3000, ok: [0, 4] },
-  );
-  try {
-    const doc = JSON.parse(result.stdout) as { found?: boolean };
-    return doc.found === true;
-  } catch {
-    fail(`ax wait returned non-JSON stdout: ${result.stdout.slice(0, 200)}`);
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (await findExists(ctx, selectorArgs)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(200);
   }
+}
+
+async function clickText(ctx: Ctx, labelRegex: string): Promise<void> {
+  const nodes = await findNodes(ctx, ["--text-regex", labelRegex]);
+  assert(nodes.length > 0, `no node matched ${labelRegex}`);
+  const node = nodes[0];
+  if (!node) fail(`no node matched ${labelRegex}`);
+  await ctx.ax(["act", "click", "--node", node.key, "--json"], { timeoutMs: 8000 });
 }
 
 function labelsOf(node: UiNode): Set<string> {
@@ -354,8 +398,8 @@ interface FailureDiagnostics {
 /** Best-effort failure snapshot; fresh bounded spawns so an exhausted task budget cannot block it. */
 async function captureDiagnostics(ctx: Ctx): Promise<FailureDiagnostics | undefined> {
   const [treeResult, windowsResult] = await Promise.all([
-    spawnAx(ctx.env, ["tree", "--json"], 3000).catch(() => null),
-    spawnAx(ctx.env, ["windows", "--json"], 3000).catch(() => null),
+    spawnAx(ctx.env, ["inspect", "--full", "--json"], 3000).catch(() => null),
+    spawnAx(ctx.env, ["inspect", "--windows", "--json"], 3000).catch(() => null),
   ]);
   const parts: string[] = [];
   let bridgeWindow = false;
@@ -394,9 +438,9 @@ async function resetToSettingsRoot(ctx: Ctx): Promise<void> {
   for (let attempt = 0; attempt < 4; attempt++) {
     const current = await tree(ctx);
     if (current.pkg !== SETTINGS_PKG) break;
-    await ctx.ax(["key", "back"], { timeoutMs: 5000 });
+    await ctx.ax(["act", "key", "--name", "back"], { timeoutMs: 5000 });
   }
-  await ctx.ax(["launch", SETTINGS_PKG, "--timeout", "15000"], { timeoutMs: 18000 });
+  await ctx.ax(["open", SETTINGS_PKG, "--timeout", "15000"], { timeoutMs: 18000 });
   assert(await waitFound(ctx, ["--pkg", SETTINGS_PKG], 8000), "Settings did not become the active app");
   // Settings can restore the previous scroll offset, so climb to the top first.
   // The first root entry is the stop signal; swipes stay bounded at 4.
@@ -421,25 +465,25 @@ async function openSettingsEntry(ctx: Ctx, labelRegex: string, markerRegex: stri
     found = await findExists(ctx, ["--text-regex", labelRegex]);
   }
   assert(found, `Settings entry ${JSON.stringify(labelRegex)} was not found`);
-  await ctx.ax(["click", "--json", "--text-regex", labelRegex], { timeoutMs: 8000 });
+  await clickText(ctx, labelRegex);
   assert(await waitFound(ctx, ["--text-regex", markerRegex], 8000), `${labelRegex} did not open (${markerRegex})`);
 }
 
 async function launchBridge(ctx: Ctx): Promise<void> {
   const name = "Open accessibility settings";
-  const args = ["launch", BRIDGE_PKG, "--timeout", "7000"];
+  const args = ["open", BRIDGE_PKG, "--timeout", "7000"];
   let result = await ctx.ax(args, { timeoutMs: 9000, ok: [0, 4] });
   if (result.code === 4) {
     // Settings' accessibility page sometimes swallows the launch; go home and retry once.
     ctx.step("bridge launch timed out; pressing home and retrying");
-    await ctx.ax(["key", "home"], { timeoutMs: 5000 });
+    await ctx.ax(["act", "key", "--name", "home"], { timeoutMs: 5000 });
     await sleep(400);
     result = await ctx.ax(args, { timeoutMs: 9000, ok: [0, 4] });
   }
   if (result.code !== 0) {
     const info = await captureDiagnostics(ctx);
     const present = info?.bridgeWindow ? "yes" : "no";
-    fail(`ax launch ${BRIDGE_PKG} exited ${result.code} twice (bridge window present: ${present}; ${info?.text ?? "no tree/windows"})`);
+    fail(`ax open ${BRIDGE_PKG} exited ${result.code} twice (bridge window present: ${present}; ${info?.text ?? "no tree/windows"})`);
   }
   const shown = await waitFound(ctx, ["--text", name], 5000);
   if (!shown) {
@@ -455,7 +499,7 @@ const TASKS: Task[] = [
     id: "settings-open",
     title: "Open Settings and see its node tree",
     async run(ctx) {
-      await ctx.ax(["launch", SETTINGS_PKG, "--timeout", "15000"], { timeoutMs: 18000 });
+      await ctx.ax(["open", SETTINGS_PKG, "--timeout", "15000"], { timeoutMs: 18000 });
       assert(await waitFound(ctx, ["--pkg", SETTINGS_PKG], 8000), "Settings did not become active");
     },
     async verify(ctx) {
@@ -471,7 +515,7 @@ const TASKS: Task[] = [
       await openSettingsEntry(ctx, NETWORK_LABEL, WIFI_MARKER);
     },
     async verify(ctx) {
-      await ctx.ax(["wait", "--json", "--text-regex", WIFI_LABEL, "--timeout", "5000"], { timeoutMs: 8000 });
+      assert(await waitFound(ctx, ["--text-regex", WIFI_LABEL], 5000), "Wi-Fi label did not appear");
       const current = await tree(ctx);
       assert(current.pkg === SETTINGS_PKG, `foreground package is ${current.pkg}, expected Settings`);
     },
@@ -481,7 +525,7 @@ const TASKS: Task[] = [
     title: "Navigate into a page and back to the Settings root",
     async run(ctx) {
       await openSettingsEntry(ctx, NETWORK_LABEL, WIFI_MARKER);
-      await ctx.ax(["key", "back"], { timeoutMs: 5000 });
+      await ctx.ax(["act", "key", "--name", "back"], { timeoutMs: 5000 });
       assert(await waitFound(ctx, ["--text-regex", ROOT_MARKER], 6000), "Settings root did not return after back");
     },
     async verify(ctx) {
@@ -504,7 +548,7 @@ const TASKS: Task[] = [
         found = await findExists(ctx, ["--text-regex", ABOUT_DEVICE_LABEL]);
       }
       assert(found, `Settings entry ${JSON.stringify(ABOUT_DEVICE_LABEL)} was not found`);
-      await ctx.ax(["click", "--json", "--text-regex", ABOUT_DEVICE_LABEL], { timeoutMs: 8000 });
+      await clickText(ctx, ABOUT_DEVICE_LABEL);
       let seen = false;
       for (let attempt = 0; attempt < 4 && !seen; attempt++) {
         seen = await waitFound(ctx, ["--text-regex", ABOUT_PAGE_MARKER], attempt === 0 ? 4000 : 2500);
@@ -545,7 +589,7 @@ const TASKS: Task[] = [
     title: "Open accessibility settings from the bridge app button",
     async run(ctx) {
       await launchBridge(ctx);
-      await ctx.ax(["click", "--json", "--text", "Open accessibility settings"], { timeoutMs: 8000 });
+      await clickText(ctx, "^Open accessibility settings$");
       assert(await waitFound(ctx, ["--pkg", SETTINGS_PKG], 8000), "accessibility settings did not open");
       assert(
         await waitFound(ctx, ["--text-regex", "(Accessibility|Downloaded apps|Installed services|TalkBack)"], 8000),
@@ -565,7 +609,7 @@ const TASKS: Task[] = [
       assert(await waitFound(ctx, ["--desc", "selftest-input"], 5000), "self-test input is missing");
       const text = `bench-${Date.now().toString(36)}`;
       ctx.state.text = text;
-      await ctx.ax(["type", "--desc", "selftest-input", "--text", text, "--clear"], { timeoutMs: 8000 });
+      await ctx.ax(["act", "type", "--desc", "selftest-input", "--value", text, "--clear"], { timeoutMs: 8000 });
       assert(
         await waitFound(ctx, ["--desc", "selftest-input", "--text-regex", text], 5000),
         "typed text did not appear in the tree",
@@ -607,7 +651,7 @@ const TASKS: Task[] = [
   },
   {
     id: "screen-key-click",
-    title: "Find a node by key from ax screen and click it",
+    title: "Find a node by key from ax inspect and click it",
     async run(ctx) {
       await launchBridge(ctx);
       const map = await screen(ctx);
@@ -615,7 +659,7 @@ const TASKS: Task[] = [
       assert(node, "screen map has no node labelled 'Open accessibility settings'");
       ctx.state.key = node.key;
       const clicked = await ctx.axJson<{ ok?: boolean; action?: string }>(
-        ["click", "--json", "--key", node.key],
+        ["act", "click", "--node", node.key, "--json"],
         { timeoutMs: 8000 },
       );
       assert(clicked.ok === true, "click by screen key did not report ok:true");
@@ -635,7 +679,7 @@ const TASKS: Task[] = [
       await launchBridge(ctx);
       const found = await waitFound(ctx, ["--text", "Open accessibility settings"], 8000);
       ctx.state.found = found;
-      assert(found, "ax wait did not find 'Open accessibility settings'");
+      assert(found, "wait did not find 'Open accessibility settings'");
     },
     async verify(ctx) {
       assert(ctx.state.found === true, "wait run recorded found:false");

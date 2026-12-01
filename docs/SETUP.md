@@ -8,7 +8,7 @@ that matter on real devices.
 | Requirement | Notes |
 |---|---|
 | Android 8.0+ (API 26) | The bridge targets a modern accessibility API. |
-| Android 11+ (API 30) | Required for `ax shot` / `screenshot`; it is best effort and depends on service capability. |
+| Android 11+ (API 30) | Required for `ax screenshot` / `screenshot`; it is best effort and depends on service capability. |
 | Accessibility permission | Settings → Accessibility → **axbridge** → On. |
 | Loopback only | The server binds `127.0.0.1:9318`; no LAN exposure. |
 | Termux + Bun 1.2+ | Runs the `ax` CLI. |
@@ -37,7 +37,7 @@ Consequences:
 
 ## Foreground service and launching apps
 
-Android 10+ blocks background activity starts, so `ax launch` can time out (exit `4`) while
+Android 10+ blocks background activity starts, so `ax open` can time out (exit `4`) while
 the bridge itself is healthy. axbridge prevents this by running a foreground service while
 accessibility is enabled:
 
@@ -48,7 +48,7 @@ accessibility is enabled:
 `/health` also reports `overlay` (the *Display over other apps* grant). The main screen has a
 button **Allow launching apps** that opens that system page; the grant is optional when the
 foreground service is running but helps on OEM builds that still throttle background starts.
-If `ax launch` fails, check in this order: the notification is visible, `ax status` shows
+If `ax open` fails, check in this order: the notification is visible, `ax status` shows
 `foreground: true`, the overlay grant, and battery restrictions. CI proves a foreground
 service alone is enough on an AOSP API 30 emulator.
 
@@ -137,7 +137,7 @@ ax status
 ```sh
 ax doctor          # full check
 ax status          # /health summary
-ax tree --depth 3  # a dump proves tree access works
+ax inspect --full --depth 3  # a dump proves tree access works
 ax apps            # package visibility check (see TROUBLESHOOTING)
 ```
 

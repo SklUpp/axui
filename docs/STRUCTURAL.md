@@ -132,7 +132,7 @@ dependency.
 
 - `ax observe` (MCP `ax_inspect`) returns `screenId`, `fingerprint`, `gid` per node, roles and
   optional image; `ax_inspect` with a `query` remains for ad-hoc text search.
-- `ax do`/`flow` accept structural selectors and record verified edges when the graph is
+- `ax auto`/`flow` accept structural selectors and record verified edges when the graph is
   enabled (`--graph` or `AX_GRAPH=1`); default off keeps current behavior.
 - `ax graph` is CLI-only in the first iteration; MCP exposes read-only `ax_graph_path` later.
 - Existing `sid`-based actions keep working; `gid` is additive.

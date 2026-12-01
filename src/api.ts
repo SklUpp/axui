@@ -471,7 +471,7 @@ export interface Api extends ApiGlobals {
 }
 
 export interface ApiOptions {
-  /** Where `log()` writes; defaults to stdout for `ax run`. */
+  /** Where `log()` writes; defaults to stdout for `ax script`. */
   log?: (...args: unknown[]) => void;
 }
 
