@@ -1,7 +1,7 @@
 # Device benchmark
 
 `bench/run.ts` asks a deterministic question: **can this tool drive a real Android
-system through the `ax` CLI?** It runs ten short, read-only tasks against a booted
+system through the `ax` CLI?** It runs fourteen short tasks against a booted
 emulator, using only the CLI's JSON output for pass/fail decisions. Screenshots and
 human judgement are not used.
 
@@ -24,10 +24,27 @@ planner would rely on.
 | `swipe-list` | Swipes a Settings list using viewport-derived geometry and observes the tree change. |
 | `screen-key-click` | Picks a `key` from `ax inspect --json` and clicks that exact node. |
 | `wait-label` | Uses `ax act wait --json` for a known label with a timeout. |
+| `nested-scroll` | Scrolls a fixed-height nested `ScrollView` vertically, then its horizontal row, and clicks `Nested target`. |
+| `zero-size-click` | Coordinate-clicks the center of `Zero-size real target` while a 1x1 clickable trap (desc `fixture-trap-zero`) sits next to it; proves coordinate hit-testing on the real bounds, and the trap must stay idle. |
+| `overlay-sheet` | Opens a bottom-anchored sheet, detects it from `ax inspect --windows` (title `Fixture sheet`) or its `Covering fixture sheet` label, clicks `Sheet control`, then the now-revealed `Covered action`. Proves window layering, not exact geometry. |
+| `dialog-guard` | Triggers a guard dialog, dismisses it with `Got it`, and completes the scenario with `Guard continue`. |
 
-All tasks are read-only: navigation, reading trees, and typing into the bridge app's
-own test field. None of them toggle network/battery/locale, install or uninstall
-apps, or change device settings.
+The bridge app's **Test fixtures** header and its `Show/Hide test fixtures` toggle
+are always visible at the bottom of the page; only the fixture controls start
+collapsed. The bench expands them with the stable `Show test fixtures` label.
+Fixture result labels reset in `onResume`/`onNewIntent`, so repeat launches against
+the reused `singleTop` activity start from idle. The fixtures are plain platform
+views with no extra dependencies and do not alter the normal setup UI.
+
+Page movement goes through `ax act scroll` on the outer page scrollable node and
+asserts that each successful scroll changes the tree; the bench does not use
+screen-edge swipes. A reveal search stops after at most 18 page scrolls, well
+inside the per-task 30 s limit.
+
+All tasks are read-only with respect to device configuration: navigation, reading
+trees, typing into the bridge app's own test field, and mutating only the bridge
+app's in-process fixture labels. None of them toggle network/battery/locale, install
+or uninstall apps, or change device settings.
 
 Settings labels differ between images. API 30 AOSP writes "Wi‑Fi" with U+2011
 NON-BREAKING HYPHEN, so matching uses `Wi[\u2010\u2011\u2013\u2014-]Fi`; the
@@ -66,7 +83,7 @@ The runner bootstraps itself: `AX_URL` defaults to `http://127.0.0.1:9318`,
 `AX_TOKEN` is read with `adb shell run-as dev.axui.bridge cat
 shared_prefs/axbridge.xml` when unset, and a temporary `AX_CONFIG_DIR` is used.
 Exit codes: `0` all tasks passed, `1` a task failed, `2` usage, `3` bridge
-unreachable. Each task has a 20 s limit; the suite targets under 120 s.
+unreachable. Each task has a 30 s limit; the suite targets under 240 s.
 
 ## CI
 

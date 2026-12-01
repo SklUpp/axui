@@ -1,10 +1,12 @@
 #!/usr/bin/env bun
 // Deterministic, read-only device benchmark for the ax CLI.
 //
-// Ten scripted tasks drive a real Android system through `ax` (src/cli.ts): open
-// Settings, visit pages, navigate back, type into the bridge app's own self-test
-// field, swipe a list, click a keyed node from `ax inspect`, and wait for a label.
-// Every pass/fail decision comes from CLI JSON output — never a screenshot.
+// Fourteen scripted tasks drive a real Android system through `ax` (src/cli.ts):
+// open Settings, visit pages, navigate back, type into the bridge app's own
+// self-test field, swipe a list, click a keyed node from `ax inspect`, wait for a
+// label, and exercise hostile debug fixtures (nested scroll, zero-size trap,
+// covering sheet, guard dialog). Every pass/fail decision comes from CLI JSON
+// output — never a screenshot.
 //
 // Usage:
 //   bun bench/run.ts --list             task ids/titles (no device needed)
@@ -23,7 +25,7 @@ const CLI = join(ROOT, "src", "cli.ts");
 const DEFAULT_URL = "http://127.0.0.1:9318";
 const BRIDGE_PKG = "dev.axui.bridge";
 const SETTINGS_PKG = "com.android.settings";
-const TASK_TIMEOUT_MS = 20_000;
+const TASK_TIMEOUT_MS = 30_000;
 const ROOT_MARKER = "^(Network & internet|Connected devices|Apps)$";
 const TOP_ENTRY = "Network & internet";
 // AOSP renders the label with U+2011 NON-BREAKING HYPHEN; accept any dash form.
@@ -50,6 +52,8 @@ interface UiNode {
   desc: string;
   label: string;
   pkg?: string;
+  bounds?: [number, number, number, number];
+  scrollable?: boolean;
   children: UiNode[];
 }
 
@@ -64,6 +68,7 @@ interface TreeInfo {
   pkg: string;
   activity: string;
   screen: { width: number; height: number };
+  hash?: string;
   root: UiNode;
 }
 
@@ -469,7 +474,7 @@ async function openSettingsEntry(ctx: Ctx, labelRegex: string, markerRegex: stri
   assert(await waitFound(ctx, ["--text-regex", markerRegex], 8000), `${labelRegex} did not open (${markerRegex})`);
 }
 
-async function launchBridge(ctx: Ctx): Promise<void> {
+async function launchBridge(ctx: Ctx, expectTop = true): Promise<void> {
   const name = "Open accessibility settings";
   const args = ["open", BRIDGE_PKG, "--timeout", "7000"];
   let result = await ctx.ax(args, { timeoutMs: 9000, ok: [0, 4] });
@@ -485,11 +490,219 @@ async function launchBridge(ctx: Ctx): Promise<void> {
     const present = info?.bridgeWindow ? "yes" : "no";
     fail(`ax open ${BRIDGE_PKG} exited ${result.code} twice (bridge window present: ${present}; ${info?.text ?? "no tree/windows"})`);
   }
+  if (!expectTop) {
+    const active = await waitFound(ctx, ["--pkg", BRIDGE_PKG], 5000);
+    if (!active) {
+      const info = await captureDiagnostics(ctx);
+      fail(`bridge app package is not active; ${info?.text ?? "no tree/windows"}`);
+    }
+    // `ax open` returns once the package is active; give a reused singleTop
+    // activity a moment to deliver onNewIntent (fixture result reset).
+    await sleep(250);
+    return;
+  }
   const shown = await waitFound(ctx, ["--text", name], 5000);
   if (!shown) {
     const info = await captureDiagnostics(ctx);
     fail(`bridge app did not show ${JSON.stringify(name)}; ${info?.text ?? "no tree/windows"}`);
   }
+}
+
+// --- fixture helpers -------------------------------------------------------
+
+type ScrollDirection = "up" | "down";
+
+function allNodes(root: UiNode): UiNode[] {
+  const found: UiNode[] = [];
+  const walk = (node: UiNode): void => {
+    found.push(node);
+    for (const child of node.children ?? []) walk(child);
+  };
+  walk(root);
+  return found;
+}
+
+/** Scroll the page itself through the outer scrollable node, not an edge gesture. */
+async function pageScroll(ctx: Ctx, direction: ScrollDirection): Promise<boolean> {
+  const current = await tree(ctx);
+  const scroll = allNodes(current.root)
+    .filter((node) => node.scrollable === true && node.bounds !== undefined)
+    .sort((a, b) => {
+      const ab = a.bounds!;
+      const bb = b.bounds!;
+      return (
+        Math.max(0, bb[2] - bb[0]) * Math.max(0, bb[3] - bb[1]) -
+        Math.max(0, ab[2] - ab[0]) * Math.max(0, ab[3] - ab[1])
+      );
+    })[0];
+  assert(scroll, "page has no scrollable container");
+  const beforeHash = current.hash ?? "";
+  const beforeLabels = labelsOf(current.root);
+  const result = await ctx.ax(
+    ["act", "scroll", "--node", scroll.key, "--direction", direction, "--json"],
+    { timeoutMs: 8000, ok: [0, 1, 4, 5] },
+  );
+  if (result.code !== 0) return false;
+  const after = await tree(ctx);
+  const changed =
+    (beforeHash !== "" && after.hash !== undefined && beforeHash !== after.hash) ||
+    !sameLabels(beforeLabels, labelsOf(after.root));
+  assert(changed, `page scroll ${direction} reported success but the tree did not change`);
+  return true;
+}
+
+/** Scroll the page in both directions until `label` is visible. */
+async function revealFixture(ctx: Ctx, label: string): Promise<void> {
+  const phases: Array<[ScrollDirection, number]> = [["down", 8], ["up", 10], ["down", 8]];
+  let scrolls = 0;
+  for (const [direction, count] of phases) {
+    for (let attempt = 0; attempt < count && scrolls < 18; attempt++) {
+      if (await findExists(ctx, ["--text", label])) return;
+      if (!(await pageScroll(ctx, direction))) break;
+      scrolls++;
+    }
+  }
+  if (await findExists(ctx, ["--text", label])) return;
+  fail(`fixture label ${JSON.stringify(label)} was not reachable by scrolling`);
+}
+
+/** Expand the collapsed "Test fixtures" section exactly once. */
+async function ensureFixtures(ctx: Ctx): Promise<void> {
+  const phases: Array<[ScrollDirection, number]> = [["down", 8], ["up", 10], ["down", 8]];
+  let scrolls = 0;
+  for (const [direction, count] of phases) {
+    for (let attempt = 0; attempt < count && scrolls < 18; attempt++) {
+      const toggles = await findNodes(ctx, ["--text-regex", "^(Show|Hide) test fixtures$"]);
+      if (toggles.some((node) => node.text === "Hide test fixtures")) return;
+      if (toggles.some((node) => node.text === "Show test fixtures")) {
+        await clickText(ctx, "^Show test fixtures$");
+        await sleep(300);
+        return;
+      }
+      // Any section marker means the section is already expanded.
+      if (
+        await findExists(ctx, [
+          "--text-regex",
+          "^(Fixture nested area|Zero-size hit area|Dialog guard area|Covering sheet area)$",
+        ])
+      ) {
+        return;
+      }
+      if (!(await pageScroll(ctx, direction))) break;
+      scrolls++;
+    }
+  }
+  fail("could not reach the 'Test fixtures' toggle");
+}
+
+/** Swipe inside the smallest scrollable ancestor of `anchor`. */
+async function swipeWithin(ctx: Ctx, anchor: UiNode, direction: "up" | "left"): Promise<void> {
+  const anchorBounds = anchor.bounds;
+  assert(anchorBounds, `anchor ${JSON.stringify(anchor.text || anchor.desc)} has no bounds`);
+  const targetBounds = anchorBounds;
+  const current = await tree(ctx);
+  const scroll = allNodes(current.root)
+    .filter((node) => {
+      const b = node.bounds;
+      return (
+        node.scrollable === true &&
+        b !== undefined &&
+        b[0] <= targetBounds[0] &&
+        b[1] <= targetBounds[1] &&
+        b[2] >= targetBounds[2] &&
+        b[3] >= targetBounds[3]
+      );
+    })
+    .sort((a, b) => {
+      const ab = a.bounds!;
+      const bb = b.bounds!;
+      return (
+        Math.max(0, ab[2] - ab[0]) * Math.max(0, ab[3] - ab[1]) -
+        Math.max(0, bb[2] - bb[0]) * Math.max(0, bb[3] - bb[1])
+      );
+    })[0];
+  assert(scroll, `no scrollable ancestor around ${JSON.stringify(anchor.text || anchor.desc)}`);
+  const bounds = scroll.bounds;
+  assert(bounds, `scrollable ancestor around ${JSON.stringify(anchor.text || anchor.desc)} has no bounds`);
+  const x0 = bounds[0];
+  const y0 = bounds[1];
+  const x1 = bounds[2];
+  const y1 = bounds[3];
+  if (direction === "up") {
+    const x = Math.round((x0 + x1) / 2);
+    const fromY = Math.round(y0 + (y1 - y0) * 0.8);
+    const toY = Math.round(y0 + (y1 - y0) * 0.2);
+    await ctx.ax(["act", "swipe", "--from", `${x},${fromY}`, "--to", `${x},${toY}`, "--ms", "250"], {
+      timeoutMs: 8000,
+    });
+  } else {
+    const y = Math.round((y0 + y1) / 2);
+    const fromX = Math.round(x0 + (x1 - x0) * 0.85);
+    const toX = Math.round(x0 + (x1 - x0) * 0.15);
+    await ctx.ax(["act", "swipe", "--from", `${fromX},${y}`, "--to", `${toX},${y}`, "--ms", "250"], {
+      timeoutMs: 8000,
+    });
+  }
+}
+
+/** Inner vertical scroll until the horizontal list is on screen. */
+async function revealNestedRow(ctx: Ctx): Promise<void> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (await findExists(ctx, ["--text-regex", "^Nested item [0-9]+$"])) return;
+    const rows = await findNodes(ctx, ["--text-regex", "^Nested row [0-9]+$"]);
+    assert(rows.length > 0, "nested fixture rows are not visible");
+    const last = rows[rows.length - 1];
+    assert(last, "nested fixture rows are not visible");
+    await swipeWithin(ctx, last, "up");
+  }
+  fail("inner vertical scroll did not reveal the horizontal list");
+}
+
+/** Inner horizontal scroll until the marker is visible, then click it. */
+async function revealAndClickNestedTarget(ctx: Ctx): Promise<void> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (await findExists(ctx, ["--text", "Nested target"])) {
+      await clickText(ctx, "^Nested target$");
+      return;
+    }
+    const items = await findNodes(ctx, ["--text-regex", "^Nested item [0-9]+$"]);
+    assert(items.length > 0, "horizontal nested list shows no visible items");
+    const first = items[0];
+    assert(first, "horizontal nested list shows no visible items");
+    await swipeWithin(ctx, first, "left");
+  }
+  if (await findExists(ctx, ["--text", "Nested target"])) {
+    await clickText(ctx, "^Nested target$");
+    return;
+  }
+  fail("horizontal scroll did not reach 'Nested target'");
+}
+
+/** Poll until the covering sheet is present and the covered button is gone from the tree. */
+async function waitCoveringSheet(ctx: Ctx, timeoutMs: number): Promise<WindowsInfo> {
+  const deadline = Date.now() + timeoutMs;
+  let windows: WindowsInfo = { activeId: -1, windows: [] };
+  for (;;) {
+    windows = await ctx.axJson<WindowsInfo>(["inspect", "--windows", "--json"], { timeoutMs: 8000 });
+    const titled = windows.windows.some(
+      (window) => window.pkg === BRIDGE_PKG && window.title.includes("Fixture sheet"),
+    );
+    const coverInTree = await findExists(ctx, ["--text", "Covering fixture sheet"]);
+    const coveredHidden = !(await findExists(ctx, ["--text", "Covered action"]));
+    if ((titled || coverInTree) && coveredHidden) return windows;
+    if (Date.now() >= deadline) break;
+    await sleep(200);
+  }
+  fail(`covering sheet was not detected within ${timeoutMs}ms; ${describeWindows(windows)}`);
+}
+
+/** Click the center of a node's reported bounds, exercising hit-testing. */
+async function clickNodeCenter(ctx: Ctx, node: UiNode): Promise<void> {
+  const bounds = node.bounds;
+  assert(bounds, `node ${JSON.stringify(node.text || node.desc)} has no bounds`);
+  const x = Math.round((bounds[0] + bounds[2]) / 2);
+  const y = Math.round((bounds[1] + bounds[3]) / 2);
+  await ctx.ax(["act", "click", "--at", `${x},${y}`, "--json"], { timeoutMs: 8000 });
 }
 
 // --- tasks ----------------------------------------------------------------
@@ -688,6 +901,102 @@ const TASKS: Task[] = [
       assert(
         await findExists(ctx, ["--text", "Open accessibility settings"]),
         "the waited-for label is no longer on screen",
+      );
+    },
+  },
+  {
+    id: "nested-scroll",
+    title: "Scroll a nested fixture in both axes and click its marker",
+    async run(ctx) {
+      await launchBridge(ctx, false);
+      await ensureFixtures(ctx);
+      await revealFixture(ctx, "Nested result: idle");
+      await revealNestedRow(ctx);
+      await revealAndClickNestedTarget(ctx);
+    },
+    async verify(ctx) {
+      assert(
+        await findExists(ctx, ["--text", "Nested result: clicked"]),
+        "nested marker click was not recorded",
+      );
+    },
+  },
+  {
+    id: "zero-size-click",
+    title: "Ignore a 1x1 clickable trap and click the real target",
+    async run(ctx) {
+      await launchBridge(ctx, false);
+      await ensureFixtures(ctx);
+      await revealFixture(ctx, "Zero result: idle");
+      const targets = await findNodes(ctx, ["--text", "Zero-size real target"]);
+      assert(targets.length > 0, "'Zero-size real target' is not visible");
+      const target = targets[0];
+      assert(target, "'Zero-size real target' is not visible");
+      await clickNodeCenter(ctx, target);
+    },
+    async verify(ctx) {
+      assert(
+        await findExists(ctx, ["--text", "Zero result: real clicked"]),
+        "the real zero-size fixture target did not record a click",
+      );
+      assert(
+        await findExists(ctx, ["--text", "Zero trap: idle"]),
+        "the 1x1 trap was clicked instead of the real target",
+      );
+    },
+  },
+  {
+    id: "overlay-sheet",
+    title: "Detect a covering sheet, use its control, then the covered button",
+    async run(ctx) {
+      await launchBridge(ctx, false);
+      await ensureFixtures(ctx);
+      await revealFixture(ctx, "Covered action");
+      // The overlay fixture is last in the page; settle at the bottom.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (!(await pageScroll(ctx, "down"))) break;
+      }
+      assert(await findExists(ctx, ["--text", "Covered action"]), "'Covered action' left the viewport at the page bottom");
+      await clickText(ctx, "^Open covering sheet$");
+      await waitCoveringSheet(ctx, 5000);
+      await clickText(ctx, "^Sheet control$");
+      assert(
+        await waitFound(ctx, ["--text", "Overlay result: sheet handled"], 5000),
+        "the sheet control did not record its click",
+      );
+      assert(
+        await waitFound(ctx, ["--text", "Covered action"], 5000),
+        "the covered button did not return after dismissing the sheet",
+      );
+      await clickText(ctx, "^Covered action$");
+    },
+    async verify(ctx) {
+      assert(
+        await findExists(ctx, ["--text", "Overlay result: covered clicked"]),
+        "the covered button did not record its click after the sheet was dismissed",
+      );
+    },
+  },
+  {
+    id: "dialog-guard",
+    title: "Dismiss a guard dialog and finish the scenario",
+    async run(ctx) {
+      await launchBridge(ctx, false);
+      await ensureFixtures(ctx);
+      await revealFixture(ctx, "Guard continue");
+      await clickText(ctx, "^Guard trigger$");
+      assert(await waitFound(ctx, ["--text", "Fixture guard"], 5000), "guard dialog did not appear");
+      await clickText(ctx, "^Got it$");
+      assert(
+        await waitFound(ctx, ["--text", "Guard result: cleared"], 5000),
+        "dismissing the guard dialog did not record a cleared result",
+      );
+      await clickText(ctx, "^Guard continue$");
+    },
+    async verify(ctx) {
+      assert(
+        await findExists(ctx, ["--text", "Guard result: done"]),
+        "the guard scenario did not finish after dismissing the dialog",
       );
     },
   },

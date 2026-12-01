@@ -2,10 +2,13 @@ package dev.axui.bridge;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -16,10 +19,15 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -48,6 +56,14 @@ public final class MainActivity extends Activity {
     private TextView overlayView;
     private TextView lockView;
     private TextView tokenView;
+    private LinearLayout fixtures;
+    private TextView nestedResult;
+    private TextView trapResult;
+    private TextView zeroResult;
+    private TextView overlayResult;
+    private TextView guardResult;
+    private Dialog sheet;
+    private AlertDialog guard;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,20 +91,44 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resetFixtures();
         updateStatus();
         handler.removeCallbacks(refresh);
         handler.postDelayed(refresh, 1000L);
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        resetFixtures();
+    }
+
+    @Override
     protected void onPause() {
         handler.removeCallbacks(refresh);
+        if (sheet != null) {
+            sheet.dismiss();
+            sheet = null;
+        }
+        if (guard != null) {
+            guard.dismiss();
+            guard = null;
+        }
         super.onPause();
     }
 
     @Override
     protected void onDestroy() {
         handler.removeCallbacks(refresh);
+        if (sheet != null) {
+            sheet.dismiss();
+            sheet = null;
+        }
+        if (guard != null) {
+            guard.dismiss();
+            guard = null;
+        }
         super.onDestroy();
     }
 
@@ -234,7 +274,280 @@ public final class MainActivity extends Activity {
         setup.setLineSpacing(dp(4), 1f);
         add(setup, 24);
 
+        addTestFixtures();
+
         setContentView(scroll);
+    }
+
+    /**
+     * Deterministic, dependency-free targets for the device benchmark. The
+     * "Test fixtures" header and toggle are always visible at the bottom of the
+     * page; only the controls start collapsed, so normal use is unchanged.
+     * Results reset in onResume/onNewIntent so bench launches are repeatable.
+     */
+    private void addTestFixtures() {
+        TextView section = new TextView(this);
+        section.setText("Test fixtures");
+        section.setTextSize(15f);
+        section.setTextColor(MUTED);
+        add(section, 28);
+
+        final Button toggle = new Button(this);
+        toggle.setAllCaps(false);
+        toggle.setText("Show test fixtures");
+        add(toggle, 4);
+
+        fixtures = new LinearLayout(this);
+        fixtures.setOrientation(LinearLayout.VERTICAL);
+        fixtures.setVisibility(View.GONE);
+        root.addView(fixtures, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        toggle.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                boolean show = fixtures.getVisibility() != View.VISIBLE;
+                fixtures.setVisibility(show ? View.VISIBLE : View.GONE);
+                toggle.setText(show ? "Hide test fixtures" : "Show test fixtures");
+            }
+        });
+
+        addFixtureLabel("Fixture nested area");
+        ScrollView nested = new ScrollView(this);
+        nested.setBackgroundColor(Color.rgb(238, 238, 238));
+        nested.setPadding(dp(8), dp(8), dp(8), dp(8));
+        LinearLayout nestedContent = new LinearLayout(this);
+        nestedContent.setOrientation(LinearLayout.VERTICAL);
+        for (int row = 1; row <= 6; row++) {
+            TextView label = new TextView(this);
+            label.setText("Nested row " + row);
+            label.setTextSize(14f);
+            label.setPadding(dp(4), dp(14), dp(4), dp(14));
+            nestedContent.addView(label);
+        }
+        HorizontalScrollView horizontal = new HorizontalScrollView(this);
+        LinearLayout items = new LinearLayout(this);
+        items.setOrientation(LinearLayout.HORIZONTAL);
+        for (int item = 1; item <= 10; item++) {
+            Button button = new Button(this);
+            button.setAllCaps(false);
+            button.setText("Nested item " + item);
+            items.addView(button);
+        }
+        Button nestedTarget = new Button(this);
+        nestedTarget.setAllCaps(false);
+        nestedTarget.setText("Nested target");
+        nestedTarget.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                nestedResult.setText("Nested result: clicked");
+            }
+        });
+        items.addView(nestedTarget);
+        horizontal.addView(items, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        nestedContent.addView(horizontal, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        nested.addView(nestedContent, new ScrollView.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams nestedParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(168));
+        nestedParams.topMargin = dp(6);
+        fixtures.addView(nested, nestedParams);
+        nestedResult = addFixtureLabel("Nested result: idle");
+
+        addFixtureLabel("Zero-size hit area");
+        LinearLayout zeroRow = new LinearLayout(this);
+        zeroRow.setOrientation(LinearLayout.HORIZONTAL);
+        zeroRow.setGravity(Gravity.CENTER_VERTICAL);
+        View trap = new View(this);
+        trap.setContentDescription("fixture-trap-zero");
+        trap.setClickable(true);
+        trap.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                trapResult.setText("Zero trap: fired");
+            }
+        });
+        zeroRow.addView(trap, new LinearLayout.LayoutParams(1, 1));
+        Button zeroTarget = new Button(this);
+        zeroTarget.setAllCaps(false);
+        zeroTarget.setText("Zero-size real target");
+        zeroTarget.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                zeroResult.setText("Zero result: real clicked");
+            }
+        });
+        zeroRow.addView(zeroTarget);
+        addFixtureView(zeroRow, 6);
+        trapResult = addFixtureLabel("Zero trap: idle");
+        zeroResult = addFixtureLabel("Zero result: idle");
+
+        addFixtureLabel("Dialog guard area");
+        Button guardTrigger = new Button(this);
+        guardTrigger.setAllCaps(false);
+        guardTrigger.setText("Guard trigger");
+        guardTrigger.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                showGuardDialog();
+            }
+        });
+        addFixtureView(guardTrigger, 6);
+        guardResult = addFixtureLabel("Guard result: idle");
+        Button guardContinue = new Button(this);
+        guardContinue.setAllCaps(false);
+        guardContinue.setText("Guard continue");
+        guardContinue.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                guardResult.setText("Guard result: done");
+            }
+        });
+        addFixtureView(guardContinue, 6);
+
+        // Keep the overlay fixture last: the bottom-anchored sheet covers the
+        // bottom of the page, demonstrating window layering (not geometry).
+        addFixtureLabel("Covering sheet area");
+        Button openSheet = new Button(this);
+        openSheet.setAllCaps(false);
+        openSheet.setText("Open covering sheet");
+        openSheet.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                showCoveringSheet();
+            }
+        });
+        addFixtureView(openSheet, 6);
+        overlayResult = addFixtureLabel("Overlay result: idle");
+        Button covered = new Button(this);
+        covered.setAllCaps(false);
+        covered.setText("Covered action");
+        covered.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                overlayResult.setText("Overlay result: covered clicked");
+            }
+        });
+        addFixtureView(covered, 6);
+    }
+
+    private TextView addFixtureLabel(String text) {
+        TextView label = new TextView(this);
+        label.setText(text);
+        label.setTextSize(15f);
+        label.setTextColor(Color.BLACK);
+        addFixtureView(label, 10);
+        return label;
+    }
+
+    private void addFixtureView(View view, int topMarginDp) {
+        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        params.topMargin = dp(topMarginDp);
+        fixtures.addView(view, params);
+    }
+
+    /**
+     * Bench launches reuse this singleTop activity, so result labels must return
+     * to a known state; onResume/onNewIntent call this before any fixture task.
+     */
+    private void resetFixtures() {
+        if (nestedResult != null) {
+            nestedResult.setText("Nested result: idle");
+        }
+        if (trapResult != null) {
+            trapResult.setText("Zero trap: idle");
+        }
+        if (zeroResult != null) {
+            zeroResult.setText("Zero result: idle");
+        }
+        if (overlayResult != null) {
+            overlayResult.setText("Overlay result: idle");
+        }
+        if (guardResult != null) {
+            guardResult.setText("Guard result: idle");
+        }
+        if (sheet != null) {
+            sheet.dismiss();
+            sheet = null;
+        }
+        if (guard != null) {
+            guard.dismiss();
+            guard = null;
+        }
+    }
+
+    /** Bottom-anchored sheet; it proves window layering, not exact geometry. */
+    private void showCoveringSheet() {
+        if (sheet != null) {
+            return;
+        }
+        final Dialog dialog = new Dialog(this);
+        dialog.setTitle("Fixture sheet");
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(24), dp(16), dp(24), dp(24));
+        content.setBackgroundColor(Color.WHITE);
+        TextView note = new TextView(this);
+        note.setText("Covering fixture sheet");
+        note.setTextSize(16f);
+        note.setTextColor(Color.BLACK);
+        content.addView(note);
+        Button control = new Button(this);
+        control.setAllCaps(false);
+        control.setText("Sheet control");
+        control.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                overlayResult.setText("Overlay result: sheet handled");
+                dialog.dismiss();
+            }
+        });
+        content.addView(control);
+        dialog.setContentView(content);
+        Window window = dialog.getWindow();
+        if (window != null) {
+            window.setGravity(Gravity.BOTTOM);
+            window.setTitle("Fixture sheet");
+            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+        }
+        sheet = dialog;
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface ignored) {
+                sheet = null;
+            }
+        });
+        dialog.show();
+        if (window != null) {
+            window.setLayout(WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.WRAP_CONTENT);
+        }
+    }
+
+    /** Guard dialog that must be dismissed before the scenario can finish. */
+    private void showGuardDialog() {
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Fixture guard")
+                .setMessage("Dismiss this guard dialog to continue.")
+                .setCancelable(false)
+                .setPositiveButton("Got it", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface ignored, int which) {
+                        guardResult.setText("Guard result: cleared");
+                    }
+                })
+                .create();
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface ignored) {
+                guard = null;
+            }
+        });
+        guard = dialog;
+        dialog.show();
     }
 
     private void updateStatus() {
