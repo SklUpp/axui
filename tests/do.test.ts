@@ -1,0 +1,252 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
+
+const CLI = join(import.meta.dir, "..", "src", "cli.ts");
+const BASE_ENV = process.env as Record<string, string | undefined>;
+
+interface CliResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+function envFor(bridge: FakeBridge): Record<string, string | undefined> {
+  return {
+    ...BASE_ENV,
+    AX_URL: bridge.url,
+    AX_TOKEN: bridge.token,
+    AX_CONFIG_DIR: mkdtempSync(join(tmpdir(), "axui-do-")),
+  };
+}
+
+function obj(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected an object");
+  return value as Record<string, unknown>;
+}
+
+function list(value: unknown): unknown[] {
+  if (!Array.isArray(value)) throw new Error("expected an array");
+  return value;
+}
+
+async function runCli(args: string[], env: Record<string, string | undefined>): Promise<CliResult> {
+  const proc = Bun.spawn([process.execPath, CLI, ...args], {
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { code, stdout, stderr };
+}
+
+const bridges: FakeBridge[] = [];
+
+async function bridge(opts: { emptyHash?: boolean } = {}): Promise<FakeBridge> {
+  const fake = startFakeBridge(opts);
+  bridges.push(fake);
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    try {
+      const res = await fetch(fake.url + "/health", { headers: { "x-ax-token": fake.token } });
+      if (res.ok) return fake;
+    } catch {
+      // not bound yet
+    }
+    if (Date.now() >= deadline) throw new Error(`fake bridge at ${fake.url} did not start`);
+    // Real loopback socket readiness cannot be driven by fake timers.
+    await Bun.sleep(10);
+  }
+}
+
+afterEach(() => {
+  for (const fake of bridges.splice(0)) fake.stop();
+});
+
+describe("ax do", () => {
+  test("open, type, and click a goal string with Russian aliases", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["do", "open com.example.app; введи bob в username; нажми Login", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(list(doc.steps)).toHaveLength(3);
+    for (const step of list(doc.steps).map(obj)) expect(step.verified).toBe(true);
+    expect(fake.state.screen).toBe("welcome");
+    expect(fake.state.fields.username).toBe("bob");
+  });
+
+  test("resolves app labels and rejects ambiguous labels", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const opened = await runCli(["do", "open Settings", "--json"], env);
+    expect(opened.code).toBe(0);
+    expect(fake.state.pkg).toBe("com.android.settings");
+
+    const ambiguous = await runCli(["do", "open e", "--json"], env);
+    expect(ambiguous.code).toBe(2);
+    expect(`${ambiguous.stdout}${ambiguous.stderr}`).toContain("ambiguous");
+  });
+
+  test("scrolls to find a target that is initially absent", async () => {
+    const fake = await bridge();
+    const result = await runCli(["do", "click Hidden action", "--json", "--max-scroll", "3"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const steps = list(doc.steps).map(obj);
+    expect(steps[0]?.verified).toBe(true);
+    expect(list(steps[0]?.warnings).join(" ")).toContain("scrolled");
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("dry-run plans without mutating and reports the flow", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["do", "open com.example.app; click Login", "--dry-run", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    const steps = list(doc.steps).map(obj);
+    expect(steps).toHaveLength(2);
+    expect(steps[0]?.verified).toBe(true);
+    expect(fake.state.screen).toBe("login");
+    expect(fake.state.lastAction).toBeNull();
+    const flow = obj(doc.flow);
+    expect(list(flow.steps).length).toBeGreaterThan(0);
+  });
+
+  test("keeps the audit flow only with --keep", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["do", "open com.example.app", "--dry-run", "--keep", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const kept = String(doc.flowPath ?? "");
+    expect(kept).not.toBe("");
+    expect(existsSync(kept)).toBe(true);
+    rmSync(dirname(kept), { recursive: true, force: true });
+  });
+
+  test("max-actions and max-scroll limits fail with a clear message", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const limited = await runCli(["do", "open com.example.app; click Login", "--max-actions", "1", "--json"], env);
+    expect(limited.code).toBe(1);
+    expect(limited.stdout).toContain("max-actions");
+
+    const notFound = await runCli(
+      ["do", "click definitely-absent", "--max-scroll", "0", "--json"],
+      env,
+    );
+    expect(notFound.code).toBe(1);
+    expect(notFound.stdout).toContain("not found");
+  });
+
+  test("wait polls for the timeout without scrolling", async () => {
+    const fake = await bridge();
+    const started = Date.now();
+    const result = await runCli(
+      ["do", "wait Hidden action", "--timeout", "500", "--json"],
+      envFor(fake),
+    );
+    const elapsed = Date.now() - started;
+    expect(result.code).toBe(4);
+    expect(result.stdout).toContain("timeout");
+    expect(elapsed).toBeGreaterThanOrEqual(450);
+    expect(fake.state.swipes).toBe(0);
+  });
+
+  test("retries a unique alternate selector after a no-op click", async () => {
+    const fake = await bridge();
+    fake.state.clickFailures = 1;
+    const result = await runCli(
+      ["do", "open com.example.app; введи bob в username; click Login", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const steps = list(doc.steps).map(obj);
+    const click = steps[steps.length - 1];
+    expect(click?.selector).toEqual([{ cls: "android.widget.Button", text: "Login" }]);
+    expect(String(list(click?.warnings).join(" "))).toContain("attempt 1 did not change");
+  });
+
+  test("does not retry a duplicate primary when no unique alternate exists", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    fake.state.clickFailures = 1;
+    const result = await runCli(["do", "click Ghost", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    const clickSteps = list(obj(doc.flow).steps).map(obj).filter((step) => step.click !== undefined);
+    expect(clickSteps).toHaveLength(1);
+    const selectors = clickSteps.map((step) => JSON.stringify(obj(step.click).sel));
+    expect(new Set(selectors).size).toBe(selectors.length);
+  });
+
+  test("empty hash snapshots detect text and checked mutations", async () => {
+    const fake = await bridge({ emptyHash: true });
+    fake.state.screen = "row";
+    const result = await runCli(["do", "click Rename; click Feature", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    for (const step of list(doc.steps).map(obj)) expect(step.verified).toBe(true);
+    expect(fake.state.renamed).toBe(true);
+    expect(fake.state.featureOn).toBe(true);
+  });
+
+  test("type without text is a usage error", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    for (const goal of ["type into username", "type hello", "type hello into", "введи привет"]) {
+      const result = await runCli(["do", goal], env);
+      expect(result.code).toBe(2);
+      expect(`${result.stdout}${result.stderr}`).toContain("type needs");
+    }
+  });
+
+  test("quoted targets keep semicolons and quoted text keeps 'into'", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    fake.state.screen = "dupes";
+    const clicked = await runCli(["do", 'click "Save; draft"', "--json"], env);
+    expect(clicked.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+
+    fake.state.screen = "login";
+    const typed = await runCli(
+      ["do", 'open com.example.app; type "a into b" into username; click Login', "--json"],
+      env,
+    );
+    expect(typed.code).toBe(0);
+    expect(fake.state.fields.username).toBe("a into b");
+  });
+
+  test("falls back to sid and target-presence checks when the tree hash is empty", async () => {
+    const fake = await bridge({ emptyHash: true });
+    const result = await runCli(["do", "click Hidden action", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("unsupported goal segments are usage errors", async () => {
+    const fake = await bridge();
+    const result = await runCli(["do", "teleport home"], envFor(fake));
+    expect(result.code).toBe(2);
+    expect(`${result.stdout}${result.stderr}`).toContain("unsupported goal segment");
+  });
+});

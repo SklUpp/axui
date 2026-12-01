@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -252,9 +252,11 @@ describe("ax mcp server", () => {
     const tools = await request(3, "tools/list");
     const toolDefs = list(obj(tools.result).tools).map(obj);
     const names = toolDefs.map((tool) => String(tool.name));
-    expect(names).toHaveLength(15);
+    expect(names).toHaveLength(17);
     for (const name of [
       "ax_screen",
+      "ax_analyze",
+      "ax_do",
       "ax_tree",
       "ax_find",
       "ax_click",
@@ -298,6 +300,62 @@ describe("ax mcp server", () => {
     const nodes = list(screen.nodes).map(obj);
     expect(nodes.length).toBeGreaterThan(0);
     expect(nodes.some((node) => node.key === "0.3" && node.label === "Login")).toBe(true);
+
+    const analyzeResult = await callToolResult(60, "ax_analyze", { query: "Login" });
+    const analysis = obj(analyzeResult.structuredContent);
+    expect(analysis.mode).toBe("analyze");
+    expect(list(analysis.matches).length).toBeGreaterThan(0);
+    expect(obj(list(analysis.matches)[0]).recommendedKind).toBe("text");
+
+    const dryOut = await callToolResult(61, "ax_do", {
+      steps: [
+        { action: "open", app: PKG },
+        { action: "click", target: "Login" },
+      ],
+      dryRun: true,
+    });
+    const dry = obj(dryOut.structuredContent);
+    expect(dry.ok).toBe(true);
+    expect(list(dry.steps)).toHaveLength(2);
+    expect(typeof obj(list(dryOut.content)[0]).text).toBe("string");
+    expect(obj(list(dryOut.content)[0]).text).not.toStartWith("{");
+
+    const ranOut = await callToolResult(62, "ax_do", {
+      steps: [
+        { action: "open", app: PKG },
+        { action: "type", target: "username", text: "bob" },
+        { action: "click", target: "Login" },
+      ],
+      timeoutMs: 30000,
+    });
+    const ran = obj(ranOut.structuredContent);
+    expect(ran.ok).toBe(true);
+    expect(list(ran.steps)).toHaveLength(3);
+    for (const step of list(ran.steps).map(obj)) expect(step.verified).toBe(true);
+    await callToolResult(66, "ax_launch", { app: PKG });
+    fake.state.fields = { username: "", password: "" };
+
+    const planBad = await toolError(63, "ax_do", { steps: [{ action: "explode" }] });
+    expect(planBad.code).toBe("bad_request");
+    const focusedDry = await callToolResult(67, "ax_do", { steps: [{ action: "type", text: "hello" }], dryRun: true });
+    expect(obj(focusedDry.structuredContent).ok).toBe(true);
+    const kept = await callToolResult(68, "ax_do", {
+      steps: [{ action: "open", app: PKG }],
+      dryRun: true,
+      keep: true,
+    });
+    const keptPath = String(obj(kept.structuredContent).flowPath ?? "");
+    expect(keptPath).not.toBe("");
+    expect(existsSync(keptPath)).toBe(true);
+    expect(obj(list(obj(kept.structuredContent).steps)[0]).verified).toBe(true);
+    expect(String(obj(list(kept.content)[0]).text)).toContain(keptPath);
+    rmSync(dirname(keptPath), { recursive: true, force: true });
+    const doFailed = await toolError(69, "ax_do", { goal: "click absent", maxScroll: 0, timeoutMs: 2000 });
+    expect(doFailed.code).toBe("not_found");
+    const doBoth = await toolError(64, "ax_do", { goal: "click Login", steps: [{ action: "click", target: "Login" }] });
+    expect(doBoth.code).toBe("bad_request");
+    const analyzeBad = await toolError(65, "ax_analyze", { query: "  " });
+    expect(analyzeBad.code).toBe("bad_request");
 
     const findResult = await callToolResult(5, "ax_find", { text: "Sign in" });
     const found = list(JSON.parse(String(obj(list(findResult.content)[0]).text))).map(obj);

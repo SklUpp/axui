@@ -35,6 +35,8 @@ version: "0.1.0"}`, and `instructions`. `notifications/initialized` is silent an
 
 | Tool            | Purpose                                              | Hints                                  | Key arguments |
 | --------------- | ---------------------------------------------------- | -------------------------------------- | ------------- |
+| `ax_analyze`    | Search the whole nested tree by word; selector advice | read-only, idempotent                  | `query`, `depth`, `all` |
+| `ax_do`         | Deterministic executor: open/click/type/wait/swipe    | destructive, not idempotent            | `steps` \| `goal`, `dryRun`, `maxScroll`, `timeoutMs`, `keep` |
 | `ax_screen`     | Compact keyed map of interactive nodes               | read-only, idempotent                  | `all`, `max` |
 | `ax_tree`       | Full accessibility tree, or flat brief nodes         | read-only, idempotent                  | `depth`, `all`, `brief` |
 | `ax_find`       | Find nodes by selector                               | read-only, idempotent                  | `text`/`desc`/`id`/`cls`, `all`, `brief` |
@@ -97,7 +99,8 @@ Success sets `isError: false` and returns:
 ```
 
 `content[0].text` is JSON for compatibility, except `ax_screenshot` where the image
-content comes first and the JSON text item second. When the payload is an object,
+content comes first and the JSON text item second, and `ax_do` whose text is a human
+summary backed by the structured `{ok, steps, warnings, errors?}` payload. When the payload is an object,
 `structuredContent` mirrors it; array payloads (`ax_find`, `ax_apps`, brief
 `ax_tree`) keep the array in `text` and are wrapped as `{"items": [...]}` in
 `structuredContent` because MCP defines structured content as a JSON object.
@@ -140,14 +143,17 @@ operations (`src/ops.ts` has no signal hook) finish their current device round-t
 before the queue moves on, but their reply is still suppressed. Requests are
 processed one at a time.
 
-## Map-first recipe
+## Preferred recipe
 
-1. `ax_screen` → read `nodes[].key`, `label`, and flags.
-2. `ax_idle` if the screen is still settling (or after navigation).
-3. `ax_act` with `key` (or a selector and `verifyText`/`verifyPkg`); check
-   `verified`.
-4. Re-map after anything that changes the screen; keys are a traversal path, not an
-   identity — the `sid` is the stable one.
+1. `ax_analyze` once, optionally with a `query`, for the full nested map and selector
+   advice.
+2. `ax_do` with a structured `steps` array (preferred) or a `goal` string. It analyzes
+   each segment, scrolls within `maxScroll`, prefers unique selectors, retries one
+   alternate, and verifies every action.
+3. Use `ax_screen`/`ax_act`/`ax_click` only when `ax_do` cannot express the intent.
+
+Keys are a traversal path, not an identity — the `sid` is the stable one. Re-map after
+anything that changes the screen.
 
 Ask before destructive or irreversible steps (payments, deletion, sending
 messages), and keep screenshots out of logs when they may contain secrets. See

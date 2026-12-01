@@ -187,8 +187,15 @@ ax tree --json --brief | jq -e --arg pkg "$PKG" '.pkg == $pkg and (.nodes | leng
   || fail "tree --brief failed"
 ok "wait/brief"
 
+echo "== analyze/do"
+ax analyze --query "Open accessibility settings" --json | jq -e '.matched >= 1' >/dev/null \
+  || fail "analyze failed"
+ax do "open Settings; click Open accessibility settings" --dry-run --json | jq -e '.ok == true and (.steps | length) == 2' >/dev/null \
+  || fail "do dry-run failed"
+ok "analyze/do"
+
 echo "== schema"
-ax schema | jq -e '.commands | length == 30' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 32' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"

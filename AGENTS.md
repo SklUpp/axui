@@ -58,7 +58,41 @@ per-guard cooldown) and `retry` groups, and clicks accept `verifyGone`/`verifyPk
 skeleton from the live screen, then replace the placeholder labels with stable ids.
 Guards are flow-only; `ax run` scripts have no equivalent hook.
 
-## 3. Why blind selector chains fail
+## 3. Analysis-first workflow
+
+Let the program analyze the whole interface and execute deterministic steps before reaching for
+selector flags:
+
+```sh
+ax analyze --query "Login" --json                      # full nested tree search + selector advice
+ax do "open com.example.app; type bob into username; click Login" --json
+ax do "click Hidden item" --max-scroll 5 --json        # scrolls when the target is absent
+ax do "open Settings; click Wi-Fi" --dry-run --json    # print the flow without acting
+```
+
+`ax analyze` dumps the full tree including invisible nodes and reports every matching node (and descendants of a matching container), the ancestor
+path, `id > desc > text > cls+text > boundsInside` candidates checked for uniqueness, and the
+nearest action target. Without `--query` it prints a summary of classes, depths, interactive and
+editable nodes, and duplicate labels.
+
+`ax do` accepts `open`, `click`/`tap`, `long`, `type … into …`, `wait`, `swipe`, and
+`scroll up|down`, separated by `;` or `->` (Russian `открой`, `нажми`, `введи … в …` also work).
+Each segment re-analyzes the full tree, uses the nearest clickable ancestor (or an editable node for
+typing), prefers a selector unique in the current tree, and falls back to `boundsInside` with a
+warning. If a target is absent and a scrollable container exists, it swipes up to `--max-scroll`
+times. Every action is verified (click/long: screen change, with package/target-presence fallback;
+type: exact field text, then masked-length or empty-to-non-empty fallbacks with warnings; swipe:
+hash or package/sid/text/checked change). One unique alternate selector is retried; without one,
+only the primary is attempted.
+
+Autonomy is bounded: `--max-actions 25` (default), `--max-scroll 5`, `--timeout 30000`. It never
+invents click coordinates, never types unless the goal says so, and never presses back/home. It will
+change device settings when the goal explicitly asks. Exit 0 means every segment verified; 1
+unverified/not found; 2 usage/ambiguous/unsupported; 3 bridge unreachable; 4 timeout. The audit flow
+is written under the OS temp dir and removed unless `--keep`.
+
+```
+## 4. Why blind selector chains fail
 
 Selectors are evaluated against the **live** tree. If the foreground app or activity
 changes — a system dialog, a permission prompt, a splash screen — the same text or id
@@ -73,7 +107,7 @@ ax wait --json --text "Sign in" --gone --timeout 5000
 
 A timeout exits 4; with `--json` stdout is `{"found":false,"ms":…}`.
 
-## 4. Output and exit codes
+## 5. Output and exit codes
 
 Human output goes to stderr. `--json`, `--brief`, and `ax schema` write exactly one
 JSON document to stdout; `--flat` writes TSV; `ax watch --json` streams one JSON
@@ -104,7 +138,7 @@ On failure, JSON modes still write exactly one document to stdout —
 `{"ok":false,"code":…,"error":…}` — and keep the usual exit code; the human
 diagnostic goes to stderr.
 
-## 5. Machine-readable catalog
+## 6. Machine-readable catalog
 
 ```sh
 ax schema | jq '.commands[] | {name, usage, mutates, output}'
@@ -113,21 +147,25 @@ ax schema | jq '.commands[] | {name, usage, mutates, output}'
 Use it instead of scraping `ax help`; it lists flags, defaults, and whether a command
 changes device state.
 
-## 6. MCP
+## 7. MCP
 
 `ax mcp` speaks MCP over stdio: JSON-RPC 2.0, one JSON object per line, responses on
 stdout, diagnostics on stderr, EOF exits 0. It reads `AX_URL`/`AX_TOKEN` like the CLI.
 
 1. `initialize` → protocol version, `tools` capability, server name `axui`.
 2. `notifications/initialized` → no response.
-3. `tools/list` → `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`,
-   `ax_key`, `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`.
-4. `tools/call` with `{name, arguments}`; the result content text is JSON. Tool failures
-   set `isError: true` and carry `{ok:false, code, error}`.
+3. `tools/list` → the main tools are `ax_analyze` and `ax_do`; escape hatches include
+   `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`, `ax_key`, `ax_launch`,
+   `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_act`, `ax_windows`, `ax_idle`.
+4. `tools/call` with `{name, arguments}`; the result content text is JSON except `ax_do`, whose
+   text is a human summary and whose `structuredContent` carries `{ok, steps, warnings, errors?}`.
+   Tool failures set `isError: true` and carry `{ok:false, code, error}`.
 
-Start from `ax_screen`, then call `ax_click` with a `key` (or a selector/`xy`).
+Call `ax_analyze` once (optionally with a query), then `ax_do` with a schema-validated
+`steps` array (`open`, `click`/`long`, `type`, `wait`, `swipe`) — or a `goal` string. Use the
+low-level tools only when `ax_do` cannot express the intent.
 
-## 7. Safety
+## 8. Safety
 
 - Do not tap destructive controls (uninstall, factory reset, payment, delete) unless the
   task explicitly requires it.
@@ -137,7 +175,7 @@ Start from `ax_screen`, then call `ax_click` with a `key` (or a selector/`xy`).
   logs and reports unless asked.
 - Don't retry a failed tap blindly: re-map the screen and decide again.
 
-## 8. Verify your work
+## 9. Verify your work
 
 ```sh
 bun test              # unit + fake-bridge integration tests

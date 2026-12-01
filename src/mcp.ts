@@ -24,6 +24,9 @@ import {
   type ClickedResult,
 } from "./ops.ts";
 import { AxSelect } from "./select.ts";
+import { analyzeTree } from "./analyze.ts";
+import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
+import { UsageError } from "./args.ts";
 import { buildScreen, toBriefNode } from "./screen.ts";
 import type {
   ActAction,
@@ -42,11 +45,13 @@ const SERVER_NAME = "axui";
 const SERVER_VERSION = "0.1.0";
 
 const INSTRUCTIONS =
-  "axui drives a real Android device. Start with ax_screen for a compact keyed map of the " +
-  "screen, then act with ax_act (key or selector) and check `verified`. Call ax_idle before " +
-  "acting on a settling screen and after navigation. Every result is JSON: success payloads " +
-  "or {ok:false,code,error} on failure. Actions change real device state; ask the user before " +
-  "destructive or irreversible steps (purchases, deletion, sending messages).";
+  "axui drives a real Android device deterministically. Prefer one ax_analyze call (optional " +
+  "query) to map the full nested screen, then ax_do with a structured steps array (or, on the " +
+  "CLI, a goal string) for open/click/type/wait/swipe. ax_do analyzes by word, scrolls when " +
+  "bounded, prefers unique selectors, retries one alternate, and verifies every action. Use the " +
+  "low-level tools (ax_tree, ax_find, ax_click, ax_type, ax_act, ...) only when ax_do cannot " +
+  "express the intent. Actions change real device state; ask the user before destructive or " +
+  "irreversible steps (purchases, deletion, sending messages).";
 
 const KEY_NAMES: KeyName[] = [
   "back",
@@ -281,6 +286,138 @@ const WINDOWS_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+const NODE_REF_SCHEMA = objectSchema(
+  { key: STRING, cls: STRING, label: STRING, bounds: BOUNDS_SCHEMA },
+  ["key", "cls", "label", "bounds"],
+);
+
+const SELECTOR_SCHEMA = { type: "array", items: { type: "object" } } as const;
+
+const CANDIDATE_SCHEMA = objectSchema(
+  {
+    kind: STRING,
+    sel: SELECTOR_SCHEMA,
+    unique: BOOLEAN,
+    count: INTEGER,
+  },
+  ["kind", "sel", "unique", "count"],
+);
+
+const MATCH_SCHEMA = objectSchema(
+  {
+    key: STRING,
+    sid: STRING,
+    cls: STRING,
+    id: STRING,
+    text: STRING,
+    desc: STRING,
+    label: STRING,
+    bounds: BOUNDS_SCHEMA,
+    flags: objectSchema(
+      {
+        clickable: BOOLEAN,
+        longClickable: BOOLEAN,
+        editable: BOOLEAN,
+        scrollable: BOOLEAN,
+        checked: BOOLEAN,
+        enabled: BOOLEAN,
+      },
+      ["clickable", "longClickable", "editable", "scrollable", "checked", "enabled"],
+    ),
+    matchedBy: STRING,
+    ancestors: { type: "array", items: NODE_REF_SCHEMA },
+    candidates: { type: "array", items: CANDIDATE_SCHEMA },
+    recommended: { anyOf: [SELECTOR_SCHEMA, { type: "null" }] },
+    recommendedKind: { anyOf: [STRING, { type: "null" }] },
+    actionHint: STRING,
+    targetKey: STRING,
+    warnings: { type: "array", items: STRING },
+  },
+  [
+    "key",
+    "sid",
+    "cls",
+    "id",
+    "text",
+    "desc",
+    "label",
+    "bounds",
+    "flags",
+    "matchedBy",
+    "ancestors",
+    "candidates",
+    "recommended",
+    "recommendedKind",
+    "actionHint",
+    "targetKey",
+    "warnings",
+  ],
+);
+
+const ANALYZE_SCHEMA = objectSchema(
+  {
+    mode: STRING,
+    query: { anyOf: [STRING, { type: "null" }] },
+    pkg: STRING,
+    activity: STRING,
+    hash: STRING,
+    screen: objectSchema({ width: INTEGER, height: INTEGER }, ["width", "height"]),
+    rotation: INTEGER,
+    nodes: INTEGER,
+    interactive: INTEGER,
+    editable: INTEGER,
+    matched: INTEGER,
+    matches: { type: "array", items: MATCH_SCHEMA },
+    interactiveNodes: { type: "array", items: NODE_REF_SCHEMA },
+    editableNodes: { type: "array", items: NODE_REF_SCHEMA },
+    counts: objectSchema(
+      {
+        byDepth: {
+          type: "array",
+          items: objectSchema({ depth: INTEGER, count: INTEGER }, ["depth", "count"]),
+        },
+        byClass: {
+          type: "array",
+          items: objectSchema({ cls: STRING, count: INTEGER }, ["cls", "count"]),
+        },
+      },
+      ["byDepth", "byClass"],
+    ),
+    duplicates: {
+      type: "array",
+      items: objectSchema(
+        { label: STRING, count: INTEGER, keys: { type: "array", items: STRING } },
+        ["label", "count", "keys"],
+      ),
+    },
+  },
+  ["mode", "query", "pkg", "matched", "matches", "counts", "duplicates"],
+);
+
+const DO_STEP_SCHEMA = objectSchema(
+  {
+    action: STRING,
+    target: STRING,
+    ok: BOOLEAN,
+    ms: INTEGER,
+    verified: BOOLEAN,
+    selector: SELECTOR_SCHEMA,
+    warnings: { type: "array", items: STRING },
+  },
+  ["action", "ok", "ms", "verified"],
+);
+
+const DO_SCHEMA = objectSchema(
+  {
+    ok: BOOLEAN,
+    steps: { type: "array", items: DO_STEP_SCHEMA },
+    warnings: { type: "array", items: STRING },
+    errors: { type: "array", items: STRING },
+    flowPath: STRING,
+  },
+  ["ok", "steps", "warnings"],
+);
+
 const TOOLS: ToolDef[] = [
   {
     name: "ax_screen",
@@ -349,6 +486,46 @@ const TOOLS: ToolDef[] = [
       additionalProperties: true,
     },
     annotations: annotations(true, false, true, true),
+  },
+  {
+    name: "ax_analyze",
+    title: "Analyze whole screen",
+    description:
+      "Search every node (including nested rows) for a word and report matches, ancestor hits, " +
+      "selector candidates with uniqueness, and the recommended action target.",
+    inputSchema: objectSchema({ query: STRING, depth: INTEGER, all: BOOLEAN }),
+    outputSchema: ANALYZE_SCHEMA,
+    annotations: annotations(true, false, true, true),
+  },
+  {
+    name: "ax_do",
+    title: "Deterministic executor",
+    description:
+      "Preferred action tool. Accepts a structured steps array (or a goal string on the CLI): " +
+      "open/click/long/type/wait/swipe. It analyzes the full tree, scrolls within bounds, prefers " +
+      "unique selectors, retries one alternate, verifies each action, and returns structured " +
+      "warnings. Use dryRun=true to plan without acting.",
+    inputSchema: objectSchema(
+      {
+        goal: STRING,
+        steps: {
+          type: "array",
+          items: objectSchema({
+            action: { type: "string", enum: ["open", "click", "long", "type", "wait", "swipe"] },
+            app: STRING,
+            target: STRING,
+            text: STRING,
+            direction: { type: "string", enum: ["up", "down", "left", "right"] },
+          }),
+        },
+        dryRun: BOOLEAN,
+        maxScroll: INTEGER,
+        maxActions: INTEGER,
+        timeoutMs: INTEGER,
+        keep: BOOLEAN,
+      }),
+    outputSchema: DO_SCHEMA,
+    annotations: annotations(false, true, false, true),
   },
   {
     name: "ax_click",
@@ -622,6 +799,63 @@ async function callTool(
   signal?: AbortSignal,
 ): Promise<ToolOutcome> {
   switch (name) {
+    case "ax_analyze": {
+      const query = strArg(args, "query");
+      if (query !== undefined && query.trim() === "") {
+        throw new OpError("bad_request", "query must not be empty");
+      }
+      const tree = await dumpTree(client, {
+        depth: boundedArg(args, "depth", MAX_DEPTH),
+        visibleOnly: false,
+      });
+      return outcome(analyzeTree(tree, { query }));
+    }
+    case "ax_do": {
+      const goal = strArg(args, "goal");
+      const steps = args.steps;
+      if (goal === undefined && steps === undefined) {
+        throw new OpError("bad_request", "ax_do needs goal or steps");
+      }
+      if (goal !== undefined && steps !== undefined) {
+        throw new OpError("bad_request", "use either goal or steps, not both");
+      }
+      if (goal !== undefined && goal.trim() === "") {
+        throw new OpError("bad_request", "goal must not be empty");
+      }
+      let result: DoResult;
+      try {
+        result = await runDo(client, {
+          ...(goal === undefined ? {} : { goal }),
+          ...(steps === undefined ? {} : { steps }),
+          dryRun: boolArg(args, "dryRun") === true,
+          maxScroll: intArg(args, "maxScroll"),
+          maxActions: intArg(args, "maxActions"),
+          timeoutMs: timeoutArg(args, "timeoutMs"),
+          keep: boolArg(args, "keep") === true,
+        });
+      } catch (err) {
+        if (err instanceof UsageError) throw new OpError("bad_request", err.message);
+        throw err;
+      }
+      if (!result.ok) {
+        const message = (result.errors ?? []).join("; ") || summarizeDo(result);
+        const code = result.exitCode === 4
+          ? "timeout"
+          : result.exitCode === 2
+            ? "bad_request"
+            : result.exitCode === 3
+              ? "unreachable"
+              : result.exitCode === 5
+                ? "assertion"
+                : "not_found";
+        throw new OpError(code, message);
+      }
+      const value = {
+        ...doPublic(result),
+        ...(result.kept ? { flowPath: result.tempPath } : {}),
+      };
+      return { value, content: [{ type: "text", text: summarizeDo(result) }] };
+    }
     case "ax_screen": {
       const tree = await dumpTree(client);
       return outcome(buildScreen(tree, { all: boolArg(args, "all"), max: boundedArg(args, "max", MAX_NODES) }));

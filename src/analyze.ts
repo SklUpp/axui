@@ -1,0 +1,500 @@
+// Whole-screen analysis and flow generation for agents.
+// `ax analyze` reports every node that matches a word (and descendants of a
+// matching container) with selector candidates checked by the real matcher.
+// `ax do` consumes the same resolver for deterministic execution.
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { BridgeClient } from "./client.ts";
+import { dumpTree } from "./ops.ts";
+import { AxSelect } from "./select.ts";
+import type { Bounds, Condition, Flow, Selector, TreeInfo, UiNode } from "./types.ts";
+
+export type PlanAction = "click" | "type" | "long" | "scroll" | "none";
+export type CandidateKind = "id" | "desc" | "text" | "clsText" | "boundsInside";
+
+export interface AnalyzeOptions {
+  query?: string;
+  depth?: number;
+  all?: boolean;
+}
+
+export interface SelectorCandidate {
+  kind: CandidateKind;
+  sel: Selector;
+  unique: boolean;
+  count: number;
+}
+
+export interface NodeRef {
+  key: string;
+  cls: string;
+  label: string;
+  bounds: Bounds;
+}
+
+export interface NodeFlags {
+  clickable: boolean;
+  longClickable: boolean;
+  editable: boolean;
+  scrollable: boolean;
+  checked: boolean;
+  enabled: boolean;
+}
+
+export interface MatchInfo {
+  key: string;
+  sid: string;
+  cls: string;
+  id: string;
+  text: string;
+  desc: string;
+  label: string;
+  bounds: Bounds;
+  flags: NodeFlags;
+  matchedBy: "self" | "ancestor";
+  ancestors: NodeRef[];
+  candidates: SelectorCandidate[];
+  recommended: Selector | null;
+  recommendedKind: CandidateKind | null;
+  actionHint: PlanAction;
+  targetKey: string;
+  warnings: string[];
+}
+
+export interface ClassCount {
+  cls: string;
+  count: number;
+}
+
+export interface DepthCount {
+  depth: number;
+  count: number;
+}
+
+export interface DuplicateLabel {
+  label: string;
+  count: number;
+  keys: string[];
+}
+
+export interface AnalyzeResult {
+  mode: "summary" | "analyze";
+  query: string | null;
+  pkg: string;
+  activity: string;
+  hash: string;
+  screen: { width: number; height: number };
+  rotation: number;
+  nodes: number;
+  interactive: number;
+  editable: number;
+  matched: number;
+  matches: MatchInfo[];
+  interactiveNodes: NodeRef[];
+  editableNodes: NodeRef[];
+  counts: { byDepth: DepthCount[]; byClass: ClassCount[] };
+  duplicates: DuplicateLabel[];
+}
+
+interface WalkEntry {
+  node: UiNode;
+  ancestors: UiNode[];
+  depth: number;
+}
+
+const CANDIDATE_ORDER: readonly CandidateKind[] = ["id", "desc", "text", "clsText", "boundsInside"];
+
+function labelOf(node: UiNode): string {
+  return node.text || node.desc;
+}
+
+function walk(root: UiNode, ancestors: UiNode[] = [], depth = 0): WalkEntry[] {
+  const out: WalkEntry[] = [{ node: root, ancestors, depth }];
+  for (const child of root.children) out.push(...walk(child, [...ancestors, root], depth + 1));
+  return out;
+}
+
+function nodeRef(node: UiNode): NodeRef {
+  return { key: node.key, cls: node.cls, label: labelOf(node), bounds: node.bounds };
+}
+
+function countMatches(root: UiNode, sel: Selector): number {
+  return AxSelect.find(root, sel, { limit: 1000 }).length;
+}
+
+function candidate(root: UiNode, kind: CandidateKind, cond: Condition): SelectorCandidate {
+  const sel: Selector = [cond];
+  const count = countMatches(root, sel);
+  return { kind, sel, unique: count === 1, count };
+}
+
+function candidatesFor(root: UiNode, node: UiNode): SelectorCandidate[] {
+  const out: SelectorCandidate[] = [];
+  if (node.id) out.push(candidate(root, "id", { id: node.id }));
+  if (node.desc) out.push(candidate(root, "desc", { desc: node.desc }));
+  if (node.text) out.push(candidate(root, "text", { text: node.text }));
+  if (node.cls && node.text) out.push(candidate(root, "clsText", { cls: node.cls, text: node.text }));
+  out.push(candidate(root, "boundsInside", { boundsInside: node.bounds }));
+  return out;
+}
+
+interface Recommendation {
+  candidates: SelectorCandidate[];
+  recommended: Selector | null;
+  kind: CandidateKind | null;
+  unique: boolean;
+  warnings: string[];
+}
+
+function recommendCandidates(candidates: SelectorCandidate[]): Recommendation {
+  for (const kind of CANDIDATE_ORDER) {
+    const found = candidates.find((entry) => entry.kind === kind && entry.unique);
+    if (found) return { candidates, recommended: found.sel, kind, unique: true, warnings: [] };
+  }
+  const fallback = candidates.find((entry) => entry.kind === "boundsInside") ?? candidates[0] ?? null;
+  if (!fallback) {
+    return { candidates, recommended: null, kind: null, unique: false, warnings: ["no selector candidate"] };
+  }
+  return {
+    candidates,
+    recommended: fallback.sel,
+    kind: fallback.kind,
+    unique: false,
+    warnings: [`${fallback.kind} selector matches ${fallback.count} nodes`],
+  };
+}
+
+function firstLabeledChild(node: UiNode): UiNode | null {
+  for (const child of node.children) {
+    if (child.text || child.desc) return child;
+  }
+  for (const child of node.children) {
+    const found = firstLabeledChild(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Adds labels from the matched node and the target's first child, so a bare
+ * container can still be selected by the text the user actually saw. */
+function relatedCandidates(
+  root: UiNode,
+  target: UiNode,
+  matched: UiNode,
+  existing: SelectorCandidate[],
+): SelectorCandidate[] {
+  const conditions: { kind: CandidateKind; cond: Condition }[] = [];
+  const addNode = (node: UiNode | null): void => {
+    if (!node) return;
+    if (node.text) conditions.push({ kind: "text", cond: { text: node.text } });
+    if (node.desc) conditions.push({ kind: "desc", cond: { desc: node.desc } });
+    if (node.cls && node.text) conditions.push({ kind: "clsText", cond: { cls: node.cls, text: node.text } });
+  };
+  addNode(matched);
+  addNode(firstLabeledChild(target));
+  const out: SelectorCandidate[] = [];
+  for (const entry of conditions) {
+    const sel: Selector = [entry.cond];
+    const duplicate = [...existing, ...out].some((candidateEntry) => JSON.stringify(candidateEntry.sel) === JSON.stringify(sel));
+    if (!duplicate) out.push(candidate(root, entry.kind, entry.cond));
+  }
+  return out;
+}
+
+function recommendForTarget(root: UiNode, target: UiNode, matched: UiNode): Recommendation {
+  const base = candidatesFor(root, target);
+  return recommendCandidates([...base, ...relatedCandidates(root, target, matched, base)]);
+}
+
+function actionHintFor(node: UiNode): PlanAction {
+  if (node.editable) return "type";
+  if (node.scrollable && !node.clickable) return "scroll";
+  return "click";
+}
+
+function nearestSelfOrAncestor(entry: WalkEntry, accept: (node: UiNode) => boolean): UiNode | null {
+  const chain = [...entry.ancestors, entry.node];
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const node = chain[i];
+    if (node && accept(node)) return node;
+  }
+  return null;
+}
+
+function firstDescendant(node: UiNode, accept: (node: UiNode) => boolean): UiNode | null {
+  for (const child of node.children) {
+    if (accept(child)) return child;
+    const deeper = firstDescendant(child, accept);
+    if (deeper) return deeper;
+  }
+  return null;
+}
+
+function targetForAction(entry: WalkEntry, action: PlanAction): { node: UiNode; warnings: string[] } {
+  if (action === "type") {
+    const target =
+      nearestSelfOrAncestor(entry, (node) => node.editable) ??
+      firstDescendant(entry.node, (node) => node.editable);
+    return target
+      ? { node: target, warnings: [] }
+      : { node: entry.node, warnings: ["no editable node for type"] };
+  }
+  if (action === "scroll") {
+    const target =
+      nearestSelfOrAncestor(entry, (node) => node.scrollable) ??
+      firstDescendant(entry.node, (node) => node.scrollable);
+    return target
+      ? { node: target, warnings: [] }
+      : { node: entry.node, warnings: ["no scrollable node for scroll"] };
+  }
+  if (action === "long") {
+    const target = nearestSelfOrAncestor(entry, (node) => node.clickable || node.longClickable);
+    return target
+      ? { node: target, warnings: [] }
+      : { node: entry.node, warnings: ["no clickable ancestor; using coordinate tap"] };
+  }
+  const target = nearestSelfOrAncestor(entry, (node) => node.clickable);
+  return target ? { node: target, warnings: [] } : { node: entry.node, warnings: [] };
+}
+
+export interface ResolvedTarget {
+  key: string;
+  node: UiNode;
+  selector: Selector;
+  kind: CandidateKind;
+  unique: boolean;
+  candidates: SelectorCandidate[];
+  warnings: string[];
+}
+
+/** Resolves the action target for a match key and its selector in the current tree. */
+export function resolveTarget(tree: TreeInfo, matchKey: string, action: PlanAction): ResolvedTarget | null {
+  const entry = walk(tree.root).find((candidateEntry) => candidateEntry.node.key === matchKey);
+  if (!entry) return null;
+  const target = targetForAction(entry, action);
+  const recommendation = recommendForTarget(tree.root, target.node, entry.node);
+  if (!recommendation.recommended || !recommendation.kind) return null;
+  return {
+    key: target.node.key,
+    node: target.node,
+    selector: recommendation.recommended,
+    kind: recommendation.kind,
+    unique: recommendation.unique,
+    candidates: recommendation.candidates,
+    warnings: [...target.warnings, ...recommendation.warnings],
+  };
+}
+
+function duplicateLabels(entries: WalkEntry[]): DuplicateLabel[] {
+  const groups = new Map<string, string[]>();
+  for (const entry of entries) {
+    const label = labelOf(entry.node);
+    if (!label) continue;
+    const keys = groups.get(label);
+    if (keys) keys.push(entry.node.key);
+    else groups.set(label, [entry.node.key]);
+  }
+  const out: DuplicateLabel[] = [];
+  for (const [label, keys] of groups) {
+    if (keys.length > 1) out.push({ label, count: keys.length, keys });
+  }
+  return out.sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+}
+
+/** Pure analysis over an already fetched tree. */
+export function analyzeTree(tree: TreeInfo, opts: AnalyzeOptions = {}): AnalyzeResult {
+  const entries = walk(tree.root);
+  const query = opts.query;
+  const needle = query === undefined ? "" : query.trim().toLowerCase();
+  const selfMatched = new Set<string>();
+  if (needle !== "") {
+    for (const entry of entries) {
+      const node = entry.node;
+      const haystack = [node.text, node.desc, node.id, node.cls, labelOf(node)];
+      if (haystack.some((value) => value.toLowerCase().includes(needle))) selfMatched.add(node.key);
+    }
+  }
+
+  const byClass = new Map<string, number>();
+  const byDepth = new Map<number, number>();
+  const interactiveNodes: NodeRef[] = [];
+  const editableNodes: NodeRef[] = [];
+  let interactive = 0;
+  let editable = 0;
+  for (const entry of entries) {
+    const node = entry.node;
+    byClass.set(node.cls, (byClass.get(node.cls) ?? 0) + 1);
+    byDepth.set(entry.depth, (byDepth.get(entry.depth) ?? 0) + 1);
+    const isInteractive = node.clickable || node.longClickable || node.scrollable || node.editable;
+    if (isInteractive) {
+      interactive++;
+      interactiveNodes.push(nodeRef(node));
+    }
+    if (node.editable) {
+      editable++;
+      editableNodes.push(nodeRef(node));
+    }
+  }
+
+  const matches: MatchInfo[] = [];
+  if (needle !== "") {
+    for (const entry of entries) {
+      let matchedBy: "self" | "ancestor" | null = null;
+      if (selfMatched.has(entry.node.key)) matchedBy = "self";
+      else if (entry.ancestors.some((ancestor) => selfMatched.has(ancestor.key))) matchedBy = "ancestor";
+      if (!matchedBy) continue;
+      const node = entry.node;
+      const hint = actionHintFor(node);
+      const target = targetForAction(entry, hint);
+      const targetEntry =
+        target.node.key === node.key
+          ? entry
+          : entries.find((candidateEntry) => candidateEntry.node.key === target.node.key) ?? entry;
+      const recommendation = recommendForTarget(tree.root, target.node, entry.node);
+      matches.push({
+        key: node.key,
+        sid: node.sid,
+        cls: node.cls,
+        id: node.id,
+        text: node.text,
+        desc: node.desc,
+        label: labelOf(node),
+        bounds: node.bounds,
+        flags: {
+          clickable: node.clickable,
+          longClickable: node.longClickable,
+          editable: node.editable,
+          scrollable: node.scrollable,
+          checked: node.checked,
+          enabled: node.enabled,
+        },
+        matchedBy,
+        ancestors: (targetEntry === entry ? entry.ancestors : targetEntry.ancestors).map(nodeRef),
+        candidates: recommendation.candidates,
+        recommended: recommendation.recommended,
+        recommendedKind: recommendation.kind,
+        actionHint: hint,
+        targetKey: target.node.key,
+        warnings: [...target.warnings, ...recommendation.warnings],
+      });
+    }
+  }
+
+  return {
+    mode: needle === "" ? "summary" : "analyze",
+    query: needle === "" ? null : query ?? null,
+    pkg: tree.pkg,
+    activity: tree.activity,
+    hash: tree.hash,
+    screen: tree.screen,
+    rotation: tree.rotation,
+    nodes: entries.length,
+    interactive,
+    editable,
+    matched: matches.length,
+    matches,
+    interactiveNodes,
+    editableNodes,
+    counts: {
+      byDepth: [...byDepth.entries()]
+        .map(([depth, count]) => ({ depth, count }))
+        .sort((a, b) => a.depth - b.depth),
+      byClass: [...byClass.entries()]
+        .map(([cls, count]) => ({ cls, count }))
+        .sort((a, b) => b.count - a.count || a.cls.localeCompare(b.cls)),
+    },
+    duplicates: duplicateLabels(entries),
+  };
+}
+
+/** Fetches the whole screen and analyzes it. */
+export async function analyzeScreen(
+  client: BridgeClient,
+  opts: AnalyzeOptions = {},
+): Promise<{ tree: TreeInfo; result: AnalyzeResult }> {
+  const tree = await dumpTree(client, {
+    visibleOnly: false,
+    ...(opts.depth === undefined ? {} : { depth: opts.depth }),
+  });
+  return { tree, result: analyzeTree(tree, opts) };
+}
+
+export interface TempFlow {
+  path: string;
+  dir: string;
+}
+
+/** Writes a flow to a fresh directory under the OS temp dir. */
+export function writeTempFlow(flow: Flow): TempFlow {
+  const dir = mkdtempSync(join(tmpdir(), "axui-analyze-"));
+  const path = join(dir, "flow.json");
+  writeFileSync(path, JSON.stringify(flow, null, 2) + "\n");
+  return { path, dir };
+}
+
+/** Removes a temp flow directory created by writeTempFlow. */
+export function removeTempFlow(temp: TempFlow): void {
+  rmSync(temp.dir, { recursive: true, force: true });
+}
+
+function flagsText(flags: NodeFlags): string {
+  const out: string[] = [];
+  if (flags.clickable) out.push("clickable");
+  if (flags.editable) out.push("editable");
+  if (flags.scrollable) out.push("scrollable");
+  if (flags.checked) out.push("checked");
+  if (!flags.enabled) out.push("disabled");
+  return out.join(",");
+}
+
+function refLine(ref: NodeRef): string {
+  return `${ref.key} ${ref.cls} [${ref.label}] [${ref.bounds.join(",")}]`;
+}
+
+/** Compact human rendering. */
+export function renderAnalyze(result: AnalyzeResult): string {
+  const lines: string[] = [];
+  lines.push(`${result.pkg} ${result.activity} hash ${result.hash}`);
+  lines.push(
+    `nodes ${result.nodes} interactive ${result.interactive} editable ${result.editable} duplicates ${result.duplicates.length}`,
+  );
+  if (result.mode === "summary") {
+    lines.push("by class:");
+    for (const entry of result.counts.byClass) lines.push(`  ${entry.count} ${entry.cls}`);
+    lines.push("by depth:");
+    for (const entry of result.counts.byDepth) lines.push(`  ${entry.depth}: ${entry.count}`);
+    if (result.interactiveNodes.length > 0) {
+      lines.push("interactive:");
+      for (const node of result.interactiveNodes) lines.push(`  ${refLine(node)}`);
+    }
+    if (result.editableNodes.length > 0) {
+      lines.push("editable:");
+      for (const node of result.editableNodes) lines.push(`  ${refLine(node)}`);
+    }
+    for (const duplicate of result.duplicates) {
+      lines.push(`duplicate [${duplicate.label}] x${duplicate.count}: ${duplicate.keys.join(", ")}`);
+    }
+    return lines.join("\n") + "\n";
+  }
+  lines.push(`matches ${result.matched} for ${JSON.stringify(result.query)}`);
+  for (const match of result.matches) {
+    const flags = flagsText(match.flags);
+    lines.push(
+      `${match.key} ${match.cls} [${match.label}]${flags ? ` [${flags}]` : ""} [${match.bounds.join(",")}] ${match.matchedBy}`,
+    );
+    if (match.recommended) {
+      const uniqueness = match.candidates.find((entry) => entry.kind === match.recommendedKind)?.unique
+        ? "unique"
+        : "not unique";
+      lines.push(
+        `  use ${match.recommendedKind} ${JSON.stringify(match.recommended)} (${uniqueness}) hint ${match.actionHint} target ${match.targetKey}`,
+      );
+    }
+    if (match.ancestors.length > 0) {
+      lines.push(`  path ${match.ancestors.map(refLine).join(" > ")}`);
+    }
+    for (const warning of match.warnings) lines.push(`  warning: ${warning}`);
+  }
+  return lines.join("\n") + "\n";
+}

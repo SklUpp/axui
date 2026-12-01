@@ -83,6 +83,8 @@ warn on stderr and never fail the command.
 | `ax tree [--json\|--tree\|--flat\|--brief] [--depth N] [--all] [--interactive] [--since HASH]` | Dump the accessibility tree; `--interactive` prunes to actionable nodes, `--since` adds a sid delta or `unchanged:true`. |
 | `ax find [selector flags] [--all] [--brief] [--json]` | Find nodes without acting. |
 | `ax screen [--json] [--all] [--max N]` | Compact map of interactive nodes. |
+| `ax analyze [--query WORD] [--depth N] [--all] [--json]` | Search the whole nested tree by word; reports ancestor hits, selector candidates with uniqueness, and the recommended action target. |
+| `ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]` | Deterministic executor: `open`, `click`/`tap`, `long`, `type … into …`, `wait`, `swipe`, `scroll`; analyzes, scrolls within bounds, verifies every action. |
 | `ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]` | Wait for a selector to appear or disappear. |
 | `ax click [selector flags \| --key K \| --xy X,Y] [--long] [--timeout 5000] [--json]` | Click a node, a key, or a screen point. |
 | `ax type [selector flags] --text S [--clear] [--json]` | Set text on an editable node. |
@@ -140,12 +142,17 @@ ax find --text Login --all --json | jq 'length'
 | 2 | usage / invalid flow |
 | 3 | bridge unreachable / service off / unauthorized |
 | 4 | timeout |
-| 5 | assertion failed |
+| 5 | assertion failed (flows) |
 
 ## Agents and tools
 
 `ax` is designed to be driven by an agent or another program:
 
+- `ax analyze --query WORD --json` — full nested-tree search with ancestor hits, selector
+  candidates checked for uniqueness, and the recommended action target.
+- `ax do "<goal>" --json` — deterministic execution (`open`, `click`, `type … into …`,
+  `wait`, `swipe`, `scroll`) with bounded scrolling, one alternate retry, and per-action
+  verification.
 - `ax screen --json` — compact screen map: package/activity plus a capped list of
   interactive nodes. Each node has a stable `key`, a single `label` (first non-empty
   text/desc among the node and its children), bounds, and state flags. `--all` includes
@@ -154,9 +161,11 @@ ax find --text Login --all --json | jq 'length'
   (`--gone` waits for it to disappear). Timeout exits 4 and prints `{"found":false,"ms"}`.
 - `ax schema` — one JSON document describing every command, its flags, whether it
   mutates the device, and where its output goes.
-- `ax mcp` — an MCP stdio server (`initialize`, `tools/list`, `tools/call`) with tools
+- `ax mcp` — an MCP stdio server (`initialize`, `tools/list`, `tools/call`). The main
+  tools are `ax_analyze` and `ax_do` (structured `steps` array); low-level tools such as
   `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`, `ax_key`,
-  `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`.
+  `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_act`,
+  `ax_windows`, and `ax_idle` remain available as escape hatches.
 
 Mutating commands `click`, `type`, `swipe`, `key`, `launch`, and `shot` accept
 `--json` and print exactly one JSON object to stdout (`{"ok":true,"action":…,…}`);

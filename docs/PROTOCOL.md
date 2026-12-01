@@ -232,6 +232,8 @@ ax apps                                  launchable packages
 ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
 ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
 ax find [selector flags] [--all] [--json]
+ax analyze [--query WORD] [--depth N] [--all] [--json]
+ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
 ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000]
 ax type [selector flags] --text S [--clear]
 ax swipe X1 Y1 X2 Y2 [--ms 300]
@@ -267,8 +269,51 @@ verifies the acted node disappeared. Also `--verify-text S`, `--verify-pkg P`, `
 JSON output is `{ok, action, key, sid, text, verified, deduped, observed, ms, acted}` and exit is `0` even
 when `verified` is false (the action itself succeeded).
 
+### 5.1 `analyze` and `do`
+
+`ax analyze` dumps the full (unpruned) tree, including nodes marked invisible, and searches it case-insensitively in `text`, `desc`,
+`id`, and `cls`. Every self-match is reported with its ancestor path and descendants of a matching
+container are reported as `matchedBy:"ancestor"`. Selector candidates (`id`, `desc`, `text`,
+`cls+text`, `boundsInside`) are checked with the real matcher; `unique` means exactly one node in the
+tree matches. `recommended` follows `id > desc > text > cls+text > boundsInside` and `actionHint`
+is `type` for editable nodes, `scroll` for scroll-only nodes, otherwise `click` on the nearest
+clickable ancestor. Without `--query` it prints a summary (counts by class/depth, interactive and
+editable nodes, duplicate labels). `--all` is accepted for compatibility; the tree is always
+fetched unpruned. No matches is still exit 0 with an empty list.
+
+`ax do` executes a deterministic goal. Segments are separated by `;` or `->`:
+
+```
+open <pkg|app label>            resolve labels via apps (exact, then contains; ambiguous = exit 2)
+click <word> | tap <word>       Russian: открой <word>, нажми <word>
+long <word>
+type <text> into <word>         Russian: введи <text> в <word>
+wait <word>                     wait up to 10 s (or the global --timeout)
+swipe up|down|left|right
+scroll up|down                  scroll down = finger up
+```
+
+Each segment observes the full nested tree and analyzes it by word. If the target is absent and a
+scrollable container exists, `ax do` swipes up to `--max-scroll` times and re-analyzes. It chooses
+the nearest clickable ancestor for clicks and an editable node for typing, prefers a selector unique
+in the current tree, and falls back to `boundsInside` with a warning. Every action is verified:
+click/long need a screen change (hash, or package plus target presence/absence when the bridge has no
+hash); type needs the exact field text, with masked-length or empty-to-non-empty fallbacks recorded
+as warnings; swipe needs a screen change (hash, or package/sid/text/checked comparison when the hash
+is empty). A unique alternate selector is retried once; without one, only the primary selector is
+attempted. Limits are `--max-actions` (default 25),
+`--max-scroll` (5), and `--timeout` (30000 ms). It never invents click coordinates, never types
+unless the goal says so, and never presses back/home. It will change device settings when the goal
+explicitly asks.
+
+`--dry-run` prints the planned flow without acting. A temp flow is written under the OS temp dir for
+audit and removed unless `--keep`. JSON output is one document with `ok`, `steps`, `warnings`,
+`errors`, `exitCode`, and `flow`; human notes go to stderr. Exit: `0` all segments verified, `1`
+unverified/not found, `2` usage/ambiguous/unsupported, `3` bridge unreachable, `4` timeout. MCP
+`ax_do` accepts the same intent as a schema-validated `steps` array instead of a string.
+
 Exit codes: `0` ok, `1` device/op error, `2` usage, `3` bridge unreachable/service off, `4` timeout,
-`5` assertion failed.
+`5` assertion failed (flows).
 
 ## 6. Script runner (`ax run`)
 

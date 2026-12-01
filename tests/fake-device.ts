@@ -19,7 +19,7 @@ export const TOKEN = "0123456789abcdef";
 
 export interface FakeState {
   pkg: string;
-  screen: "login" | "welcome" | "settings" | "generic";
+  screen: "login" | "welcome" | "settings" | "generic" | "dupes" | "row";
   fields: Record<string, string>;
   focusedKey: string;
   toast: string | null;
@@ -31,6 +31,11 @@ export interface FakeState {
   idleStable: boolean;
   clipboard: string;
   lastGesture: [number, number][] | null;
+  swipes: number;
+  clickFailures: number;
+  emptyHash: boolean;
+  renamed: boolean;
+  featureOn: boolean;
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -48,6 +53,11 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     idleStable: true,
     clipboard: "",
     lastGesture: null,
+    swipes: 0,
+    clickFailures: 0,
+    emptyHash: false,
+    renamed: false,
+    featureOn: false,
     ...overrides,
   };
 }
@@ -112,6 +122,9 @@ function loginScreen(state: FakeState): UiNode {
       node({ cls: "android.widget.TextView", text: "Item 1", bounds: [100, 920, 980, 1100] }),
       node({ cls: "android.widget.TextView", text: "Item 2", bounds: [100, 1120, 980, 1300] }),
       node({ cls: "android.widget.TextView", text: "Item 3", bounds: [100, 1320, 980, 1500] }),
+      ...(state.swipes > 0
+        ? [node({ cls: "android.widget.Button", text: "Hidden action", clickable: true, bounds: [100, 1520, 980, 1600] })]
+        : []),
     ]),
     node({ cls: "android.widget.TextView", text: "Café menü", desc: "unicode", bounds: [100, 1700, 980, 1800] }),
   ]);
@@ -147,6 +160,66 @@ function settingsScreen(state: FakeState): UiNode {
       checked: state.checks["wifi-switch"] ?? false,
       clickable: true,
       bounds: [100, 700, 980, 820],
+    }),
+  ]);
+}
+
+function dupesScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node(
+      {
+        cls: "android.widget.LinearLayout",
+        text: "Account row",
+        bounds: [100, 200, 980, 800],
+      },
+      [
+        node({ cls: "android.widget.TextView", text: "Bob", bounds: [120, 220, 960, 320] }),
+        node({
+          cls: "android.widget.Button",
+          text: "Open",
+          id: "open-primary",
+          clickable: true,
+          bounds: [100, 600, 980, 680],
+        }),
+        node({
+          cls: "android.widget.Button",
+          text: "Open",
+          clickable: true,
+          bounds: [100, 600, 980, 680],
+        }),
+      ],
+    ),
+    node({ cls: "android.widget.Button", text: "Ghost", clickable: true, bounds: [100, 1700, 980, 1750] }),
+    node({ cls: "android.widget.Button", text: "Ghost", clickable: true, bounds: [100, 1700, 980, 1750] }),
+    node({ cls: "android.widget.Button", text: "Save; draft", clickable: true, bounds: [100, 1800, 980, 1900] }),
+    node({ cls: "android.widget.TextView", text: "Footer", bounds: [100, 2200, 980, 2300] }),
+  ]);
+}
+
+function rowScreen(state: FakeState): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.LinearLayout", clickable: true, bounds: [100, 400, 980, 560] }, [
+      node({ cls: "android.widget.TextView", text: "Wi-Fi", bounds: [120, 420, 500, 520] }),
+      node({ cls: "android.widget.TextView", text: "Connected", bounds: [520, 420, 960, 520] }),
+    ]),
+    node({
+      cls: "android.widget.TextView",
+      text: "Invisible note",
+      visible: false,
+      bounds: [100, 700, 980, 800],
+    }),
+    node({
+      cls: "android.widget.Button",
+      text: state.renamed ? "Renamed" : "Rename",
+      clickable: true,
+      bounds: [100, 900, 500, 1000],
+    }),
+    node({
+      cls: "android.widget.CheckBox",
+      text: "Feature",
+      checked: state.featureOn,
+      clickable: true,
+      bounds: [520, 900, 980, 1000],
     }),
   ]);
 }
@@ -218,7 +291,11 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
         ? welcomeScreen(state)
         : state.screen === "settings"
           ? settingsScreen(state)
-          : genericScreen(state.pkg);
+          : state.screen === "dupes"
+            ? dupesScreen()
+            : state.screen === "row"
+              ? rowScreen(state)
+              : genericScreen(state.pkg);
   indexNode(root, state.pkg, "0", 0);
   const mark = (n: UiNode): void => {
     n.sid = nodeSid(n);
@@ -227,7 +304,7 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
     n.children.forEach(mark);
   };
   mark(root);
-  const hash = treeHash(root);
+  const hash = state.emptyHash ? "" : treeHash(root);
   if (visibleOnly) prune(root);
   return {
     pkg: state.pkg,
@@ -380,6 +457,16 @@ function tap(state: FakeState, n: UiNode): void {
     } else {
       state.toast = "Enter username";
     }
+  } else if (n.text === "Hidden action") {
+    state.screen = "welcome";
+    state.toast = null;
+  } else if (n.text === "Save; draft") {
+    state.screen = "welcome";
+    state.toast = null;
+  } else if (n.text === "Rename") {
+    state.renamed = true;
+  } else if (n.text === "Feature") {
+    state.featureOn = !state.featureOn;
   } else if (n.text === "Logout") {
     state.screen = "login";
     state.fields = { username: "", password: "" };
@@ -474,6 +561,13 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       if (!expectMatches(found, expectOf(args))) {
         return { ok: false, code: "stale_key", error: `node ${key} changed` };
       }
+      if (state.clickFailures > 0) {
+        state.clickFailures -= 1;
+        return {
+          ok: true,
+          value: { clicked: { key: found.key, text: found.text, bounds: found.bounds, byCoord: false }, ms: 1 },
+        };
+      }
       tap(state, found);
       if (long) state.lastAction = `long:${found.text}`;
       return {
@@ -493,6 +587,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       return { ok: true, value: { key: found.key, text } };
     }
     case "swipe":
+      state.swipes += 1;
       state.lastAction = `swipe:${numOf(args, "x1")},${numOf(args, "y1")},${numOf(args, "x2")},${numOf(args, "y2")}`;
       return { ok: true, value: { ms: numOf(args, "ms") ?? 300 } };
     case "gesture": {
@@ -752,13 +847,13 @@ export interface FakeBridge {
 
 /** Starts an HTTP server that behaves like the axbridge app. */
 export function startFakeBridge(
-  opts: { token?: string; malformedClick?: boolean; version?: string; legacyOps?: boolean } = {},
+  opts: { token?: string; malformedClick?: boolean; version?: string; legacyOps?: boolean; emptyHash?: boolean } = {},
 ): FakeBridge {
   const token = opts.token ?? TOKEN;
   const malformedClick = opts.malformedClick === true;
   const version = opts.version ?? "0.2.0";
   const legacyOps = opts.legacyOps === true;
-  const state = createFakeState();
+  const state = createFakeState({ emptyHash: opts.emptyHash === true });
   const events: Event[] = [];
   const waiters = new Set<() => void>();
   let nextId = 1;

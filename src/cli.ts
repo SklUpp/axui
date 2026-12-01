@@ -45,6 +45,8 @@ import {
   type ClickedResult,
 } from "./ops.ts";
 import { diffTrees, nodeLabel, renderFlat, renderTree } from "./render.ts";
+import { analyzeScreen, renderAnalyze } from "./analyze.ts";
+import { doPublic, runDo, summarizeDo } from "./do.ts";
 import { SCHEMA } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
 import { AxSelect, parseSelectorInput, type SelectorEntry } from "./select.ts";
@@ -78,6 +80,9 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
   ax find [selector flags] [--all] [--brief] [--json]
   ax screen [--json] [--all] [--max N]     compact map of interactive nodes
+  ax analyze [--query WORD] [--depth N] [--all] [--json]  whole-tree search and selector advice
+  ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
+                                           deterministic executor: open/click/type/wait/swipe/scroll
   ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]
   ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000] [--json]
   ax type [selector flags] [--key K] --text S [--clear] [--json]
@@ -1180,6 +1185,66 @@ async function cmdScaffold(rest: string[]): Promise<number> {
   return 0;
 }
 
+async function cmdAnalyze(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["query", "depth", "all", "json"]);
+  const queryFlag = flagValue(parsed.flags, "query");
+  if (queryFlag !== undefined && parsed.positionals.length > 0) {
+    throw new UsageError("analyze: pass the word either as --query or positionally, not both");
+  }
+  if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
+  const query = queryFlag ?? parsed.positionals[0];
+  if (query !== undefined && query.trim() === "") throw new UsageError("analyze: --query needs a non-empty word");
+  const depth = intFlag(parsed.flags, "depth");
+  if (depth !== undefined && depth < 0) throw new UsageError("--depth must be non-negative");
+  const { result } = await analyzeScreen(clientFromEnv(), {
+    query,
+    depth,
+    all: hasFlag(parsed.flags, "all"),
+  });
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify(result) + "\n");
+  } else {
+    log(renderAnalyze(result).trimEnd());
+  }
+  return 0;
+}
+
+async function cmdDo(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["dry-run", "json", "keep", "timeout", "max-scroll", "max-actions"]);
+  const goal = parsed.positionals.join(" ").trim();
+  if (goal === "") throw new UsageError('do needs a goal, e.g. ax do "open Settings; click Wi-Fi"');
+  const timeoutMs = intFlag(parsed.flags, "timeout", 30000) ?? 30000;
+  if (timeoutMs <= 0) throw new UsageError("--timeout must be positive");
+  const maxScroll = intFlag(parsed.flags, "max-scroll", 5) ?? 5;
+  if (maxScroll < 0) throw new UsageError("--max-scroll must be non-negative");
+  const maxActions = intFlag(parsed.flags, "max-actions", 25) ?? 25;
+  if (maxActions < 0) throw new UsageError("--max-actions must be non-negative");
+  const result = await runDo(clientFromEnv(), {
+    goal,
+    dryRun: hasFlag(parsed.flags, "dry-run"),
+    timeoutMs,
+    maxScroll,
+    maxActions,
+    keep: hasFlag(parsed.flags, "keep"),
+  });
+  if (hasFlag(parsed.flags, "json")) {
+    out(
+      JSON.stringify({
+        ...doPublic(result),
+        exitCode: result.exitCode,
+        flow: result.flow,
+        ...(result.kept ? { flowPath: result.tempPath } : {}),
+      }) + "\n",
+    );
+  } else {
+    log(summarizeDo(result));
+    log(`do: flow ${result.tempPath} (${result.kept ? "kept" : "removed"})`);
+  }
+  return result.exitCode;
+}
+
 async function cmdShell(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   noExtra(parsed);
@@ -1236,6 +1301,10 @@ async function main(argv: string[]): Promise<number> {
       return cmdFind(rest);
     case "screen":
       return cmdScreen(rest);
+    case "analyze":
+      return cmdAnalyze(rest);
+    case "do":
+      return cmdDo(rest);
     case "wait":
       return cmdWait(rest);
     case "click":

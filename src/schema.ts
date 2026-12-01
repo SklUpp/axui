@@ -155,6 +155,35 @@ export const SCHEMA: SchemaDoc = {
       output: "both",
     },
     {
+      name: "analyze",
+      summary: "Search the whole tree by word and report selector candidates.",
+      usage: "ax analyze [--query WORD] [--depth N] [--all] [--json]",
+      mutates: false,
+      flags: [
+        { name: "query", type: "string" },
+        { name: "depth", type: "number" },
+        { name: "all", type: "boolean" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "do",
+      summary: "Execute a deterministic goal (open/click/type/wait/swipe/scroll) with verification.",
+      usage:
+        'ax do "<goal>" [--dry-run] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]',
+      mutates: true,
+      flags: [
+        { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
+        { name: "timeout", type: "number", default: 30000 },
+        { name: "max-scroll", type: "number", default: 5 },
+        { name: "max-actions", type: "number", default: 25 },
+        { name: "keep", type: "boolean", note: "keep the temp audit flow" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
       name: "wait",
       summary: "Wait until a selector appears (or disappears with --gone).",
       usage: "ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]",

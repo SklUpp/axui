@@ -55,6 +55,11 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   sid: true,
   quiet: true,
   since: true,
+  query: true,
+  action: true,
+  expect: true,
+  "max-scroll": true,
+  "max-actions": true,
 };
 
 const SHORT_FLAGS: Readonly<Record<string, true>> = { o: true, h: true };

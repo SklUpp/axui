@@ -128,13 +128,34 @@ check(
   `code=${screenMap.code}`,
 );
 
+const analysisRes = await cli(["analyze", "--query", "Login", "--json"]);
+const analysisDoc = json<{ matched: number; matches: { recommendedKind: string }[] }>(analysisRes.out);
+check(
+  "analyze query",
+  analysisRes.code === 0 && (analysisDoc?.matched ?? 0) > 0 && analysisDoc?.matches[0]?.recommendedKind !== undefined,
+  `code=${analysisRes.code}`,
+);
+
+const doDry = await cli(["do", "open com.example.app; click Login", "--dry-run", "--json"]);
+const doDryDoc = json<{ ok: boolean; steps: unknown[] }>(doDry.out);
+check("do dry-run", doDry.code === 0 && doDryDoc?.ok === true && (doDryDoc?.steps.length ?? 0) === 2, `code=${doDry.code}`);
+
+const doRun = await cli(["do", "open com.example.app; введи eve в username; нажми Login", "--json"]);
+const doRunDoc = json<{ ok: boolean; steps: { verified: boolean }[] }>(doRun.out);
+check(
+  "do run",
+  doRun.code === 0 && doRunDoc?.ok === true && (doRunDoc?.steps.every((step) => step.verified) ?? false),
+  `code=${doRun.code}`,
+);
+
+await cli(["launch", "com.example.app"]);
 const waited = await cli(["wait", "--json", "--text", "Login", "--timeout", "2000"]);
 const waitDoc = json<{ found: boolean }>(waited.out);
 check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.code}`);
 
 const schema = await cli(["schema"]);
 const schemaDoc = json<{ commands: unknown[] }>(schema.out);
-check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 30, `code=${schema.code}`);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 32, `code=${schema.code}`);
 
 const current = await cli(["current", "--json"]);
 const currentDoc = json<{ pkg: string; activity: string }>(current.out);
