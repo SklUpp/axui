@@ -148,6 +148,28 @@ public final class MainActivity extends Activity {
         });
         add(unlockButton, 6);
 
+        Button settings = new Button(this);
+        settings.setAllCaps(false);
+        settings.setText(R.string.open_settings);
+        settings.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                openAccessibilitySettings();
+            }
+        });
+        add(settings, 14);
+
+        Button overlay = new Button(this);
+        overlay.setAllCaps(false);
+        overlay.setText("Allow launching apps");
+        overlay.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                openOverlaySettings();
+            }
+        });
+        add(overlay, 6);
+
         TextView testLabel = new TextView(this);
         testLabel.setText("Test input");
         testLabel.setTextSize(15f);
@@ -197,28 +219,6 @@ public final class MainActivity extends Activity {
         endpoint.setTypeface(Typeface.MONOSPACE);
         endpoint.setTextColor(Color.BLACK);
         add(endpoint, 4);
-
-        Button settings = new Button(this);
-        settings.setAllCaps(false);
-        settings.setText(R.string.open_settings);
-        settings.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View view) {
-                openAccessibilitySettings();
-            }
-        });
-        add(settings, 26);
-
-        Button overlay = new Button(this);
-        overlay.setAllCaps(false);
-        overlay.setText("Allow launching apps");
-        overlay.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View view) {
-                openOverlaySettings();
-            }
-        });
-        add(overlay, 10);
 
         TextView stopNote = new TextView(this);
         stopNote.setText("Stop automation: tap Stop on the axbridge notification, or turn axbridge off in Accessibility settings.");
