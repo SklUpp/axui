@@ -913,9 +913,17 @@ const TASKS: Task[] = [
     async run(ctx) {
       await launchBridge(ctx, false);
       await ensureFixtures(ctx);
-      // Keep the inner scroller fully on screen; targeting a label below it
-      // leaves the inner pane partly above the viewport and swipes do nothing.
-      await revealFixture(ctx, "Nested row 1");
+      // The label above the inner pane anchors the page; then scroll the page
+      // until the inner rows are actually inside the viewport. A label inside
+      // the inner ScrollView can sit at the parent's bottom edge, leaving most
+      // of the pane clipped and inner swipes ineffective.
+      await revealFixture(ctx, "Fixture nested area");
+      let rowVisible = false;
+      for (let attempt = 0; attempt < 4 && !rowVisible; attempt++) {
+        rowVisible = await findExists(ctx, ["--text-regex", "^Nested row 1$"]);
+        if (!rowVisible) await ctx.swipe("up");
+      }
+      assert(rowVisible, "nested fixture rows did not enter the viewport");
       await revealNestedRow(ctx);
       await revealAndClickNestedTarget(ctx);
     },
