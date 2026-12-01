@@ -676,14 +676,20 @@ async function scrollNode(ctx: Ctx, node: UiNode, direction: string): Promise<vo
 
 /** Inner vertical scroll until the horizontal list is on screen. */
 async function revealNestedRow(ctx: Ctx): Promise<void> {
+  const items = "^Nested item [0-9]+$";
   for (let attempt = 0; attempt < 8; attempt++) {
-    if (await findExists(ctx, ["--text-regex", "^Nested item [0-9]+$"])) return;
+    // The pane animates its scroll; wait for the layout instead of racing it.
+    if (await waitFound(ctx, ["--text-regex", items], 500)) return;
     const rows = await findNodes(ctx, ["--text-regex", "^Nested row [0-9]+$"]);
     assert(rows.length > 0, "nested fixture rows are not visible");
     const scroller = await scrollerAround(ctx, rows[rows.length - 1]!.text!);
-    await scrollNode(ctx, scroller, "down");
+    try {
+      await scrollNode(ctx, scroller, "down");
+    } catch {
+      // At the edge a further scroll fails; visibility decides below.
+    }
   }
-  if (await findExists(ctx, ["--text-regex", "^Nested item [0-9]+$"])) return;
+  if (await waitFound(ctx, ["--text-regex", items], 1000)) return;
   const current = await tree(ctx);
   const nestedDiag = allNodes(current.root)
     .filter((node) => (node.text ?? "").startsWith("Nested") || node.scrollable === true)
@@ -695,16 +701,20 @@ async function revealNestedRow(ctx: Ctx): Promise<void> {
 /** Inner horizontal scroll until the marker is visible, then click it. */
 async function revealAndClickNestedTarget(ctx: Ctx): Promise<void> {
   for (let attempt = 0; attempt < 8; attempt++) {
-    if (await findExists(ctx, ["--text", "Nested target"])) {
+    if (await waitFound(ctx, ["--text", "Nested target"], 400)) {
       await clickText(ctx, "^Nested target$");
       return;
     }
     const items = await findNodes(ctx, ["--text-regex", "^Nested item [0-9]+$"]);
     assert(items.length > 0, "horizontal nested list shows no visible items");
     const scroller = await scrollerAround(ctx, items[0]!.text!);
-    await scrollNode(ctx, scroller, "right");
+    try {
+      await scrollNode(ctx, scroller, "right");
+    } catch {
+      // At the edge a further scroll fails; visibility decides below.
+    }
   }
-  if (await findExists(ctx, ["--text", "Nested target"])) {
+  if (await waitFound(ctx, ["--text", "Nested target"], 1000)) {
     await clickText(ctx, "^Nested target$");
     return;
   }
