@@ -487,6 +487,12 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
     return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
   }
   const pool = within === null ? candidates : candidates.filter((candidate) => candidate.inScope);
+  // Goal text ("click Wi-Fi") is exact by intent: if exactly one candidate
+  // matches its label exactly, substring neighbours are not ambiguity.
+  const exactPool = pool.filter((candidate) => candidate.exact);
+  if (!structuralOnly && opts.selector === undefined && exactPool.length === 1) {
+    return { candidate: exactPool[0]!, candidates: pool, ambiguous: false, scopeMissing: false, observed };
+  }
   const top = pool[0] ?? null;
   const second = pool[1] ?? null;
   const sameId =

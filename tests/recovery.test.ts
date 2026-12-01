@@ -3,6 +3,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { resolveCandidates } from "../src/recover.ts";
+import type { TreeInfo, UiNode } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -41,6 +43,57 @@ async function runCli(args: string[], env: Record<string, string | undefined>): 
   ]);
   return { code, stdout, stderr };
 }
+
+function textNode(key: string, idx: number, text: string): UiNode {
+  return {
+    key,
+    idx,
+    depth: 1,
+    sid: `sid-${idx}`,
+    cls: "android.widget.TextView",
+    id: "",
+    text,
+    desc: "",
+    pkg: "com.example.app",
+    bounds: [0, idx * 50, 200, idx * 50 + 40],
+    clickable: true,
+    longClickable: false,
+    scrollable: false,
+    editable: false,
+    checkable: false,
+    checked: false,
+    selected: false,
+    enabled: true,
+    visible: true,
+    focused: false,
+    children: [],
+  };
+}
+
+test("a unique exact goal label wins over substring neighbours", () => {
+  const children = [textNode("0.0", 0, "Wi-Fi"), textNode("0.1", 1, "Точка доступа Wi-Fi")];
+  const root: UiNode = {
+    ...textNode("", 0, ""),
+    key: "",
+    depth: 0,
+    bounds: [0, 0, 200, 200],
+    clickable: false,
+    children,
+  };
+  const tree: TreeInfo = {
+    pkg: "com.example.app",
+    activity: "com.example.app/.Main",
+    screen: { width: 200, height: 200 },
+    rotation: 0,
+    density: 1,
+    ts: 1,
+    hash: "0000000000000001",
+    root,
+  };
+  const outcome = resolveCandidates(tree, { query: "Wi-Fi", action: "click" });
+  expect(outcome.ambiguous).toBe(false);
+  expect(outcome.candidate?.text).toBe("Wi-Fi");
+});
 
 const bridges: FakeBridge[] = [];
 
