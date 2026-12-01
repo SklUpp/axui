@@ -118,7 +118,10 @@ final class UiTree {
         } catch (RuntimeException ignored) {
             root = null;
         }
-        if (isForeignRoot(root, ownPkg) && !isOverlayRoot(root, windows)) {
+        // Prefer the active root only when it belongs to an application window.
+        // A transient system-UI window can be active while the app is focused.
+        if (isForeignRoot(root, ownPkg) && !isAccessibilityOverlayRoot(root, windows)
+                && isApplicationWindowRoot(root, windows)) {
             return root;
         }
         try {
@@ -165,24 +168,37 @@ final class UiTree {
         return root != null && (ownPkg.isEmpty() || !ownPkg.equals(text(root.getPackageName())));
     }
 
-    /** Third-party accessibility overlays must not become the dump root either. */
-    private static boolean isOverlayRoot(AccessibilityNodeInfo root, List<AccessibilityWindowInfo> windows) {
+    private static AccessibilityWindowInfo windowOf(AccessibilityNodeInfo root,
+                                                List<AccessibilityWindowInfo> windows) {
         if (windows == null) {
-            return false;
+            return null;
         }
         int id;
         try {
             id = root.getWindowId();
         } catch (RuntimeException ignored) {
-            return false;
+            return null;
         }
         for (int i = 0; i < windows.size(); i++) {
             AccessibilityWindowInfo window = windows.get(i);
             if (window != null && window.getId() == id) {
-                return isAccessibilityOverlay(window);
+                return window;
             }
         }
-        return false;
+        return null;
+    }
+
+    private static boolean isApplicationWindowRoot(AccessibilityNodeInfo root,
+                                                   List<AccessibilityWindowInfo> windows) {
+        AccessibilityWindowInfo window = windowOf(root, windows);
+        return window != null && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION;
+    }
+
+    /** Third-party accessibility overlays must not become the dump root either. */
+    private static boolean isAccessibilityOverlayRoot(AccessibilityNodeInfo root,
+                                                      List<AccessibilityWindowInfo> windows) {
+        AccessibilityWindowInfo window = windowOf(root, windows);
+        return window != null && isAccessibilityOverlay(window);
     }
 
     private static boolean isAccessibilityOverlay(AccessibilityWindowInfo window) {
