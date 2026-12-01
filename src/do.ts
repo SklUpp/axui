@@ -660,10 +660,9 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             if (!segment.app) throw new UsageError(`segment ${index + 1}: open needs an app`);
             const pkg = await resolveAppPkg(client, segment.app);
             tree = tree ?? (await dumpTree(client));
-            const verified = true;
-            if (tree.pkg !== pkg) stepWarnings.push(`dry-run: launch not executed; current foreground is ${tree.pkg}`);
+            stepWarnings.push(`dry-run: launch not executed; current foreground is ${tree.pkg}`);
             flowSteps.push({ launch: { app: pkg } });
-            steps.push({ action: "open", target: pkg, ok: verified, ms: Date.now() - started, verified, warnings: stepWarnings });
+            steps.push({ action: "open", target: pkg, ok: true, ms: Date.now() - started, verified: false, warnings: stepWarnings });
             break;
           }
           case "swipe": {

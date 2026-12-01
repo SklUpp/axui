@@ -120,7 +120,8 @@ describe("ax do", () => {
     expect(doc.ok).toBe(true);
     const steps = list(doc.steps).map(obj);
     expect(steps).toHaveLength(2);
-    expect(steps[0]?.verified).toBe(true);
+    expect(steps[0]?.verified).toBe(false);
+    expect(list(steps[0]?.warnings).join(" ")).toContain("launch not executed");
     expect(fake.state.screen).toBe("login");
     expect(fake.state.lastAction).toBeNull();
     const flow = obj(doc.flow);
