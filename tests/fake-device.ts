@@ -20,7 +20,22 @@ export const TOKEN = "0123456789abcdef";
 
 export interface FakeState {
   pkg: string;
-  screen: "login" | "welcome" | "settings" | "generic" | "dupes" | "row" | "headerrow";
+  screen:
+    | "login"
+    | "welcome"
+    | "settings"
+    | "generic"
+    | "dupes"
+    | "row"
+    | "headerrow"
+    | "child"
+    | "list"
+    | "dialog"
+    | "scoped"
+    | "dupids"
+    | "dupedit"
+    | "scopetext"
+    | "relaunch";
   fields: Record<string, string>;
   focusedKey: string;
   toast: string | null;
@@ -42,6 +57,12 @@ export interface FakeState {
   lock: { message: string; expiresAt: number; overlay: "accessibility" | "application" } | null;
   lockFails: boolean;
   delayedNode: { text: string; readyAt: number } | null;
+  resetOnLaunch: boolean;
+  relaunchScreen: "relaunch" | null;
+  relaunched: boolean;
+  launchScreen: "scoped" | "login" | "welcome" | null;
+  lastSetKey: string;
+  scopedText: boolean;
   display: { width: number; height: number; rotation: number; density: number; fold: string };
 }
 
@@ -70,6 +91,12 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     lock: null,
     lockFails: false,
     delayedNode: null,
+    resetOnLaunch: false,
+    relaunchScreen: null,
+    relaunched: false,
+    launchScreen: null,
+    lastSetKey: "",
+    scopedText: false,
     display: { width: 1080, height: 2400, rotation: 0, density: 2.75, fold: "unknown" },
     ...overrides,
   };
@@ -246,6 +273,120 @@ function rowScreen(state: FakeState): UiNode {
   ]);
 }
 
+function childScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.TextView", text: "Child screen", bounds: [100, 200, 980, 320] }),
+  ]);
+}
+
+function listScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.TextView", text: "List", bounds: [100, 200, 980, 320] }),
+    node({
+      cls: "android.widget.Button",
+      text: "Target row",
+      clickable: true,
+      bounds: [100, 400, 980, 520],
+    }),
+  ]);
+}
+
+function dialogScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.TextView", text: "Allow access?", bounds: [100, 200, 980, 320] }),
+    node({ cls: "android.widget.Button", text: "Allow", clickable: true, bounds: [100, 400, 520, 520] }),
+    node({ cls: "android.widget.Button", text: "Don't allow", clickable: true, bounds: [560, 400, 980, 520] }),
+  ]);
+}
+
+function scopedScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.LinearLayout", id: "scope", bounds: [0, 100, 1080, 700] }, [
+      node({
+        cls: "android.widget.Button",
+        id: "open-in",
+        text: "Open",
+        clickable: true,
+        bounds: [100, 300, 980, 420],
+      }),
+    ]),
+    node({
+      cls: "android.widget.Button",
+      id: "open-out",
+      text: "Open",
+      clickable: true,
+      bounds: [100, 900, 980, 1020],
+    }),
+  ]);
+}
+
+function dupIdScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({
+      cls: "android.widget.Button",
+      id: "title",
+      text: "First title",
+      clickable: true,
+      bounds: [100, 300, 980, 420],
+    }),
+    node({
+      cls: "android.widget.Button",
+      id: "title",
+      text: "Second title",
+      clickable: true,
+      bounds: [100, 900, 980, 1020],
+    }),
+  ]);
+}
+
+function dupEditScreen(state: FakeState): UiNode {
+  const value = state.fields.field;
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({
+      cls: "android.widget.EditText",
+      id: "field",
+      text: value ?? "one",
+      editable: true,
+      bounds: [100, 300, 980, 420],
+    }),
+    node({
+      cls: "android.widget.EditText",
+      id: "field",
+      text: value ?? "two",
+      editable: true,
+      bounds: [100, 600, 980, 720],
+    }),
+  ]);
+}
+
+function scopeTextScreen(state: FakeState): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.LinearLayout", id: "scope", bounds: [0, 100, 1080, 900] }, [
+      node({ cls: "android.widget.Button", text: "Go", clickable: true, bounds: [100, 300, 980, 420] }),
+      ...(state.scopedText
+        ? [node({ cls: "android.widget.TextView", text: "Done", bounds: [100, 500, 980, 620] })]
+        : []),
+    ]),
+    node({ cls: "android.widget.TextView", text: "Welcome", bounds: [100, 1500, 980, 1620] }),
+  ]);
+}
+
+function relaunchScreen(state: FakeState): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.TextView", text: "Continue setup", bounds: [100, 200, 980, 320] }),
+    node({
+      cls: "android.widget.EditText",
+      id: "username",
+      text: state.fields.username ?? "",
+      editable: true,
+      bounds: [100, 400, 980, 520],
+    }),
+    ...(state.relaunched
+      ? [node({ cls: "android.widget.Button", text: "Continue", clickable: true, bounds: [100, 600, 980, 720] })]
+      : []),
+  ]);
+}
+
 function genericScreen(pkg: string): UiNode {
   return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
     node({ cls: "android.widget.TextView", text: pkg, bounds: [100, 200, 980, 320] }),
@@ -323,7 +464,23 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
               ? rowScreen(state)
               : state.screen === "headerrow"
                 ? headerRowScreen()
-                : genericScreen(state.pkg);
+                : state.screen === "child"
+                  ? childScreen()
+                  : state.screen === "list"
+                    ? listScreen()
+                    : state.screen === "dialog"
+                      ? dialogScreen()
+                      : state.screen === "scoped"
+                        ? scopedScreen()
+                        : state.screen === "relaunch"
+                          ? relaunchScreen(state)
+                          : state.screen === "dupids"
+                            ? dupIdScreen()
+                            : state.screen === "dupedit"
+                              ? dupEditScreen(state)
+                              : state.screen === "scopetext"
+                                ? scopeTextScreen(state)
+                                : genericScreen(state.pkg);
   if (state.delayedNode && Date.now() >= state.delayedNode.readyAt) {
     root.children.push(
       node({ cls: "android.widget.Button", text: state.delayedNode.text, clickable: true, bounds: [100, 1200, 980, 1300] }),
@@ -522,6 +679,23 @@ function tap(state: FakeState, n: UiNode): void {
     state.toast = "Opening network settings";
   } else if (n.text === "OK") {
     state.toast = "ok";
+  } else if (n.text === "Target row") {
+    state.screen = "welcome";
+  } else if (n.text === "Don't allow") {
+    state.screen = "list";
+  } else if (n.id === "open-in") {
+    state.screen = "welcome";
+  } else if (n.id === "open-out") {
+    state.toast = "outside scope";
+  } else if (n.text === "Go") {
+    state.scopedText = true;
+  } else if (n.text === "Open") {
+    state.screen = "welcome";
+  } else if (n.id === "title") {
+    state.screen = "welcome";
+  } else if (n.text === "Continue") {
+    if (state.relaunched && state.fields.username === "bob") state.screen = "welcome";
+    else state.toast = "continue blocked";
   }
 }
 
@@ -677,6 +851,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       if (!found.editable) return { ok: false, code: "not_found", error: `${key} is not editable` };
       const text = textOf(args, "text") ?? "";
       state.fields[found.id] = text;
+      state.lastSetKey = found.key;
       state.lastAction = `setText:${found.id}=${text}`;
       return { ok: true, value: { key: found.key, text } };
     }
@@ -708,6 +883,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       if (name === "back") {
         if (state.screen === "welcome") state.screen = "login";
         else if (state.screen === "settings") state.screen = "generic";
+        else if (state.screen === "child") state.screen = "list";
       }
       return { ok: true, value: { name } };
     }
@@ -715,7 +891,12 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       const pkg = textOf(args, "pkg");
       if (!pkg) return { ok: false, code: "bad_request", error: "pkg required" };
       state.pkg = pkg;
-      state.screen = pkg === PKG ? "login" : pkg === SETTINGS ? "settings" : "generic";
+      state.screen =
+        state.relaunchScreen ??
+        state.launchScreen ??
+        (pkg === PKG ? "login" : pkg === SETTINGS ? "settings" : "generic");
+      if (state.relaunchScreen !== null) state.relaunched = true;
+      if (state.resetOnLaunch) state.fields = { username: "", password: "" };
       state.toast = null;
       return { ok: true, value: { pkg, ms: 1 } };
     }

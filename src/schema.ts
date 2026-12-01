@@ -47,7 +47,7 @@ export const SCHEMA: SchemaDoc = {
   version: "0.1.0",
   exitCodes: {
     "0": "ok",
-    "1": "device or operation error",
+    "1": "device or operation error, ambiguous target, exhausted recovery, or missing scope",
     "2": "usage error",
     "3": "bridge unreachable or unauthorized",
     "4": "timeout",
@@ -147,7 +147,9 @@ export const SCHEMA: SchemaDoc = {
       name: "auto",
       summary: "Execute a deterministic goal (open/click/type/wait/swipe/scroll) with verification.",
       usage:
-        'ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--shot-on-fail] [--json]',
+        'ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
+        '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
+        '          [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
@@ -155,6 +157,17 @@ export const SCHEMA: SchemaDoc = {
         { name: "timeout", type: "number", default: 30000 },
         { name: "max-scroll", type: "number", default: 5 },
         { name: "max-actions", type: "number", default: 25 },
+        { name: "max-recover", type: "number", default: 2, note: "recovery actions per step" },
+        { name: "max-back", type: "number", default: 2, note: "BACK presses per run" },
+        { name: "app", type: "string", note: "launch this package or label first" },
+        { name: "within", type: "string", note: "scope target lookup and scrolling" },
+        { name: "strict", type: "boolean", note: "fail ambiguous targets (default)" },
+        { name: "first", type: "boolean", note: "act on the top ambiguous candidate" },
+        { name: "no-back", type: "boolean", note: "disable the BACK recovery rung" },
+        { name: "no-dismiss", type: "boolean", note: "disable allowlisted dialog dismissal" },
+        { name: "journal", type: "string", note: "append JSONL attempts to this path" },
+        { name: "sid", type: "string", note: "explicit accessibility node id" },
+        { name: "node", type: "string", note: "explicit tree key" },
         { name: "keep", type: "boolean", note: "keep the temp audit flow" },
         { name: "shot-on-fail", type: "boolean", note: "write a temp PNG when the run fails" },
         JSON_FLAG,
@@ -165,13 +178,16 @@ export const SCHEMA: SchemaDoc = {
       name: "flow",
       summary: "Run, record, or scaffold a JSON flow file.",
       usage:
-        "ax flow run <flow.json> [--lock] [--var k=v ...] [--json]\n" +
+        "ax flow run <flow.json> [--lock] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]\n" +
         "ax flow record [-o flow.json] [--duration 15000] [--json]\n" +
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
       flags: [
         { name: "lock", type: "boolean", note: "run: block user input until the run ends" },
         { name: "var", type: "string", note: "run: template variable k=v" },
+        { name: "within", type: "string", note: "run: scope every target lookup" },
+        { name: "journal", type: "string", note: "run: append JSONL attempts to this path" },
+        { name: "shot-on-fail", type: "boolean", note: "run: capture a PNG on failed attempts" },
         { name: "o", type: "string" },
         { name: "output", type: "string" },
         { name: "duration", type: "number", default: 15000, note: "record: clamped to 500..120000 ms" },

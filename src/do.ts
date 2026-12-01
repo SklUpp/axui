@@ -18,6 +18,7 @@ import {
   typeText,
   waitForSelector,
 } from "./ops.ts";
+import { expectOf } from "./api.ts";
 import { AxSelect } from "./select.ts";
 import {
   analyzeTree,
@@ -25,7 +26,21 @@ import {
   writeTempFlow,
   type MatchInfo,
 } from "./analyze.ts";
-import type { Bounds, Flow, FlowStep, Selector, TreeInfo, UiNode } from "./types.ts";
+import {
+  AmbiguousError,
+  ExhaustedError,
+  Journal,
+  RecoveryTimeoutError,
+  candidateViews,
+  findByKey,
+  nodeInScope,
+  resolveCandidates,
+  runWithRecovery,
+  scrollableWithin,
+  type AttemptRecord,
+  type CandidateView,
+} from "./recover.ts";
+import type { Bounds, Flow, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
 
 export type DoAction = "open" | "click" | "long" | "type" | "wait" | "swipe";
 export type SwipeDirection = "up" | "down" | "left" | "right";
@@ -47,6 +62,19 @@ export interface DoOptions {
   maxActions?: number;
   keep?: boolean;
   lock?: boolean;
+  /** R1: launch this app (pkg or label) before the first segment. */
+  app?: string;
+  within?: Selector;
+  strict?: boolean;
+  first?: boolean;
+  maxRecover?: number;
+  maxBack?: number;
+  allowBack?: boolean;
+  allowDismiss?: boolean;
+  journal?: string;
+  shotOnFail?: boolean;
+  sid?: string;
+  node?: string;
 }
 
 export interface DoStepResult {
@@ -57,6 +85,8 @@ export interface DoStepResult {
   verified: boolean;
   selector?: Selector;
   warnings?: string[];
+  attempts?: number;
+  recovered?: boolean;
 }
 
 export interface DoResult {
@@ -68,6 +98,11 @@ export interface DoResult {
   flow: Flow;
   tempPath: string;
   kept: boolean;
+  code?: string;
+  step?: number | string;
+  candidates?: CandidateView[];
+  observed?: Observed;
+  attempts?: AttemptRecord[];
 }
 
 const DIRECTIONS: readonly SwipeDirection[] = ["up", "down", "left", "right"];
@@ -81,6 +116,10 @@ class DoAbort extends Error {
   constructor(
     readonly exitCode: number,
     message: string,
+    readonly code?: string,
+    readonly candidates?: CandidateView[],
+    readonly observed?: Observed,
+    readonly attempts?: AttemptRecord[],
   ) {
     super(message);
     this.name = "DoAbort";
@@ -306,9 +345,25 @@ function swipePoints(bounds: Bounds, direction: SwipeDirection): { x1: number; y
   return { x1: cx - wide, y1: cy, x2: cx + wide, y2: cy };
 }
 
-function scrollBounds(tree: TreeInfo): Bounds {
+function scrollBounds(tree: TreeInfo, within?: Selector): Bounds {
+  if (within !== undefined) {
+    const scope = AxSelect.first(tree.root, within);
+    if (scope) return scope.node.bounds;
+  }
   const scrollable = findScrollable(tree.root);
   return scrollable ? scrollable.bounds : [0, 0, tree.screen.width, tree.screen.height];
+}
+
+function assertScope(tree: TreeInfo, within: Selector | undefined): void {
+  if (within === undefined) return;
+  if (AxSelect.first(tree.root, within) !== null) return;
+  throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(within)}`, "scope_not_found");
+}
+
+async function clickNode(client: BridgeClient, node: UiNode, long: boolean, deadline: number): Promise<void> {
+  const timeoutMs = Math.min(4000, Math.max(1, deadline - Date.now()));
+  const res = await client.call("click", { key: node.key, long, expect: expectOf(node) }, timeoutMs);
+  checkResult(res);
 }
 
 function sameSelector(a: Selector, b: Selector): boolean {
@@ -466,14 +521,59 @@ async function locate(
   client: BridgeClient,
   query: string,
   action: "click" | "long" | "type" | "wait",
-  opts: { maxScroll: number; deadline: number; scrollAction: () => void; locked: boolean },
+  opts: {
+    maxScroll: number;
+    deadline: number;
+    scrollAction: () => void;
+    locked: boolean;
+    within?: Selector;
+    strict?: boolean;
+    first?: boolean;
+    sid?: string;
+    node?: string;
+  },
 ): Promise<Located> {
   const warnings: string[] = [];
   let scrolls = 0;
   let tree = await dumpTree(client);
   for (;;) {
     const analysis = analyzeTree(tree, { query });
-    const attempts = buildAttempts(tree, analysis.matches, action);
+    const resolved = resolveCandidates(tree, {
+      query,
+      action,
+      ...(opts.within === undefined ? {} : { within: opts.within }),
+      strict: opts.strict !== false,
+      first: opts.first === true,
+      ...(opts.sid === undefined ? {} : { sid: opts.sid }),
+      ...(opts.node === undefined ? {} : { node: opts.node }),
+    });
+    if (resolved.scopeMissing) {
+      throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(opts.within ?? [])}`, "scope_not_found");
+    }
+    if (resolved.ambiguous && opts.first !== true) {
+      throw new AmbiguousError(candidateViews(resolved.candidates), resolved.observed);
+    }
+    const scopedMatches =
+      opts.within === undefined
+        ? analysis.matches
+        : analysis.matches.filter((match) => {
+            const node = findByKey(tree.root, match.key);
+            return node !== null && nodeInScope(tree, node, opts.within as Selector);
+          });
+    let attempts = buildAttempts(tree, scopedMatches, action);
+    if (resolved.candidate) {
+      const chosen = resolved.candidate;
+      const primaryAttempt: Attempt = {
+        selector: chosen.selector,
+        unique: true,
+        matchKey: chosen.matchNode.key,
+        warnings: resolved.ambiguous ? ["ambiguous target; acted on the top candidate (--first)"] : [],
+        target: chosen.node,
+        direct: chosen.node.key === chosen.matchNode.key,
+        area: boundsArea(chosen.node.bounds),
+      };
+      attempts = [primaryAttempt, ...attempts.filter((entry) => entry.matchKey !== chosen.matchNode.key)];
+    }
     if (attempts.length > 0) {
       const primary = attempts[0];
       if (analysis.matches.length > 1 && primary) {
@@ -500,7 +600,7 @@ async function locate(
           : `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s)`,
       );
     }
-    const scrollable = findScrollable(tree.root);
+    const scrollable = scrollableWithin(tree, opts.within) ?? null;
     if (!scrollable) {
       throw new DoAbort(
         action === "wait" ? 4 : 1,
@@ -631,16 +731,25 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
   if (!Number.isInteger(maxScroll) || maxScroll < 0) throw new UsageError("maxScroll must be a non-negative integer");
   const maxActions = options.maxActions ?? DEFAULT_MAX_ACTIONS;
   if (!Number.isInteger(maxActions) || maxActions < 0) throw new UsageError("maxActions must be a non-negative integer");
+  const maxRecover = options.maxRecover ?? 2;
+  if (!Number.isInteger(maxRecover) || maxRecover < 0) throw new UsageError("maxRecover must be a non-negative integer");
+  const maxBack = options.maxBack ?? 2;
+  if (!Number.isInteger(maxBack) || maxBack < 0) throw new UsageError("maxBack must be a non-negative integer");
   const deadline = Date.now() + timeoutMs;
   const dryRun = options.dryRun === true;
+  const within = options.within && options.within.length > 0 ? options.within : undefined;
+  const journal = new Journal(options.journal);
 
   const steps: DoStepResult[] = [];
   const warnings: string[] = [];
   const errors: string[] = [];
   const flowSteps: FlowStep[] = [];
+  const completedSegments: DoSegment[] = [];
+  let lastFailed: { steps: DoStepResult[]; flow: FlowStep[]; warnings: string[] } | null = null;
+  const budgetState = { scrolls: 0, backs: 0, relaunches: 0 };
   let actions = 0;
   const countAction = (): number => {
-    if (actions >= maxActions) throw new DoAbort(1, `max-actions ${maxActions} reached`);
+    if (actions >= maxActions) throw new DoAbort(1, `max-actions ${maxActions} reached`, "budget");
     actions++;
     return actions;
   };
@@ -648,8 +757,23 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     countAction();
   };
 
+  const truncate = (mark: { steps: number; flow: number; warnings: number }): void => {
+    steps.length = mark.steps;
+    flowSteps.length = mark.flow;
+    warnings.length = mark.warnings;
+  };
+  const mark = (): { steps: number; flow: number; warnings: number } => ({
+    steps: steps.length,
+    flow: flowSteps.length,
+    warnings: warnings.length,
+  });
+
   try {
     if (dryRun) {
+      if (options.app !== undefined) {
+        flowSteps.push({ launch: { app: options.app } });
+        warnings.push(`dry-run: launch of ${JSON.stringify(options.app)} not executed`);
+      }
       let tree: TreeInfo | null = null;
       for (const [index, segment] of segments.entries()) {
         const started = Date.now();
@@ -668,7 +792,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           case "swipe": {
             if (!segment.direction) throw new UsageError(`segment ${index + 1}: swipe needs a direction`);
             tree = tree ?? (await dumpTree(client));
-            const points = swipePoints(scrollBounds(tree), segment.direction);
+            if (within !== undefined) assertScope(tree, within);
+            const points = swipePoints(scrollBounds(tree, within), segment.direction);
             flowSteps.push({ swipe: { ...points, ms: 300 } });
             steps.push({ action: "swipe", target, ok: true, ms: Date.now() - started, verified: false, warnings: stepWarnings });
             break;
@@ -691,6 +816,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             const query = segment.target;
             if (!query) throw new UsageError(`segment ${index + 1}: ${segment.action} needs a target`);
             tree = tree ?? (await dumpTree(client));
+            if (within !== undefined) assertScope(tree, within);
             const currentTree = tree;
             const analysis = analyzeTree(currentTree, { query });
             const action = segment.action === "long" ? "long" : segment.action;
@@ -743,11 +869,42 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       }
     }
 
-    for (const [index, segment] of segments.entries()) {
-      if (Date.now() >= deadline) throw new DoAbort(4, `timeout before segment ${index + 1}`);
+    let appPkg = "";
+    if (options.app !== undefined) {
+      appPkg = await resolveAppPkg(client, options.app);
+      countAction();
+      await launchApp(client, appPkg, { timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+      const tree = await dumpTree(client);
+      const verified = tree.pkg === appPkg;
+      steps.push({
+        action: "open",
+        target: appPkg,
+        ok: verified,
+        ms: 0,
+        verified,
+        warnings: [],
+      });
+      flowSteps.push({ launch: { app: appPkg } });
+      completedSegments.push({ action: "open", app: appPkg });
+      if (!verified) throw new DoAbort(1, `open ${JSON.stringify(options.app)} landed on ${tree.pkg}`);
+    }
+
+    const executeSegment = async (segment: DoSegment, index: number): Promise<void> => {
+      if (Date.now() >= deadline) throw new DoAbort(4, `timeout before segment ${index + 1}`, "timeout");
       const started = Date.now();
       const target = targetLabel(segment);
       const stepWarnings: string[] = [];
+      const locateOptions = {
+        maxScroll,
+        deadline,
+        scrollAction,
+        locked,
+        ...(within === undefined ? {} : { within }),
+        strict: options.strict !== false,
+        first: options.first === true,
+        ...(options.sid === undefined ? {} : { sid: options.sid }),
+        ...(options.node === undefined ? {} : { node: options.node }),
+      };
       switch (segment.action) {
         case "open": {
           if (!segment.app) throw new UsageError(`segment ${index + 1}: open needs an app`);
@@ -765,12 +922,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         case "long": {
           const query = segment.target;
           if (!query) throw new UsageError(`segment ${index + 1}: ${segment.action} needs a target`);
-          const located = await locate(client, query, segment.action, {
-            maxScroll,
-            deadline,
-            scrollAction,
-            locked,
-          });
+          if (within !== undefined) assertScope(await dumpTree(client), within);
+          const located = await locate(client, query, segment.action, locateOptions);
           stepWarnings.push(...located.warnings);
           const primary = located.attempts[0];
           if (!primary) throw new DoAbort(1, `not found: ${JSON.stringify(query)}`);
@@ -780,30 +933,40 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             located.attempts.slice(1),
             segment.action === "long" ? "long" : "click",
           );
-          const candidates = alternatives.length > 0 ? [primary.selector, alternatives[0] as Selector] : [primary.selector];
+          const choices: { selector: Selector; target: UiNode | undefined }[] = [
+            { selector: primary.selector, target: primary.target },
+          ];
+          for (const alternative of alternatives) {
+            if (AxSelect.find(located.tree.root, alternative, { limit: 2 }).length === 1) {
+              choices.push({ selector: alternative, target: undefined });
+            }
+          }
           let verified = false;
-          let selector: Selector | undefined;
-          for (const [attemptIndex, candidate] of candidates.entries()) {
-            if (Date.now() >= deadline) throw new DoAbort(4, `timeout during click ${JSON.stringify(query)}`);
+          const selector: Selector | undefined = primary.selector;
+          for (const [attemptIndex, choice] of choices.entries()) {
+            if (Date.now() >= deadline) throw new DoAbort(4, `timeout during click ${JSON.stringify(query)}`, "timeout");
             countAction();
-            selector = candidate;
             const beforeTree = await dumpTree(client);
             const before = snapshot(beforeTree);
-            const beforePresent = AxSelect.first(beforeTree.root, candidate) !== null;
+            const beforePresent = AxSelect.first(beforeTree.root, choice.selector) !== null;
             try {
-              await clickSelector(client, candidate, {
-                long: segment.action === "long",
-                timeoutMs: Math.min(4000, Math.max(1, deadline - Date.now())),
-              });
+              if (choice.target) {
+                await clickNode(client, choice.target, segment.action === "long", deadline);
+              } else {
+                await clickSelector(client, choice.selector, {
+                  long: segment.action === "long",
+                  timeoutMs: Math.min(4000, Math.max(1, deadline - Date.now())),
+                });
+              }
             } catch (err) {
               if (!(err instanceof OpError)) throw err;
               stepWarnings.push(`attempt ${attemptIndex + 1} failed: ${err.message}`);
-              flowSteps.push({ click: { sel: candidate, ...(segment.action === "long" ? { long: true } : {}) } });
+              flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
               continue;
             }
-            const outcome = await pollForChange(client, before, candidate, beforePresent, deadline);
+            const outcome = await pollForChange(client, before, choice.selector, beforePresent, deadline);
             verified = outcome.changed;
-            flowSteps.push({ click: { sel: candidate, ...(segment.action === "long" ? { long: true } : {}) } });
+            flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
             if (verified) break;
             stepWarnings.push(`attempt ${attemptIndex + 1} did not change the screen`);
           }
@@ -816,56 +979,76 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             ...(selector ? { selector } : {}),
             warnings: stepWarnings,
           });
-          if (!verified) throw new DoAbort(1, `unverified: ${segment.action} ${JSON.stringify(query)}`);
+          if (!verified) throw new DoAbort(1, `unverified: ${segment.action} ${JSON.stringify(query)}`, "unverified");
           break;
         }
         case "type": {
           const query = segment.target;
           const text = segment.text ?? "";
-          let selectors: Selector[];
+          const choices: { selector: Selector; target: UiNode | undefined }[] = [];
           if (query === undefined) {
-            selectors = [[]];
+            choices.push({ selector: [], target: undefined });
           } else {
-            const located = await locate(client, query, "type", { maxScroll, deadline, scrollAction, locked });
+            if (within !== undefined) assertScope(await dumpTree(client), within);
+            const located = await locate(client, query, "type", locateOptions);
             stepWarnings.push(...located.warnings);
             const primary = located.attempts[0];
             if (!primary) throw new DoAbort(1, `not found: ${JSON.stringify(query)}`);
+            choices.push({ selector: primary.selector, target: primary.target });
             const alternatives = alternativeSelectors(located.tree, primary, located.attempts.slice(1), "type");
-            selectors = alternatives.length > 0 ? [primary.selector, alternatives[0] as Selector] : [primary.selector];
+            for (const alternative of alternatives) {
+              if (AxSelect.find(located.tree.root, alternative, { limit: 2 }).length === 1) {
+                choices.push({ selector: alternative, target: undefined });
+              }
+            }
           }
           let verified = false;
-          let selector: Selector | undefined;
-          for (const [attemptIndex, candidate] of selectors.entries()) {
-            if (Date.now() >= deadline) throw new DoAbort(4, `timeout during type ${JSON.stringify(text)}`);
+          const selector: Selector | undefined = choices[0]?.selector;
+          for (const [attemptIndex, choice] of choices.entries()) {
+            if (Date.now() >= deadline) throw new DoAbort(4, `timeout during type ${JSON.stringify(text)}`, "timeout");
             countAction();
-            selector = candidate;
             const beforeTree = await dumpTree(client);
-            const previousNode = candidate.length === 0
-              ? findFocusedEditable(beforeTree.root)
-              : AxSelect.find(beforeTree.root, candidate, { limit: 1 })[0]?.node ?? null;
+            const previousNode =
+              choice.target !== undefined
+                ? findByKey(beforeTree.root, choice.target.key)
+                : choice.selector.length === 0
+                  ? findFocusedEditable(beforeTree.root)
+                  : AxSelect.find(beforeTree.root, choice.selector, { limit: 1 })[0]?.node ?? null;
             const previous = previousNode?.text ?? "";
             try {
-              await typeText(client, {
-                selector: candidate,
-                text,
-                clear: true,
-                timeoutMs: Math.min(5000, Math.max(1, deadline - Date.now())),
-              });
+              if (choice.target) {
+                await typeText(client, {
+                  key: choice.target.key,
+                  text,
+                  clear: true,
+                  timeoutMs: Math.min(5000, Math.max(1, deadline - Date.now())),
+                });
+              } else {
+                await typeText(client, {
+                  selector: choice.selector,
+                  text,
+                  clear: true,
+                  timeoutMs: Math.min(5000, Math.max(1, deadline - Date.now())),
+                });
+              }
             } catch (err) {
               if (!(err instanceof OpError)) throw err;
               stepWarnings.push(`attempt ${attemptIndex + 1} failed: ${err.message}`);
-              flowSteps.push({ type: { sel: candidate, text, clear: true } });
+              flowSteps.push({ type: { sel: choice.selector, text, clear: true } });
               continue;
             }
             const tree = await dumpTree(client);
-            const focused = candidate.length === 0 ? findFocusedEditable(tree.root) : null;
-            const entries = focused
-              ? [{ node: focused }]
-              : AxSelect.find(tree.root, candidate, { limit: 1 });
+            const focused = choice.selector.length === 0 ? findFocusedEditable(tree.root) : null;
+            const chosen = choice.target === undefined ? null : findByKey(tree.root, choice.target.key);
+            const entries = chosen
+              ? [{ node: chosen }]
+              : focused
+                ? [{ node: focused }]
+                : AxSelect.find(tree.root, choice.selector, { limit: 1 });
             const check = verifyTyped(previous, entries[0]?.node.text ?? "", text);
             verified = check.verified;
             if (check.warning) stepWarnings.push(check.warning);
-            flowSteps.push({ type: { sel: candidate, text, clear: true } });
+            flowSteps.push({ type: { sel: choice.selector, text, clear: true } });
             if (verified) break;
             stepWarnings.push(`attempt ${attemptIndex + 1} did not set the expected text`);
           }
@@ -878,17 +1061,32 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             ...(selector ? { selector } : {}),
             warnings: stepWarnings,
           });
-          if (!verified) throw new DoAbort(1, `unverified: text not set in ${JSON.stringify(query ?? "focused field")}`);
+          if (!verified) throw new DoAbort(1, `unverified: text not set in ${JSON.stringify(query ?? "focused field")}`, "unverified");
           break;
         }
         case "wait": {
           const query = segment.target;
           if (!query) throw new UsageError(`segment ${index + 1}: wait needs a target`);
           const tree = await dumpTree(client);
-          const analysis = analyzeTree(tree, { query });
-          const primary = analysis.matches
-            .map((match) => actionable(tree, match, "wait"))
-            .find((entry) => entry !== null);
+          const resolved = resolveCandidates(tree, {
+            query,
+            action: "wait",
+            ...(within === undefined ? {} : { within }),
+            strict: options.strict !== false,
+            first: options.first === true,
+          });
+          if (resolved.scopeMissing) {
+            throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(within ?? [])}`, "scope_not_found");
+          }
+          if (resolved.ambiguous && options.first !== true) {
+            throw new AmbiguousError(candidateViews(resolved.candidates), resolved.observed);
+          }
+          const primary = resolved.candidate
+            ? { selector: resolved.candidate.selector, warnings: [] as string[] }
+            : null;
+          if (within !== undefined && primary === null) {
+            throw new DoAbort(4, `timeout: ${JSON.stringify(query)} is not inside the --within scope`, "timeout");
+          }
           const selector = primary?.selector ?? [
             { textContains: query },
             { descContains: query },
@@ -909,19 +1107,20 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             selector,
             warnings: stepWarnings,
           });
-          if (!result.found) throw new DoAbort(4, `timeout: waiting for ${JSON.stringify(query)}`);
+          if (!result.found) throw new DoAbort(4, `timeout: waiting for ${JSON.stringify(query)}`, "timeout");
           break;
         }
         case "swipe": {
           if (!segment.direction) throw new UsageError(`segment ${index + 1}: swipe needs a direction`);
+          if (within !== undefined) assertScope(await dumpTree(client), within);
           const scrollGoal = segment.target?.startsWith("scroll ") === true;
           if (locked && !scrollGoal) {
-            throw new DoAbort(1, "gestures are unavailable while input is locked");
+            throw new DoAbort(1, "gestures are unavailable while input is locked", "locked");
           }
           countAction();
           const tree = await dumpTree(client);
           if (locked) {
-            const scrollable = findScrollable(tree.root);
+            const scrollable = scrollableWithin(tree, within);
             if (!scrollable) throw new DoAbort(1, "no scrollable container");
             const forward = segment.direction === "up";
             const before = snapshot(tree);
@@ -946,7 +1145,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             if (!verified) throw new DoAbort(1, `unverified: node scroll ${segment.target ?? ""} did not change the screen`);
             break;
           }
-          const points = swipePoints(scrollBounds(tree), segment.direction);
+          const points = swipePoints(scrollBounds(tree, within), segment.direction);
           const before = snapshot(tree);
           await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
           const verified = (await pollForChange(client, before, null, false, deadline)).changed;
@@ -963,18 +1162,114 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           break;
         }
       }
+    };
+
+    const attemptStep = async (segment: DoSegment, index: number): Promise<void> => {
+      const snapshotMark = mark();
+      try {
+        await executeSegment(segment, index);
+      } catch (err) {
+        lastFailed = {
+          steps: steps.slice(snapshotMark.steps),
+          flow: flowSteps.slice(snapshotMark.flow),
+          warnings: warnings.slice(snapshotMark.warnings),
+        };
+        truncate(snapshotMark);
+        throw err;
+      }
+    };
+
+    const replay = async (): Promise<void> => {
+      if (appPkg === "") throw new DoAbort(1, "relaunch needs --app");
+      await launchApp(client, appPkg, { timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+      const replayMark = mark();
+      try {
+        for (const segment of completedSegments) await attemptStep(segment, 0);
+      } finally {
+        truncate(replayMark);
+      }
+    };
+
+    for (const [index, segment] of segments.entries()) {
+      const target = targetLabel(segment);
+      const outcome = await runWithRecovery({
+            client,
+            journal,
+            step: index + 1,
+            action: segment.action,
+            ...(target === undefined ? {} : { target }),
+            ...(target === undefined ? {} : { selector: [{ textContains: target }] }),
+            budgets: {
+              deadline,
+              maxRecover,
+              maxScroll,
+              maxBack,
+              maxRelaunch: 1,
+              allowBack: options.allowBack !== false,
+              allowDismiss: options.allowDismiss !== false,
+              allowRelaunch: options.app !== undefined,
+              ...(within === undefined ? {} : { within }),
+              countAction,
+              state: budgetState,
+            },
+            attempt: () => attemptStep(segment, index),
+            relaunch: replay,
+            shotOnFail: options.shotOnFail === true,
+          });
+      const step = steps[steps.length - 1];
+      if (step && outcome.attempts > 1) {
+        step.attempts = outcome.attempts;
+        step.recovered = true;
+      }
+      completedSegments.push(segment);
     }
     return makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
   } catch (err) {
     if (err instanceof BridgeError) throw err;
     if (err instanceof UsageError) throw err;
+    if (err instanceof AmbiguousError) {
+      errors.push(err.message);
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 1);
+      result.code = "ambiguous";
+      result.candidates = err.candidates;
+      result.observed = err.observed;
+      return result;
+    }
+    if (err instanceof ExhaustedError) {
+      errors.push(err.message);
+      const failed = lastFailed;
+      if (failed) {
+        steps.push(...failed.steps);
+        flowSteps.push(...failed.flow);
+        warnings.push(...failed.warnings);
+      }
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 1);
+      result.code = "exhausted";
+      result.step = err.step;
+      result.observed = err.observed;
+      result.attempts = err.attempts;
+      return result;
+    }
+    if (err instanceof RecoveryTimeoutError) {
+      errors.push(err.message);
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 4);
+      result.code = "timeout";
+      return result;
+    }
     if (err instanceof DoAbort) {
       errors.push(err.message);
-      return makeResult({ steps, warnings, errors, flowSteps, goal }, options, err.exitCode);
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, err.exitCode);
+      if (err.code !== undefined) result.code = err.code;
+      if (err.candidates !== undefined) result.candidates = err.candidates;
+      if (err.observed !== undefined) result.observed = err.observed;
+      if (err.attempts !== undefined) result.attempts = err.attempts;
+      return result;
     }
     if (err instanceof OpError) {
       errors.push(`${err.code}: ${err.message}`);
-      return makeResult({ steps, warnings, errors, flowSteps, goal }, options, err.code === "timeout" ? 4 : 1);
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, err.code === "timeout" ? 4 : 1);
+      result.code = err.code;
+      return result;
     }
     throw err;
   }

@@ -54,7 +54,7 @@ import { analyzeScreen, renderAnalyze } from "./analyze.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
 import { SCHEMA } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
-import { AxSelect, parseSelectorInput } from "./select.ts";
+import { AxSelect, parseSelectorInput, shorthandSelector } from "./select.ts";
 import type {
   ActAction,
   ActArgs,
@@ -86,9 +86,11 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
                                            --depth/--interactive/--since require --full
   ax act <action> [target flags] [--json]  one verified action
   ax act --steps '<json|@file|->' [--json] ordered device-side steps in one round trip
-  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--shot-on-fail] [--json]
+  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+            [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
+            [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
-  ax flow run <flow.json> [--lock] [--var k=v ...] [--json]
+  ax flow run <flow.json> [--lock] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
   ax script <file.js> [args...]
@@ -1560,7 +1562,7 @@ async function cmdScript(rest: string[]): Promise<number> {
 
 async function cmdFlow(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "o", "output", "duration", "force"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "o", "output", "duration", "force", "journal", "shot-on-fail", "within"]);
   const sub = parsed.positionals[0];
   const selected = (allowed: readonly string[]): string[] => {
     const tokens: string[] = [];
@@ -1579,12 +1581,12 @@ async function cmdFlow(rest: string[]): Promise<number> {
     }
   };
   if (sub === "run") {
-    accept(["json", "var", "lock"]);
+    accept(["json", "var", "lock", "journal", "shot-on-fail", "within"]);
     if (parsed.positionals.length < 2) throw new UsageError("flow run needs a flow file");
     if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument ${parsed.positionals[2]}`);
     const file = parsed.positionals[1];
     if (file === undefined) throw new UsageError("flow run needs a flow file");
-    return cmdFlowRun([file, ...selected(["json", "var", "lock"])]);
+    return cmdFlowRun([file, ...selected(["json", "var", "lock", "journal", "shot-on-fail", "within"])]);
   }
   if (sub === "record") {
     accept(["json", "o", "output", "duration"]);
@@ -1602,7 +1604,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
 
 async function cmdFlowRun(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "journal", "shot-on-fail", "within"]);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
   const file = positionals[0];
   if (!file) throw new UsageError("flow needs a flow file");
@@ -1621,7 +1623,17 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   }
   if (typeof mod.runFlow !== "function") throw new OpError("unsupported", "flow.ts does not export runFlow");
   const client = clientFromEnv();
-  const opts: FlowOptions = { json: hasFlag(parsed.flags, "json"), vars };
+  const journal = flagValue(parsed.flags, "journal");
+  if (journal === "") throw new UsageError("--journal needs a path");
+  const withinRaw = flagValue(parsed.flags, "within");
+  if (withinRaw === "") throw new UsageError("--within needs a selector");
+  const opts: FlowOptions = {
+    json: hasFlag(parsed.flags, "json"),
+    vars,
+    ...(journal === undefined ? {} : { journal }),
+    ...(withinRaw === undefined ? {} : { within: shorthandSelector([withinRaw]) }),
+    shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
+  };
   const run = (): Promise<number> => mod.runFlow(client, file, opts);
   const code = hasFlag(parsed.flags, "lock")
     ? await withLock(client, { ...lockNotes(), signals: true }, run)
@@ -1691,8 +1703,19 @@ async function cmdAuto(rest: string[]): Promise<number> {
     "timeout",
     "max-scroll",
     "max-actions",
+    "max-recover",
+    "max-back",
     "lock",
     "shot-on-fail",
+    "app",
+    "within",
+    "strict",
+    "first",
+    "no-back",
+    "no-dismiss",
+    "journal",
+    "sid",
+    "node",
   ]);
   const goal = parsed.positionals.join(" ").trim();
   if (goal === "") throw new UsageError('auto needs a goal, e.g. ax auto "open Settings; click Wi-Fi"');
@@ -1702,6 +1725,22 @@ async function cmdAuto(rest: string[]): Promise<number> {
   if (maxScroll < 0) throw new UsageError("--max-scroll must be non-negative");
   const maxActions = intFlag(parsed.flags, "max-actions", 25) ?? 25;
   if (maxActions < 0) throw new UsageError("--max-actions must be non-negative");
+  const maxRecover = intFlag(parsed.flags, "max-recover", 2) ?? 2;
+  if (maxRecover < 0) throw new UsageError("--max-recover must be non-negative");
+  const maxBack = intFlag(parsed.flags, "max-back", 2) ?? 2;
+  if (maxBack < 0) throw new UsageError("--max-back must be non-negative");
+  const withinRaw = flagValue(parsed.flags, "within");
+  if (withinRaw === "") throw new UsageError("--within needs a selector");
+  if (hasFlag(parsed.flags, "strict") && hasFlag(parsed.flags, "first")) {
+    throw new UsageError("--strict and --first cannot be combined");
+  }
+  const within = withinRaw === undefined ? undefined : shorthandSelector([withinRaw]);
+  const app = flagValue(parsed.flags, "app");
+  if (app === "") throw new UsageError("--app needs a package or label");
+  const journal = flagValue(parsed.flags, "journal");
+  if (journal === "") throw new UsageError("--journal needs a path");
+  const sid = flagValue(parsed.flags, "sid");
+  const nodeKey = flagValue(parsed.flags, "node");
   const lock = hasFlag(parsed.flags, "lock");
   const dryRun = hasFlag(parsed.flags, "dry-run");
   if (lock && dryRun) log("lock: skipped during --dry-run");
@@ -1712,8 +1751,20 @@ async function cmdAuto(rest: string[]): Promise<number> {
     timeoutMs,
     maxScroll,
     maxActions,
+    maxRecover,
+    maxBack,
     keep: hasFlag(parsed.flags, "keep"),
     lock: lock && !dryRun,
+    ...(app === undefined ? {} : { app }),
+    ...(within === undefined ? {} : { within }),
+    strict: !hasFlag(parsed.flags, "first"),
+    first: hasFlag(parsed.flags, "first"),
+    allowBack: !hasFlag(parsed.flags, "no-back"),
+    allowDismiss: !hasFlag(parsed.flags, "no-dismiss"),
+    ...(journal === undefined ? {} : { journal }),
+    shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
+    ...(sid === undefined ? {} : { sid }),
+    ...(nodeKey === undefined ? {} : { node: nodeKey }),
   });
   const result = lock && !dryRun
     ? await withLock(client, { ...lockNotes(), signals: true }, run)
@@ -1726,6 +1777,11 @@ async function cmdAuto(rest: string[]): Promise<number> {
     out(
       JSON.stringify({
         ...doPublic(result),
+        ...(result.code === undefined ? {} : { code: result.code }),
+        ...(result.step === undefined ? {} : { step: result.step }),
+        ...(result.candidates === undefined ? {} : { candidates: result.candidates }),
+        ...(result.observed === undefined ? {} : { observed: result.observed }),
+        ...(result.attempts === undefined ? {} : { attempts: result.attempts }),
         exitCode: result.exitCode,
         flow: result.flow,
         ...(result.kept ? { flowPath: result.tempPath } : {}),

@@ -323,8 +323,10 @@ ax status [--json]                       /health summary
 ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
 ax act <action> [target flags] [--json]  one verified action; actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
 ax act --steps <json|@file|-> [--json]   ordered device-side steps in one round trip
-ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--shot-on-fail] [--json]
-ax flow run <flow.json> [--lock] [--var k=v ...] [--json]
+ax auto "<goal>" [--dry-run] [--keep] [--lock] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
+          [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
+ax flow run <flow.json> [--lock] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
 ax script <file.js> [args...]
@@ -375,7 +377,10 @@ is `type` for editable nodes, `scroll` for scroll-only nodes, otherwise `click` 
 clickable ancestor. Without `--query`, `ax inspect` prints the compact interactive map. No matches
 is still exit 0 with an empty list.
 
-`ax auto` executes a deterministic goal. Segments are separated by `;` or `->`:
+`ax auto` executes a deterministic goal. `--app` launches first; `--within` scopes
+resolution and scrolling; `--strict` (default) fails ambiguous targets, `--first`
+acts on the top candidate; `--max-recover`, `--no-back` and `--no-dismiss` tune the
+recovery ladder; `--journal` writes JSONL attempts. Segments are separated by `;` or `->`:
 
 ```
 open <pkg|app label>            resolve labels via apps (exact, then contains; ambiguous = exit 2)
@@ -409,7 +414,10 @@ input before the first action and unlocks in a `finally`, including errors and S
 A temp flow is written under the OS temp dir only with `--keep` (for audit); otherwise nothing is
 written. JSON output is one document with `ok`, `steps`, `warnings`,
 `errors`, `exitCode`, and `flow`; human notes go to stderr. Exit: `0` all segments verified, `1`
-unverified/not found, `2` usage/ambiguous/unsupported, `3` bridge unreachable, `4` timeout. MCP
+unverified/not found, `2` usage/unsupported, `3` bridge unreachable, `4` timeout, and
+`1` with `code:"ambiguous"`, `code:"exhausted"`, or `code:"scope_not_found"` for an
+ambiguous target, a spent recovery budget, or a `--within` scope that matched nothing.
+`--sid`/`--node` always win over scored matches. MCP
 `ax_auto` accepts the same intent as a schema-validated `steps` array instead of a string; MCP
 `ax_inspect` is its read-only screen-map counterpart.
 

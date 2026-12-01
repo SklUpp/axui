@@ -37,27 +37,29 @@ This page documents the step set and flow-level fields; the TypeScript shape is
 |---|---|
 | `name` | Flow name, reported in output. |
 | `app` | Optional default package for the flow. |
+| `restart` | `true` allows the `relaunch` recovery rung (launch the app and replay completed steps once). |
 | `vars` | String variables for `${var}` substitution. |
 | `guards` | Optional trap list evaluated before every step (max 8), see [Guards](#guards). |
 | `steps` | Ordered list of steps. |
 
 ## Steps
 
-Exactly **one** action key per step, plus optional `"id"` and `"onFail"`.
+Exactly **one** action key per step, plus optional `"id"`, `"onFail"`,
+`"recover"` and `"onAmbiguous"`.
 
 | Step | Fields |
 |---|---|
 | `launch` | `{ app, timeoutMs? }` — start app, wait until its window is active. |
 | `waitFor` | `{ sel, timeoutMs? }` — poll until a selector matches, else fail (exit 4). |
 | `waitGone` | `{ sel, timeoutMs? }` — poll until a selector matches nothing, else fail (exit 4, `selector still present`). |
-| `click` | `{ sel, long?, verifyGone?, verifyPkg?, verifyText?, timeoutMs? }` — click the first match (node action, coordinate fallback). With any `verify*` field the click goes through `act` (verify `timeoutMs` clamped to 0..55000) and `verified:false` fails with exit 5. |
+| `click` | `{ sel, long?, verifyGone?, verifyPkg?, verifyText?, timeoutMs? }` — click the resolved match (node action, coordinate fallback). A selector with several actionable matches fails as ambiguous unless the step sets `"onAmbiguous":"first"`. With any `verify*` field the click goes through `act` (verify `timeoutMs` clamped to 0..55000) and `verified:false` fails with exit 5. |
 | `type` | `{ sel?, key?, text, clear? }` — set text; omit `sel` to target the focused input. |
 | `swipe` | `{ x1, y1, x2, y2, ms? }` |
 | `key` | `{ name }` — `back`, `home`, `recents`, … |
 | `assert` | `{ sel?, exists?, gone?, pkg?, timeoutMs? }` — assert node presence (`exists` defaults to `true`), absence (`gone: true` or `exists: false`) and/or the foreground package. Failure exits 5. |
 | `assertApp` | `{ pkg }` — assert the foreground package. Failure exits 5. |
 | `retry` | `{ steps, attempts (1..5), delayMs? }` — run the nested steps; on any failure wait `delayMs` and re-run from the first nested step (nested `retry` is rejected). |
-| `setVar` | `{ name, sel?, field?, value? }` — set a variable to a literal (`value`) or to the first match's `text`/`desc`/`id`/`cls` (`sel` + `field`, default `text`). Later steps can use `${name}`. |
+| `setVar` | `{ name, sel?, field?, value? }` — set a variable to a literal (`value`) or to the resolved match's `text`/`desc`/`id`/`cls` (`sel` + `field`, default `text`). Ambiguous selectors follow the step's `onAmbiguous` rule. Later steps can use `${name}`. |
 | `screenshot` | `{ path?, var? }` — write a PNG (best effort; needs API 30+). At least one of `path` or `var` is required; without `path` a timestamped `axshot-*.png` is used and `var` stores the saved path for later `${var}` use. |
 | `sleep` | milliseconds (number). |
 | `toast` | string — print the message to stderr. |
@@ -68,6 +70,40 @@ matches everything. Conditions use the same fields as the CLI selectors
 (`text`, `textContains`, `textMatches`, `id`, `desc`, `cls`, `pkg`, boolean flags,
 `bounds*`, `depth`, `hasChild`, `not`, …) — see
 [PROTOCOL §3](PROTOCOL.md#3-selectors--evaluated-in-termux-never-on-the-device).
+
+## Recovery and ambiguity
+
+Every step retries through a bounded ladder after a failure: settle (wait idle up to
+750 ms), scroll inside the target screen, press BACK, dismiss an allowlisted safe
+dialog, then (only with flow `restart:true` or step `recover:{relaunch:true}`) launch
+the app again and replay completed steps once. Budgets: 5 scrolls, 2 BACK presses,
+1 relaunch per run; `recover` selects how many recovery actions may run per step.
+
+```json
+{ "click": { "sel": [{ "text": "Continue" }] },
+  "recover": { "back": true, "relaunch": true, "max": 3 } }
+```
+
+`recover:false` disables the ladder; `recover:true` uses the defaults (back enabled,
+relaunch off, max 2). A selector that matches more than one actionable node fails
+with `code:"ambiguous"` and the top candidates; `"onAmbiguous":"first"` acts on the
+top candidate with a warning. `--first` is the CLI equivalent for `ax auto`.
+Assertions keep exit 5; exhausted recovery exits 1 with `code:"exhausted"`.
+
+`flow run --within <selector>` scopes every target lookup and recovery scroll,
+including `waitFor`, `waitGone`, `assert`, click verification and guard selectors. When
+the scope selector matches nothing the run fails with `code:"scope_not_found"`
+(exit 1) instead of falling back to the whole screen. A nested step inside `retry`
+may not set `recover` (rejected with exit 2); nested steps still inherit `--within`.
+
+Ambiguity applies to label/id/desc selectors and duplicate ids. A structural-only
+selector (`pkg`, `clickable`, `bounds*`, `depth`, `hasChild`, `not`, …) that matches
+several nodes deliberately uses tree order (the first node in the tree) so older
+flows keep working. Scoped `verifyText` only accepts matching text inside `--within`.
+
+Use `--journal PATH` to append one JSON line per attempt
+(`ts,step,action,attempt,strategy,screenId,ok,ms`) and `--shot-on-fail` to capture
+a PNG on failed attempts.
 
 ## Variables
 
@@ -167,9 +203,12 @@ whose result later steps depend on.
 ```
 
 `--json` writes these lines to stdout. Fields: `index` (1-based), `step` (the `id` label
-when present), `ok`, `ms`, optional `value` and `error`. Without `--json`,
+when present), `ok`, `ms`, optional `value` and `error`. A recovered step adds
+`attempts` and `recovered:true`; ambiguity failures add `code:"ambiguous"`,
+`candidates` and `observed`; exhausted recovery adds `code:"exhausted"`, `attempts`
+and `observed`. Without `--json`,
 output is human-readable. A failing flow exits with the matching CLI code
-(`1` device error, `4` timeout, `5` assertion failure — see
+(`1` device error, ambiguity, exhaustion or missing scope, `4` timeout, `5` assertion failure — see
 [PROTOCOL §5](PROTOCOL.md#5-cli)).
 
 ## Scaffold

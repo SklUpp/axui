@@ -205,17 +205,17 @@ describe("ax auto", () => {
     expect(String(list(click?.warnings).join(" "))).toContain("attempt 1 did not change");
   });
 
-  test("does not retry a duplicate primary when no unique alternate exists", async () => {
+  test("identical duplicate targets are ambiguous by default", async () => {
     const fake = await bridge();
     fake.state.screen = "dupes";
     fake.state.clickFailures = 1;
     const result = await runCli(["auto", "click Ghost", "--json"], envFor(fake));
     expect(result.code).toBe(1);
     const doc = obj(JSON.parse(result.stdout));
+    expect(doc.code).toBe("ambiguous");
+    expect(list(doc.candidates)).toHaveLength(2);
     const clickSteps = list(obj(doc.flow).steps).map(obj).filter((step) => step.click !== undefined);
-    expect(clickSteps).toHaveLength(1);
-    const selectors = clickSteps.map((step) => JSON.stringify(obj(step.click).sel));
-    expect(new Set(selectors).size).toBe(selectors.length);
+    expect(clickSteps).toHaveLength(0);
   });
 
   test("empty hash snapshots detect text and checked mutations", async () => {

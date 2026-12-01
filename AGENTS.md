@@ -88,11 +88,18 @@ hash or package/sid/text/checked change), polling every ~175 ms for up to 1.5 s 
 transitions are not mistaken for failures. One unique alternate selector is retried; without one,
 only the primary is attempted.
 
-Autonomy is bounded: `--max-actions 25` (default), `--max-scroll 5`, `--timeout 30000`. It never
-invents click coordinates, never types unless the goal says so, and never presses back/home. It will
-change device settings when the goal explicitly asks. Exit 0 means every segment verified; 1
-unverified/not found; 2 usage/ambiguous/unsupported; 3 bridge unreachable; 4 timeout. The audit flow
-is written under the OS temp dir and removed unless `--keep`.
+Autonomy is bounded: `--max-actions 25` (default), `--max-scroll 5`, `--max-recover 2`,
+`--timeout 30000`. A failed segment now walks the recovery ladder (settle, scroll, BACK,
+allowlisted dialog dismiss, and relaunch via `auto --app` once per run) and verifies the
+postcondition again. Two exact targets are ambiguous: the run fails with `code:"ambiguous"`
+and the top candidates unless `--first` is given; `--within <selector>` scopes both matching
+and scrolling, and a scope that matches nothing fails with `code:"scope_not_found"`.
+`--sid`/`--node` always win over scored matches, and the chosen candidate is acted on by
+key rather than a fresh first-match lookup. `--journal PATH` appends one JSON line per attempt. It never invents click
+coordinates, never types unless the goal says so, and presses BACK only for recovery (disable
+with `--no-back`). Exit 0 means every segment verified; 1 unverified/not found/ambiguous/
+exhausted/scope_not_found; 2 usage/unsupported; 3 bridge unreachable; 4 timeout. The audit flow is written
+under the OS temp dir and removed unless `--keep`.
 
 ```
 ## 4. Why blind selector chains fail

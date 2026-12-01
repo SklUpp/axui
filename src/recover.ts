@@ -1,0 +1,972 @@
+// R1 recovery primitives shared by `auto` and `flow run`: scored target
+// resolution with ambiguity reporting, the bounded recovery ladder, and the
+// JSONL attempt journal. Device access stays in ops.ts; this module only
+// decides what to do next.
+// @ts-ignore shared/dialogs.js ships without TypeScript declarations.
+import DialogsRaw from "../shared/dialogs.js";
+import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { BridgeError, type BridgeClient } from "./client.ts";
+import {
+  analyzeTree,
+  resolveTarget,
+} from "./analyze.ts";
+import {
+  clickSelector,
+  dumpTree,
+  idle,
+  pressKey,
+  scroll,
+  screenshot,
+  swipe,
+} from "./ops.ts";
+import { OpError } from "./ops.ts";
+import { AxSelect } from "./select.ts";
+import type { Bounds, Condition, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
+
+export const SETTLE_TIMEOUT_MS = 750;
+export const SETTLE_QUIET_MS = 100;
+
+const KIND_SCORE = {
+  id: 95,
+  text: 100,
+  desc: 90,
+  cls: 50,
+} as const;
+
+const CONTAINS_SCORE = {
+  id: 55,
+  text: 70,
+  desc: 60,
+  cls: 40,
+} as const;
+
+export type CandidateKind = keyof typeof KIND_SCORE;
+
+export interface ResolveOptions {
+  action: "click" | "long" | "type" | "wait";
+  /** Free-text query from an `auto` goal segment. */
+  query?: string;
+  /** Selector from a flow step. */
+  selector?: Selector;
+  /** Explicit node id/key wins over every scored candidate. */
+  sid?: string;
+  node?: string;
+  within?: Selector | null;
+  strict?: boolean;
+  first?: boolean;
+}
+
+export interface ResolvedCandidate {
+  node: UiNode;
+  matchNode: UiNode;
+  key: string;
+  sid: string;
+  text: string;
+  desc: string;
+  cls: string;
+  bounds: Bounds;
+  score: number;
+  exact: boolean;
+  kind: CandidateKind;
+  inScope: boolean;
+  selector: Selector;
+}
+
+export interface CandidateView {
+  key: string;
+  sid: string;
+  text: string;
+  desc: string;
+  cls: string;
+  bounds: Bounds;
+  score: number;
+}
+
+export interface ResolveOutcome {
+  candidate: ResolvedCandidate | null;
+  candidates: ResolvedCandidate[];
+  ambiguous: boolean;
+  scopeMissing: boolean;
+  observed: Observed;
+}
+
+export class AmbiguousError extends Error {
+  readonly code = "ambiguous";
+  constructor(
+    readonly candidates: CandidateView[],
+    readonly observed: Observed,
+  ) {
+    super(`ambiguous target: ${candidates.length} candidates`);
+    this.name = "AmbiguousError";
+  }
+}
+
+export interface AttemptRecord {
+  ts: number;
+  step: number | string;
+  action: string;
+  target?: string;
+  attempt: number;
+  strategy: string;
+  selector?: Selector;
+  screenId: string;
+  ok: boolean;
+  code?: string;
+  ms: number;
+  observed?: Observed;
+  png?: string;
+  candidates?: CandidateView[];
+}
+
+export class ExhaustedError extends Error {
+  readonly code = "exhausted";
+  constructor(
+    readonly step: number | string,
+    readonly attempts: AttemptRecord[],
+    readonly observed: Observed,
+    detail?: string,
+  ) {
+    super(`recovery budget exhausted at step ${step}${detail === undefined ? "" : `: ${detail}`}`);
+    this.name = "ExhaustedError";
+  }
+}
+
+/** Run deadline hit while recovering; maps to exit code 4. */
+export class RecoveryTimeoutError extends Error {
+  readonly code = "timeout";
+  constructor(message: string) {
+    super(message);
+    this.name = "RecoveryTimeoutError";
+  }
+}
+
+export function observedOf(tree: TreeInfo): Observed {
+  return { pkg: tree.pkg, activity: tree.activity, hash: tree.hash };
+}
+
+export function candidateViews(candidates: ResolvedCandidate[], limit = 3): CandidateView[] {
+  return candidates.slice(0, limit).map((candidate) => ({
+    key: candidate.key,
+    sid: candidate.sid,
+    text: candidate.text,
+    desc: candidate.desc,
+    cls: candidate.cls,
+    bounds: candidate.bounds,
+    score: candidate.score,
+  }));
+}
+
+function boundsArea(bounds: Bounds): number {
+  return Math.max(0, bounds[2] - bounds[0]) * Math.max(0, bounds[3] - bounds[1]);
+}
+
+function clickableAncestor(entry: { node: UiNode; ancestors: UiNode[] }): UiNode | null {
+  for (let i = entry.ancestors.length - 1; i >= 0; i--) {
+    const ancestor = entry.ancestors[i];
+    if (ancestor && ancestor.clickable) return ancestor;
+  }
+  return null;
+}
+
+function editableTarget(entry: { node: UiNode; ancestors: UiNode[] }): UiNode | null {
+  if (entry.node.editable) return entry.node;
+  for (let i = entry.ancestors.length - 1; i >= 0; i--) {
+    const ancestor = entry.ancestors[i];
+    if (ancestor && ancestor.editable) return ancestor;
+  }
+  return null;
+}
+
+function actionTarget(
+  entry: { node: UiNode; ancestors: UiNode[] },
+  action: ResolveOptions["action"],
+): UiNode | null {
+  if (action === "wait") return entry.node;
+  if (action === "type") return editableTarget(entry) ?? entry.node;
+  if (action === "click" || action === "long") {
+    if (entry.node.clickable) return entry.node;
+    if (action === "long" && entry.node.longClickable) return entry.node;
+    return clickableAncestor(entry) ?? entry.node;
+  }
+  return entry.node;
+}
+
+/** Whether `node` is `within` the selector scope (the scope node itself counts). */
+export function nodeInScope(tree: TreeInfo, node: UiNode, within: Selector): boolean {
+  return insideScopeWalk(tree.root, node, within);
+}
+
+function insideScopeWalk(root: UiNode, node: UiNode, within: Selector | null | undefined): boolean {
+  if (!within || within.length === 0) return true;
+  const path: UiNode[] = [];
+  const walk = (current: UiNode): boolean => {
+    if (current === node) return true;
+    path.push(current);
+    for (const child of current.children) {
+      if (walk(child)) return true;
+    }
+    path.pop();
+    return false;
+  };
+  if (!walk(root)) return false;
+  return path.some((ancestor) => AxSelect.matches(ancestor, within)) || AxSelect.matches(node, within);
+}
+
+function selectorFor(node: UiNode, tree?: TreeInfo): Selector {
+  const cond: Condition = {};
+  if (node.id) {
+    cond.id = node.id;
+  } else {
+    if (node.text) cond.text = node.text;
+    else if (node.desc) cond.desc = node.desc;
+    if (node.cls) cond.cls = node.cls;
+  }
+  if (!cond.id) {
+    // Index keeps duplicate sibling labels apart, but only when needed: the
+    // plain label is more stable across scroll and relaunch.
+    const base: Selector = [{ ...cond }];
+    if (tree && AxSelect.find(tree.root, base, { limit: 2 }).length > 1) cond.idx = node.idx;
+  }
+  if (!cond.id && !cond.text && !cond.desc && node.cls) cond.boundsInside = node.bounds;
+  return [cond];
+}
+
+function candidateSelector(tree: TreeInfo, matchNode: UiNode, target: UiNode): Selector {
+  if (target.id || target.text || target.desc || target.cls) return selectorFor(target, tree);
+  return selectorFor(matchNode, tree);
+}
+
+function scoreForNode(
+  tree: TreeInfo,
+  matchNode: UiNode,
+  target: UiNode,
+  baseScore: number,
+  within: Selector | null | undefined,
+): number {
+  let score = baseScore;
+  if (target.clickable || target.longClickable) score += 20;
+  if (target.visible && target.enabled) score += 10;
+  if (boundsArea(target.bounds) > 0) score += 5;
+  if (!insideScopeWalk(tree.root, matchNode, within)) score -= 30;
+  if (matchNode.depth > 8) score -= 10;
+  return score;
+}
+
+function kindForQuery(matchNode: UiNode, query: string): { kind: CandidateKind; exact: boolean } {
+  const lowered = query.toLowerCase();
+  const text = matchNode.text.toLowerCase();
+  const desc = matchNode.desc.toLowerCase();
+  const id = matchNode.id.toLowerCase();
+  const cls = matchNode.cls.toLowerCase();
+  if (id !== "" && id === lowered) return { kind: "id", exact: true };
+  if (text !== "" && text === lowered) return { kind: "text", exact: true };
+  if (desc !== "" && desc === lowered) return { kind: "desc", exact: true };
+  if (cls !== "" && cls === lowered) return { kind: "cls", exact: true };
+  if (id.includes(lowered)) return { kind: "id", exact: false };
+  if (text.includes(lowered)) return { kind: "text", exact: false };
+  if (desc.includes(lowered)) return { kind: "desc", exact: false };
+  return { kind: "cls", exact: false };
+}
+
+function selectorFieldKind(selector: Selector, node: UiNode): { kind: CandidateKind; exact: boolean } {
+  for (const group of selector) {
+    if (!AxSelect.matches(node, [group])) continue;
+    if (group.id !== undefined) return { kind: "id", exact: true };
+    if (group.text !== undefined) return { kind: "text", exact: true };
+    if (group.desc !== undefined) return { kind: "desc", exact: true };
+    if (group.cls !== undefined) return { kind: "cls", exact: true };
+    if (group.idContains !== undefined) return { kind: "id", exact: false };
+    if (group.textContains !== undefined || group.textStartsWith !== undefined || group.textMatches !== undefined) {
+      return { kind: "text", exact: false };
+    }
+    if (group.descContains !== undefined || group.descMatches !== undefined) return { kind: "desc", exact: false };
+    if (group.clsContains !== undefined) return { kind: "cls", exact: false };
+    // Structural selectors (pkg, clickable, bounds, depth, hasChild, not, …)
+    // have no label field; keep the candidate and score it as a class match.
+    return { kind: "cls", exact: true };
+  }
+  return { kind: "cls", exact: true };
+}
+
+const LABEL_FIELDS: readonly (keyof Condition)[] = [
+  "id",
+  "idContains",
+  "text",
+  "textContains",
+  "textStartsWith",
+  "textMatches",
+  "desc",
+  "descContains",
+  "descMatches",
+  "cls",
+  "clsContains",
+];
+
+function labelSelector(selector: Selector): boolean {
+  for (const group of selector) {
+    for (const field of LABEL_FIELDS) {
+      if (group[field] !== undefined) return true;
+    }
+    for (const key of ["hasChild", "not"] as const) {
+      const nested = group[key];
+      if (nested !== undefined && labelSelector([nested])) return true;
+    }
+  }
+  return false;
+}
+
+function keyOrder(key: string): number[] {
+  return key.split(".").map((part) => {
+    const value = Number(part);
+    return Number.isFinite(value) ? value : Number.MAX_SAFE_INTEGER;
+  });
+}
+
+function compareKeyOrder(a: ResolvedCandidate, b: ResolvedCandidate): number {
+  const left = keyOrder(a.key);
+  const right = keyOrder(b.key);
+  const length = Math.max(left.length, right.length);
+  for (let i = 0; i < length; i++) {
+    const diff = (left[i] ?? -1) - (right[i] ?? -1);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+function sortCandidates(a: ResolvedCandidate, b: ResolvedCandidate): number {
+  if (a.score !== b.score) return b.score - a.score;
+  const rank: Record<CandidateKind, number> = { id: 0, desc: 1, text: 2, cls: 3 };
+  if (rank[a.kind] !== rank[b.kind]) return rank[a.kind] - rank[b.kind];
+  return boundsArea(b.node.bounds) - boundsArea(a.node.bounds);
+}
+
+function makeCandidate(
+  tree: TreeInfo,
+  matchNode: UiNode,
+  target: UiNode,
+  kind: CandidateKind,
+  exact: boolean,
+  within: Selector | null | undefined,
+): ResolvedCandidate {
+  return {
+    node: target,
+    matchNode,
+    key: target.key,
+    sid: matchNode.sid,
+    text: matchNode.text,
+    desc: matchNode.desc,
+    cls: matchNode.cls,
+    bounds: matchNode.bounds,
+    score: scoreForNode(
+      tree,
+      matchNode,
+      target,
+      exact ? KIND_SCORE[kind] : CONTAINS_SCORE[kind],
+      within,
+    ),
+    exact,
+    kind,
+    inScope: insideScopeWalk(tree.root, matchNode, within),
+    selector: candidateSelector(tree, matchNode, target),
+  };
+}
+
+function explicitCandidate(
+  tree: TreeInfo,
+  node: UiNode,
+  action: ResolveOptions["action"],
+): ResolvedCandidate {
+  const entry = { node, ancestors: ancestorsOf(tree.root, node) };
+  const target = actionTarget(entry, action) ?? node;
+  return {
+    node: target,
+    matchNode: node,
+    key: target.key,
+    sid: node.sid,
+    text: node.text,
+    desc: node.desc,
+    cls: node.cls,
+    bounds: target.bounds,
+    score: 1000,
+    exact: true,
+    kind: "id",
+    inScope: true,
+    selector: selectorFor(node, tree),
+  };
+}
+
+function ancestorsOf(root: UiNode, target: UiNode): UiNode[] {
+  const path: UiNode[] = [];
+  const walk = (node: UiNode): boolean => {
+    if (node === target) return true;
+    path.push(node);
+    for (const child of node.children) {
+      if (walk(child)) return true;
+    }
+    path.pop();
+    return false;
+  };
+  walk(root);
+  return path;
+}
+
+function findSid(root: UiNode, sid: string): UiNode | null {
+  if (sid === "") return null;
+  if (root.sid === sid) return root;
+  for (const child of root.children) {
+    const found = findSid(child, sid);
+    if (found) return found;
+  }
+  return null;
+}
+
+export function findByKey(root: UiNode, key: string): UiNode | null {
+  const parts = key.split(".");
+  if (parts[0] !== "0") return null;
+  let current = root;
+  for (const part of parts.slice(1)) {
+    const idx = Number(part);
+    if (!Number.isInteger(idx) || idx < 0) return null;
+    const next = current.children.find((child) => child.idx === idx);
+    if (!next) return null;
+    current = next;
+  }
+  return current;
+}
+
+/** Scores every actionable match for a goal query or flow selector. */
+export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): ResolveOutcome {
+  const within = opts.within ?? null;
+  const observed = observedOf(tree);
+  const explicit = opts.sid !== undefined ? findSid(tree.root, opts.sid) : opts.node !== undefined ? findByKey(tree.root, opts.node) : null;
+  if (explicit) {
+    const candidate = explicitCandidate(tree, explicit, opts.action);
+    return { candidate, candidates: [candidate], ambiguous: false, scopeMissing: false, observed };
+  }
+
+  const seen = new Set<string>();
+  const candidates: ResolvedCandidate[] = [];
+  const push = (candidate: ResolvedCandidate | null): void => {
+    if (!candidate) return;
+    if (seen.has(candidate.key)) return;
+    seen.add(candidate.key);
+    candidates.push(candidate);
+  };
+
+  if (opts.query !== undefined && opts.query !== "") {
+    const analysis = analyzeTree(tree, { query: opts.query });
+    for (const match of analysis.matches) {
+      const resolved = resolveTarget(tree, match.key, opts.action);
+      if (!resolved) continue;
+      if (opts.action === "click" && !resolved.node.clickable) continue;
+      if (opts.action === "long" && !resolved.node.clickable && !resolved.node.longClickable) continue;
+      if (opts.action === "type" && !resolved.node.editable) continue;
+      const matchNode = findByKey(tree.root, match.key);
+      if (!matchNode) continue;
+      const kind = kindForQuery(matchNode, opts.query);
+      push(makeCandidate(tree, matchNode, resolved.node, kind.kind, kind.exact, within));
+    }
+  }
+
+  if (opts.selector !== undefined) {
+    const entries = AxSelect.find(tree.root, opts.selector, { limit: 200 });
+    for (const entry of entries) {
+      const target = actionTarget(entry, opts.action);
+      if (!target) continue;
+      const scored = selectorFieldKind(opts.selector, entry.node);
+      push(makeCandidate(tree, entry.node, target, scored.kind, scored.exact, within));
+    }
+  }
+
+  const structuralOnly = opts.selector !== undefined && !labelSelector(opts.selector);
+  if (structuralOnly) candidates.sort(compareKeyOrder);
+  else candidates.sort(sortCandidates);
+  if (within !== null && AxSelect.first(tree.root, within) === null) {
+    return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
+  }
+  const pool = within === null ? candidates : candidates.filter((candidate) => candidate.inScope);
+  const top = pool[0] ?? null;
+  const second = pool[1] ?? null;
+  const sameId =
+    top !== null && second !== null && top.matchNode.id !== "" && top.matchNode.id === second.matchNode.id;
+  const topArea = top === null ? 0 : boundsArea(top.bounds);
+  const secondArea = second === null ? 0 : boundsArea(second.bounds);
+  const distinctArea =
+    topArea > 0 && secondArea > 0 && Math.max(topArea, secondArea) / Math.min(topArea, secondArea) >= 1.5;
+  const ambiguous =
+    top !== null &&
+    second !== null &&
+    !structuralOnly &&
+    (opts.selector === undefined || labelSelector(opts.selector)) &&
+    (sameId ||
+      (top.exact && second.exact && !distinctArea) ||
+      (!(top.exact && second.exact) && top.score - second.score < 10));
+  return {
+    candidate: ambiguous && opts.first !== true && opts.strict !== false ? null : top,
+    candidates: pool,
+    ambiguous,
+    scopeMissing: false,
+    observed,
+  };
+}
+
+export interface JournalRecordInput {
+  step: number | string;
+  action: string;
+  target?: string;
+  attempt: number;
+  strategy: string;
+  selector?: Selector;
+  tree: TreeInfo;
+  ok: boolean;
+  code?: string;
+  ms: number;
+  candidates?: CandidateView[];
+}
+
+/** In-memory attempt log; appends JSONL when a path is supplied. */
+export class Journal {
+  private readonly records: AttemptRecord[] = [];
+
+  constructor(readonly path?: string) {
+    if (path) {
+      try {
+        mkdirSync(dirname(path), { recursive: true });
+      } catch {
+        // Reporting the write failure at append time is enough.
+      }
+    }
+  }
+
+  record(input: JournalRecordInput): AttemptRecord {
+    const record: AttemptRecord = {
+      ts: Date.now(),
+      step: input.step,
+      action: input.action,
+      ...(input.target === undefined ? {} : { target: input.target }),
+      attempt: input.attempt,
+      strategy: input.strategy,
+      ...(input.selector === undefined ? {} : { selector: input.selector }),
+      screenId: input.tree.hash || `${input.tree.pkg}/${input.tree.activity}`,
+      ok: input.ok,
+      ...(input.code === undefined ? {} : { code: input.code }),
+      ms: input.ms,
+      ...(input.candidates === undefined ? {} : { candidates: input.candidates }),
+    };
+    this.records.push(record);
+    // Failed attempts are appended by annotate() once observed/screenshot
+    // context is known, so each attempt still produces exactly one line.
+    if (record.ok) this.append(record);
+    return record;
+  }
+
+  private append(record: AttemptRecord): void {
+    if (!this.path) return;
+    try {
+      appendFileSync(this.path, `${JSON.stringify(record)}\n`);
+    } catch {
+      // A journal write must never mask the real automation failure.
+    }
+  }
+
+  /** Adds failure context to the latest record and re-appends it. */
+  annotate(record: AttemptRecord, observed: Observed, png?: string): void {
+    record.observed = observed;
+    if (png !== undefined) record.png = png;
+    this.append(record);
+  }
+
+  forStep(step: number | string): AttemptRecord[] {
+    return this.records.filter((record) => record.step === step);
+  }
+}
+
+export async function captureFailureShot(client: BridgeClient): Promise<string | undefined> {
+  try {
+    const shot = await screenshot(client);
+    const dir = mkdtempSync(join(tmpdir(), "ax-r1-"));
+    const path = join(dir, "shot.png");
+    writeFileSync(path, Buffer.from(shot.png, "base64"));
+    return path;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function safeTree(client: BridgeClient): Promise<TreeInfo | null> {
+  try {
+    return await dumpTree(client);
+  } catch {
+    return null;
+  }
+}
+
+interface DialogSpec {
+  pkg: string;
+  dismiss: string[];
+  destructive: string[];
+}
+
+interface DialogsModule {
+  dialogs: DialogSpec[];
+}
+
+// The shared ES5 module has no declarations; this is its documented shape.
+const dialogsModule = DialogsRaw as DialogsModule;
+const DIALOGS = dialogsModule.dialogs;
+
+function matchesAny(patterns: string[], value: string): boolean {
+  for (const pattern of patterns) {
+    try {
+      if (new RegExp(pattern).test(value)) return true;
+    } catch {
+      // A malformed allowlist entry must not crash a run.
+    }
+  }
+  return false;
+}
+
+/** Clicks the negative control of an allowlisted dialog; never a destructive one. */
+export async function dismissDialog(client: BridgeClient, tree: TreeInfo): Promise<boolean> {
+  const roots: UiNode[] = [tree.root];
+  while (roots.length > 0) {
+    const node = roots.shift();
+    if (!node) continue;
+    const label = node.text || node.desc;
+    if (label !== "" && node.clickable && node.enabled) {
+      for (const dialog of DIALOGS) {
+        if (!matchesAny([dialog.pkg], tree.pkg)) continue;
+        if (!matchesAny(dialog.dismiss, label)) continue;
+        if (matchesAny(dialog.destructive, label)) continue;
+        try {
+          await clickSelector(client, selectorFor(node), { timeoutMs: 2000 });
+          return true;
+        } catch (err) {
+          if (!(err instanceof OpError)) throw err;
+        }
+      }
+    }
+    for (const child of node.children) roots.push(child);
+  }
+  return false;
+}
+
+function findScrollableIn(node: UiNode, scope: UiNode | null): UiNode | null {
+  const start = scope ?? node;
+  const walk = (current: UiNode): UiNode | null => {
+    if (current.scrollable) return current;
+    for (const child of current.children) {
+      const found = walk(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(start);
+}
+
+function scopeNode(root: UiNode, within: Selector | null | undefined): UiNode | null {
+  if (!within || within.length === 0) return null;
+  const entry = AxSelect.first(root, within);
+  return entry ? entry.node : null;
+}
+
+/** Scrolls one screen inside `within` (or the whole tree). Returns false when nothing scrolls. */
+/** First scrollable node inside the scope (or the whole tree when unscoped). */
+export function scrollableWithin(tree: TreeInfo, within: Selector | null | undefined): UiNode | null {
+  return findScrollableIn(tree.root, scopeNode(tree.root, within));
+}
+
+export async function scrollOnce(
+  client: BridgeClient,
+  tree: TreeInfo,
+  within: Selector | null | undefined,
+): Promise<boolean> {
+  const scope = scopeNode(tree.root, within);
+  const scrollable = findScrollableIn(tree.root, scope);
+  if (!scrollable) return false;
+  try {
+    const result = await scroll(client, scrollable, "forward");
+    return result.verified;
+  } catch (err) {
+    if (!(err instanceof OpError)) throw err;
+    const [l, t, r, b] = scrollable.bounds;
+    const cx = Math.round((l + r) / 2);
+    const cy = Math.round((t + b) / 2);
+    const delta = Math.max(1, Math.round((b - t) * 0.25));
+    try {
+      await swipe(client, cx, cy + delta, cx, cy - delta, 300);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function settle(client: BridgeClient): Promise<void> {
+  try {
+    await idle(client, { timeoutMs: SETTLE_TIMEOUT_MS, quietMs: SETTLE_QUIET_MS });
+  } catch {
+    // Older bridges lack idle; the retry still gives the UI a moment.
+  }
+}
+
+export interface BudgetState {
+  scrolls: number;
+  backs: number;
+  relaunches: number;
+}
+
+export interface Budgets {
+  deadline: number;
+  maxRecover: number;
+  maxScroll: number;
+  maxBack: number;
+  maxRelaunch: number;
+  allowBack: boolean;
+  allowDismiss: boolean;
+  allowRelaunch: boolean;
+  within?: Selector | null;
+  /** Counts a recovery action against the caller's max-actions budget. */
+  countAction?: () => void;
+  /** Shared across steps so maxScroll/maxBack/maxRelaunch are per-run budgets. */
+  state?: BudgetState;
+}
+
+export interface RecoveryHooks {
+  client: BridgeClient;
+  journal: Journal;
+  step: number | string;
+  action: string;
+  target?: string;
+  budgets: Budgets;
+  selector?: Selector;
+  attempt: () => Promise<unknown>;
+  relaunch?: () => Promise<void>;
+  shotOnFail?: boolean;
+}
+
+export interface RecoveryOutcome {
+  value: unknown;
+  attempts: number;
+  recovered: boolean;
+  strategies: string[];
+}
+
+/**
+ * Runs `attempt`, then walks settle -> scroll -> back -> dismiss -> relaunch.
+ * `maxRecover` bounds recovery rungs that perform an action; maxScroll/maxBack/
+ * maxRelaunch bound the individual destructive actions across the run.
+ */
+export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOutcome> {
+  const { client, journal, budgets } = hooks;
+  const state = budgets.state ?? { scrolls: 0, backs: 0, relaunches: 0 };
+  let attemptNo = 0;
+  let recoveries = 0;
+  let rungIndex = 0;
+  let strategy = "direct";
+  let lastCode = "";
+  let lastMessage = "";
+  const strategies: string[] = [];
+
+  for (;;) {
+    if (Date.now() >= budgets.deadline) {
+      throw new RecoveryTimeoutError(`timeout during recovery of step ${hooks.step}`);
+    }
+    attemptNo++;
+    const started = Date.now();
+    const tree = (await safeTree(client)) ?? emptyTree();
+    try {
+      const value = await hooks.attempt();
+      journal.record({
+        step: hooks.step,
+        action: hooks.action,
+        target: hooks.target,
+        attempt: attemptNo,
+        strategy,
+        selector: hooks.selector,
+        tree,
+        ok: true,
+        ms: Date.now() - started,
+      });
+      return {
+        value,
+        attempts: attemptNo,
+        recovered: attemptNo > 1,
+        strategies,
+      };
+    } catch (err) {
+      const nonRecoverable = err instanceof Error && err.name === "AssertionError";
+      if (err instanceof AmbiguousError) {
+        const latest = (await safeTree(client)) ?? tree;
+        const png = hooks.shotOnFail ? await captureFailureShot(client) : undefined;
+        const record = journal.record({
+          step: hooks.step,
+          action: hooks.action,
+          target: hooks.target,
+          attempt: attemptNo,
+          strategy,
+          selector: hooks.selector,
+          tree: latest,
+          ok: false,
+          code: "ambiguous",
+          ms: Date.now() - started,
+          candidates: err.candidates,
+        });
+        journal.annotate(record, err.observed, png);
+        throw err;
+      }
+      lastCode = errorCode(err);
+      lastMessage = err instanceof Error ? err.message : String(err);
+      const latest = (await safeTree(client)) ?? tree;
+      const record = journal.record({
+        step: hooks.step,
+        action: hooks.action,
+        target: hooks.target,
+        attempt: attemptNo,
+        strategy,
+        selector: hooks.selector,
+        tree: latest,
+        ok: false,
+        code: errorCode(err),
+        ms: Date.now() - started,
+      });
+      if (hooks.shotOnFail) {
+        const png = await captureFailureShot(client);
+        journal.annotate(record, observedOf(latest), png);
+      } else {
+        journal.annotate(record, observedOf(latest));
+      }
+      if (nonRecoverable) throw err;
+      if (err instanceof BridgeError) throw err;
+      if (err instanceof RecoveryTimeoutError || err instanceof OpError && err.code === "timeout") throw err;
+      if (err instanceof Error && err.name === "UsageError") throw err;
+      if (
+        err instanceof Error &&
+        "code" in err &&
+        (err.code === "budget" ||
+          err.code === "timeout" ||
+          err.code === "locked" ||
+          err.code === "scope_not_found")
+      ) {
+        throw err;
+      }
+    }
+
+    // One rung per retry, in contract order. A rung that cannot act is free;
+    // `maxRecover` bounds rungs that actually perform an action.
+    let performed = false;
+    while (rungIndex < 5 && recoveries < budgets.maxRecover) {
+      const rung = rungIndex++;
+      if (rung === 0) {
+        // A stable screen after an unverified action will not change by waiting.
+        if (lastCode === "unverified") continue;
+        await settle(client);
+        strategy = "settle";
+        performed = true;
+        break;
+      }
+      if (rung === 1) {
+        if (state.scrolls >= budgets.maxScroll) continue;
+        const tree = await safeTree(client);
+        if (!tree) continue;
+        budgets.countAction?.();
+        const scrolled = await scrollOnce(client, tree, budgets.within);
+        if (!scrolled) continue;
+        state.scrolls++;
+        strategy = "scroll";
+        performed = true;
+        break;
+      }
+      if (rung === 2) {
+        if (!budgets.allowBack || state.backs >= budgets.maxBack) continue;
+        const before = await safeTree(client);
+        budgets.countAction?.();
+        try {
+          await pressKey(client, "back");
+        } catch {
+          continue;
+        }
+        state.backs++;
+        const after = await safeTree(client);
+        if (before && after && before.hash !== "" && after.hash !== "" && before.hash === after.hash) continue;
+        strategy = "back";
+        performed = true;
+        break;
+      }
+      if (rung === 3) {
+        if (!budgets.allowDismiss) continue;
+        const tree = await safeTree(client);
+        if (!tree) continue;
+        budgets.countAction?.();
+        const dismissed = await dismissDialog(client, tree);
+        if (!dismissed) continue;
+        strategy = "dismiss";
+        performed = true;
+        break;
+      }
+      if (rung === 4) {
+        if (!budgets.allowRelaunch || state.relaunches >= budgets.maxRelaunch || !hooks.relaunch) continue;
+        try {
+          await hooks.relaunch();
+        } catch {
+          continue;
+        }
+        state.relaunches++;
+        strategy = "relaunch";
+        performed = true;
+        break;
+      }
+    }
+
+    if (!performed) {
+      const latest = (await safeTree(client)) ?? emptyTree();
+      throw new ExhaustedError(hooks.step, journal.forStep(hooks.step), observedOf(latest), lastMessage);
+    }
+    recoveries++;
+    strategies.push(strategy);
+  }
+}
+
+function errorCode(err: unknown): string {
+  if (err instanceof OpError) return err.code;
+  if (err instanceof Error && "code" in err && typeof err.code === "string") {
+    return err.code;
+  }
+  return "error";
+}
+
+function emptyTree(): TreeInfo {
+  return {
+    pkg: "",
+    activity: "",
+    screen: { width: 0, height: 0 },
+    rotation: 0,
+    ts: Date.now(),
+    hash: "",
+    root: {
+      key: "0",
+      idx: 0,
+      depth: 0,
+      sid: "",
+      cls: "",
+      id: "",
+      text: "",
+      desc: "",
+      pkg: "",
+      bounds: [0, 0, 0, 0],
+      clickable: false,
+      longClickable: false,
+      scrollable: false,
+      editable: false,
+      checkable: false,
+      checked: false,
+      selected: false,
+      enabled: true,
+      visible: true,
+      focused: false,
+      children: [],
+    },
+  };
+}

@@ -395,11 +395,17 @@ export interface FlowStep {
   log?: string;
   id?: string;
   onFail?: 'abort' | 'continue';
+  /** R1: false disables recovery; object tunes back/relaunch and the pass budget. */
+  recover?: boolean | { back?: boolean; relaunch?: boolean; max?: number };
+  /** R1: what to do when a selector matches more than one node. */
+  onAmbiguous?: 'fail' | 'first';
 }
 
 export interface Flow {
   name: string;
   app?: string;
+  /** R1: allow the relaunch rung for this flow (one launch per run). */
+  restart?: boolean;
   vars?: Record<string, string>;
   guards?: FlowGuard[];
   steps: FlowStep[];

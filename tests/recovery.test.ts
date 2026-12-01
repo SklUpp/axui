@@ -1,0 +1,631 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
+
+const CLI = join(import.meta.dir, "..", "src", "cli.ts");
+const BASE_ENV = process.env as Record<string, string | undefined>;
+
+interface CliResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+function envFor(bridge: FakeBridge): Record<string, string | undefined> {
+  return {
+    ...BASE_ENV,
+    AX_URL: bridge.url,
+    AX_TOKEN: bridge.token,
+    AX_CONFIG_DIR: mkdtempSync(join(tmpdir(), "axui-r1-")),
+  };
+}
+
+function obj(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected an object");
+  return value as Record<string, unknown>;
+}
+
+function list(value: unknown): unknown[] {
+  if (!Array.isArray(value)) throw new Error("expected an array");
+  return value;
+}
+
+async function runCli(args: string[], env: Record<string, string | undefined>): Promise<CliResult> {
+  const proc = Bun.spawn([process.execPath, CLI, ...args], { env, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  return { code, stdout, stderr };
+}
+
+const bridges: FakeBridge[] = [];
+
+async function bridge(): Promise<FakeBridge> {
+  const fake = startFakeBridge();
+  bridges.push(fake);
+  const deadline = Date.now() + 2000;
+  for (;;) {
+    try {
+      const res = await fetch(fake.url + "/health", { headers: { "x-ax-token": fake.token } });
+      if (res.ok) return fake;
+    } catch {
+      // not bound yet
+    }
+    if (Date.now() >= deadline) throw new Error(`fake bridge at ${fake.url} did not start`);
+    await Bun.sleep(10);
+  }
+}
+
+afterEach(() => {
+  for (const fake of bridges.splice(0)) fake.stop();
+});
+
+describe("R1 recovery ladder", () => {
+  test("recovers after a scroll finds a hidden target", async () => {
+    const fake = await bridge();
+    const result = await runCli(["auto", "click Hidden action", "--max-scroll", "3", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const step = obj(list(doc.steps)[0]);
+    expect(step.verified).toBe(true);
+    expect(String(list(step.warnings).join(" "))).toContain("scrolled");
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("recovers after back reaches the expected screen", async () => {
+    const fake = await bridge();
+    fake.state.screen = "child";
+    const result = await runCli(["auto", "click Target row", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const step = obj(list(doc.steps)[0]);
+    expect(step.ok).toBe(true);
+    expect(Number(step.attempts)).toBeGreaterThan(1);
+    expect(step.recovered).toBe(true);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("recovers by dismissing an allowlisted dialog", async () => {
+    const fake = await bridge();
+    fake.state.pkg = "com.android.permissioncontroller";
+    fake.state.screen = "dialog";
+    const result = await runCli(["auto", "click Target row", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(obj(list(doc.steps)[0]).verified).toBe(true);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("relaunch replays completed flow steps, including typing", async () => {
+    const fake = await bridge();
+    fake.state.relaunchScreen = "relaunch";
+    fake.state.resetOnLaunch = true;
+    fake.state.screen = "relaunch";
+    const dir = mkdtempSync(join(tmpdir(), "axui-flow-"));
+    const flowPath = join(dir, "relaunch.json");
+    writeFileSync(
+      flowPath,
+      JSON.stringify({
+        name: "relaunch",
+        app: "com.example.app",
+        restart: true,
+        steps: [
+          { type: { sel: [{ id: "username" }], text: "bob" } },
+          { click: { sel: [{ text: "Continue" }] } },
+        ],
+      }),
+    );
+    const result = await runCli(["flow", "run", flowPath, "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const records = result.stdout.trim().split("\n").map((line) => obj(JSON.parse(line)));
+    const click = records[records.length - 1];
+    expect(click.ok).toBe(true);
+    expect(Number(click.attempts)).toBeGreaterThan(1);
+    expect(click.recovered).toBe(true);
+    expect(fake.state.screen).toBe("welcome");
+    expect(fake.state.fields.username).toBe("bob");
+  });
+
+  test("reports ambiguous candidates and never acts without --first", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const result = await runCli(["auto", "click Open", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.code).toBe("ambiguous");
+    const candidates = list(doc.candidates).map(obj);
+    expect(candidates.length).toBe(2);
+    for (const candidate of candidates) {
+      for (const field of ["sid", "text", "desc", "cls", "bounds", "score"]) {
+        expect(Object.hasOwn(candidate, field)).toBe(true);
+      }
+    }
+    expect(obj(doc.observed).pkg).toBe("com.example.app");
+    expect(fake.state.screen).toBe("dupes");
+  });
+
+  test("--first acts on the top ambiguous candidate with a warning", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const result = await runCli(["auto", "click Open", "--first", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const warnings = list(obj(list(doc.steps)[0]).warnings).join(" ");
+    expect(warnings).toContain("ambiguous");
+  });
+
+  test("--within excludes an out-of-scope duplicate", async () => {
+    const fake = await bridge();
+    fake.state.screen = "scoped";
+    const inside = await runCli(["auto", "click Open", "--within", "#scope", "--json"], envFor(fake));
+    expect(inside.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+
+    fake.state.screen = "scoped";
+    const ambiguous = await runCli(["auto", "click Open", "--json"], envFor(fake));
+    expect(ambiguous.code).toBe(1);
+    expect(obj(JSON.parse(ambiguous.stdout)).code).toBe("ambiguous");
+  });
+
+  test("exhausts the recovery budget with a machine-readable document", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["auto", "click definitely-absent", "--max-scroll", "0", "--max-recover", "1", "--no-back", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.code).toBe("exhausted");
+    expect(list(doc.attempts).length).toBeGreaterThan(0);
+    expect(obj(doc.observed).hash).toBeTruthy();
+  });
+
+  test("--app launches first and reports an open step", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["auto", "type bob into username; click Login", "--app", "com.example.app", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const steps = list(doc.steps).map(obj);
+    expect(steps[0]?.action).toBe("open");
+    expect(steps[0]?.target).toBe("com.example.app");
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("exhaustion exposes step and a failure journal with observed", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-failjournal-"));
+    const journal = join(dir, "fail.jsonl");
+    const result = await runCli(
+      ["auto", "click definitely-absent", "--max-scroll", "0", "--max-recover", "1", "--journal", journal, "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.code).toBe("exhausted");
+    expect(doc.step).toBe(1);
+    const lines = readFileSync(journal, "utf8").trim().split("\n").map((line) => obj(JSON.parse(line)));
+    expect(lines.length).toBe(list(doc.attempts).length);
+    for (const line of lines) {
+      expect(line.ok).toBe(false);
+      expect(obj(line.observed).hash).toBeTruthy();
+    }
+  });
+
+  test("writes one JSONL journal line per attempt", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-journal-"));
+    const journal = join(dir, "attempts.jsonl");
+    fake.state.screen = "child";
+    const result = await runCli(
+      ["auto", "click Target row", "--journal", journal, "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const lines = readFileSync(journal, "utf8").trim().split("\n").map((line) => obj(JSON.parse(line)));
+    expect(lines.length).toBeGreaterThan(1);
+    for (const line of lines) {
+      for (const field of ["ts", "step", "action", "attempt", "strategy", "screenId", "ok", "ms"]) {
+        expect(Object.hasOwn(line, field)).toBe(true);
+      }
+    }
+    const recovered = lines.find((line) => line.strategy === "back");
+    expect(recovered).toBeDefined();
+    expect(recovered?.ok).toBe(true);
+  });
+
+  test("old flow selectors with structural fields still resolve", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-struct-"));
+    const flowPath = join(dir, "struct.json");
+    writeFileSync(
+      flowPath,
+      JSON.stringify({
+        name: "struct",
+        app: "com.example.app",
+        steps: [
+          {
+            type: {
+              sel: [{ id: "username", boundsInside: [0, 0, 1080, 2400] }],
+              text: "bob",
+            },
+          },
+          {
+            click: {
+              sel: [{ pkg: "com.example.app", clickable: true, textStartsWith: "Log", not: { text: "Missing" } }],
+            },
+          },
+        ],
+      }),
+    );
+    const result = await runCli(["flow", "run", flowPath], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("two nodes sharing an id are ambiguous unless --first", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupids";
+    const ambiguous = await runCli(["auto", "click title", "--json"], envFor(fake));
+    expect(ambiguous.code).toBe(1);
+    const doc = obj(JSON.parse(ambiguous.stdout));
+    expect(doc.code).toBe("ambiguous");
+    expect(list(doc.candidates)).toHaveLength(2);
+
+    fake.state.screen = "dupids";
+    const first = await runCli(["auto", "click title", "--first", "--json"], envFor(fake));
+    expect(first.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("--strict and --first together are a usage error", async () => {
+    const fake = await bridge();
+    const result = await runCli(["auto", "click Login", "--strict", "--first"], envFor(fake));
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("cannot be combined");
+  });
+
+  test("a missing --within scope fails as scope_not_found for every auto action", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    for (const args of [
+      ["auto", "wait Sign in", "--within", "#nope", "--json"],
+      ["auto", "swipe up", "--within", "#nope", "--json"],
+      ["auto", "click Login", "--dry-run", "--within", "#nope", "--json"],
+    ]) {
+      const result = await runCli(args, env);
+      expect(result.code).toBe(1);
+      expect(obj(JSON.parse(result.stdout)).code).toBe("scope_not_found");
+    }
+  });
+
+  test("flow --within fails as scope_not_found and scopes lookup", async () => {
+    const fake = await bridge();
+    fake.state.screen = "scoped";
+    const dir = mkdtempSync(join(tmpdir(), "axui-flowscope-"));
+    const flowPath = join(dir, "scope.json");
+    writeFileSync(
+      flowPath,
+      JSON.stringify({ name: "scope", app: "com.example.app", steps: [{ click: { sel: [{ text: "Open" }] } }] }),
+    );
+    const missing = await runCli(["flow", "run", flowPath, "--within", "#nope", "--json"], envFor(fake));
+    expect(missing.code).toBe(1);
+    expect(obj(JSON.parse(missing.stdout.trim())).code).toBe("scope_not_found");
+
+    fake.state.screen = "scoped";
+    const scoped = await runCli(["flow", "run", flowPath, "--within", "#scope", "--json"], envFor(fake));
+    expect(scoped.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("bridge failures exit 3 without entering the recovery ladder", async () => {
+    const fake = await bridge();
+    const env = { ...envFor(fake), AX_URL: "http://127.0.0.1:1" };
+    const dir = mkdtempSync(join(tmpdir(), "axui-bridge-"));
+    const flowPath = join(dir, "f.json");
+    writeFileSync(flowPath, JSON.stringify({ name: "f", app: "com.example.app", steps: [{ click: { sel: [{ text: "Login" }] } }] }));
+    const auto = await runCli(["auto", "click Login", "--json"], env);
+    expect(auto.code).toBe(3);
+    const flow = await runCli(["flow", "run", flowPath, "--json"], env);
+    expect(flow.code).toBe(3);
+  });
+
+  test("ambiguous attempts are journaled with observed context", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const dir = mkdtempSync(join(tmpdir(), "axui-ambjournal-"));
+    const journal = join(dir, "amb.jsonl");
+    const result = await runCli(["auto", "click Open", "--journal", journal, "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const lines = readFileSync(journal, "utf8").trim().split("\n").map((line) => obj(JSON.parse(line)));
+    expect(lines.some((line) => line.code === "ambiguous")).toBe(true);
+    expect(lines.every((line) => obj(line.observed).hash !== undefined)).toBe(true);
+  });
+
+  test("flow recover:false failures are journaled with observed context", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-falsejournal-"));
+    const flowPath = join(dir, "false.json");
+    const journal = join(dir, "false.jsonl");
+    writeFileSync(
+      flowPath,
+      JSON.stringify({
+        name: "false",
+        app: "com.example.app",
+        steps: [{ click: { sel: [{ text: "Missing" }] }, recover: false }],
+      }),
+    );
+    const result = await runCli(["flow", "run", flowPath, "--journal", journal, "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const lines = readFileSync(journal, "utf8").trim().split("\n").map((line) => obj(JSON.parse(line)));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]?.ok).toBe(false);
+    expect(obj(lines[0]?.observed).hash).toBeTruthy();
+  });
+
+  test("flow run rejects an empty journal path and nested recover", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-flowbad-"));
+    const flowPath = join(dir, "bad.json");
+    writeFileSync(flowPath, JSON.stringify({ name: "bad", app: "com.example.app", steps: [{ launch: { app: "com.example.app" } }] }));
+    const emptyJournal = await runCli(["flow", "run", flowPath, "--journal", ""], envFor(fake));
+    expect(emptyJournal.code).toBe(2);
+
+    const nestedPath = join(dir, "nested.json");
+    writeFileSync(
+      nestedPath,
+      JSON.stringify({
+        name: "nested",
+        app: "com.example.app",
+        steps: [
+          {
+            retry: {
+              attempts: 2,
+              steps: [{ click: { sel: [{ text: "Login" }] }, recover: true }],
+            },
+          },
+        ],
+      }),
+    );
+    const nested = await runCli(["flow", "run", nestedPath], envFor(fake));
+    expect(nested.code).toBe(2);
+  });
+
+  test("auto scopes only consuming segments: open ignores a missing scope", async () => {
+    const fake = await bridge();
+    const result = await runCli(["auto", "open com.example.app", "--within", "#nope", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.pkg).toBe("com.example.app");
+  });
+
+  test("auto open may reveal the --within scope for the following click", async () => {
+    const fake = await bridge();
+    fake.state.launchScreen = "scoped";
+    const result = await runCli(
+      ["auto", "open com.example.app; click Open", "--within", "#scope", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("auto wait reports an ambiguous in-scope target instead of timing out", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const result = await runCli(["auto", "wait Open", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    expect(obj(JSON.parse(result.stdout)).code).toBe("ambiguous");
+  });
+
+  test("auto type verifies the chosen duplicate-id key, not the first match", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupedit";
+    const result = await runCli(["auto", "type bob into field", "--node", "0.1", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.lastSetKey).toBe("0.1");
+  });
+
+  test("flow waitFor/waitGone/assert are scoped and reject a missing scope", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-waitscope-"));
+    const runFlowFile = async (steps: unknown[], args: string[]) => {
+      const path = join(dir, `f-${Math.random().toString(36).slice(2)}.json`);
+      writeFileSync(path, JSON.stringify({ name: "scoped", app: "com.example.app", steps }));
+      return runCli(["flow", "run", path, ...args, "--json"], envFor(fake));
+    };
+
+    fake.state.screen = "scoped";
+    const waitMissing = await runFlowFile([{ waitFor: { sel: [{ text: "Sign in" }], timeoutMs: 1000 } }], ["--within", "#nope"]);
+    expect(waitMissing.code).toBe(1);
+    expect(obj(JSON.parse(waitMissing.stdout.trim())).code).toBe("scope_not_found");
+
+    const waitOutside = await runFlowFile([{ waitFor: { sel: [{ text: "Target row" }], timeoutMs: 200 } }], ["--within", "#scope"]);
+    expect(waitOutside.code).toBe(4);
+
+    const goneOutside = await runFlowFile([{ waitGone: { sel: [{ text: "Target row" }], timeoutMs: 300 } }], ["--within", "#scope"]);
+    expect(goneOutside.code).toBe(0);
+
+    const goneInside = await runFlowFile([{ waitGone: { sel: [{ text: "Open" }], timeoutMs: 200 } }], ["--within", "#scope"]);
+    expect(goneInside.code).toBe(4);
+
+    const assertOutside = await runFlowFile(
+      [{ assert: { sel: [{ text: "Target row" }], exists: true, timeoutMs: 200 } }],
+      ["--within", "#scope"],
+    );
+    expect(assertOutside.code).toBe(5);
+
+    const assertInside = await runFlowFile(
+      [{ assert: { sel: [{ text: "Open" }], exists: true, timeoutMs: 1000 } }],
+      ["--within", "#scope"],
+    );
+    expect(assertInside.code).toBe(0);
+
+    const assertMissing = await runFlowFile(
+      [{ assert: { sel: [{ text: "Open" }], exists: true, timeoutMs: 200 } }],
+      ["--within", "#nope"],
+    );
+    expect(assertMissing.code).toBe(1);
+    expect(obj(JSON.parse(assertMissing.stdout.trim())).code).toBe("scope_not_found");
+  });
+
+  test("scoped assert gone/exists:false converts timeout to assertion exit 5", async () => {
+    const fake = await bridge();
+    fake.state.screen = "scoped";
+    const dir = mkdtempSync(join(tmpdir(), "axui-assertgone-"));
+    const runAssert = async (args: string[]) => {
+      const path = join(dir, `a-${Math.random().toString(36).slice(2)}.json`);
+      writeFileSync(
+        path,
+        JSON.stringify({
+          name: "assertgone",
+          app: "com.example.app",
+          steps: [{ assert: { sel: [{ text: "Open" }], exists: false, timeoutMs: 150 } }],
+        }),
+      );
+      return runCli(["flow", "run", path, ...args, "--json"], envFor(fake));
+    };
+    const scoped = await runAssert(["--within", "#scope"]);
+    expect(scoped.code).toBe(5);
+    const unscoped = await runAssert([]);
+    expect(unscoped.code).toBe(5);
+  });
+
+  test("structural-only selectors keep tree order instead of area scoring", async () => {
+    const fake = await bridge();
+    fake.state.screen = "headerrow";
+    const dir = mkdtempSync(join(tmpdir(), "axui-structorder-"));
+    const path = join(dir, "order.json");
+    writeFileSync(
+      path,
+      JSON.stringify({ name: "order", app: "com.example.app", steps: [{ click: { sel: [{ clickable: true }] } }] }),
+    );
+    const result = await runCli(["flow", "run", path, "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout.trim())).value).toBeDefined();
+    expect(obj(obj(JSON.parse(result.stdout.trim())).value).key).toBe("0.0");
+  });
+
+  test("flow --within scopes verifyText", async () => {
+    const fake = await bridge();
+    fake.state.screen = "scopetext";
+    const dir = mkdtempSync(join(tmpdir(), "axui-verifytext-"));
+    const path = join(dir, "verify.json");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        name: "verify",
+        app: "com.example.app",
+        steps: [{ click: { sel: [{ text: "Go" }], verifyText: "Welcome", timeoutMs: 150 } }],
+      }),
+    );
+    const scoped = await runCli(["flow", "run", path, "--within", "#scope", "--json"], envFor(fake));
+    expect(scoped.code).toBe(5);
+
+    fake.state.scopedText = false;
+    const unscoped = await runCli(["flow", "run", path, "--json"], envFor(fake));
+    expect(unscoped.code).toBe(0);
+  });
+
+  test("flow guards and retry nested steps honor --within", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-guardscope-"));
+    const guardPath = join(dir, "guard.json");
+    writeFileSync(
+      guardPath,
+      JSON.stringify({
+        name: "guard",
+        app: "com.example.app",
+        guards: [{ sel: [{ text: "Target row" }], action: "click", cooldownMs: 0 }],
+        steps: [{ log: "step" }],
+      }),
+    );
+    fake.state.screen = "scoped";
+    const guarded = await runCli(["flow", "run", guardPath, "--within", "#scope"], envFor(fake));
+    expect(guarded.code).toBe(0);
+    expect(fake.state.screen).toBe("scoped");
+    expect(guarded.stderr).not.toContain("guard: click Target row");
+
+    const guardMissing = await runCli(["flow", "run", guardPath, "--within", "#nope", "--json"], envFor(fake));
+    expect(guardMissing.code).toBe(1);
+    expect(obj(JSON.parse(guardMissing.stdout.trim())).code).toBe("scope_not_found");
+
+    const retryPath = join(dir, "retry.json");
+    writeFileSync(
+      retryPath,
+      JSON.stringify({
+        name: "retry",
+        app: "com.example.app",
+        steps: [{ retry: { attempts: 2, delayMs: 10, steps: [{ click: { sel: [{ text: "Open" }] } }] } }],
+      }),
+    );
+    fake.state.screen = "scoped";
+    const retried = await runCli(["flow", "run", retryPath, "--within", "#scope"], envFor(fake));
+    expect(retried.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+
+    fake.state.screen = "scoped";
+    const retryMissing = await runCli(["flow", "run", retryPath, "--within", "#nope", "--json"], envFor(fake));
+    expect(retryMissing.code).toBe(1);
+    expect(retryMissing.stdout).toContain("scope_not_found");
+  });
+
+  test("old flows without R1 fields still run", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-oldflow-"));
+    const flowPath = join(dir, "old.json");
+    writeFileSync(
+      flowPath,
+      JSON.stringify({
+        name: "old",
+        app: "com.example.app",
+        steps: [
+          { type: { sel: [{ id: "username" }], text: "bob" } },
+          { click: { sel: [{ text: "Login" }] } },
+          { assert: { sel: [{ textContains: "Welcome" }], timeoutMs: 2000 } },
+        ],
+      }),
+    );
+    const result = await runCli(["flow", "run", flowPath], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+  });
+
+  test("flow ambiguity fails by default and onAmbiguous:first overrides it", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const dir = mkdtempSync(join(tmpdir(), "axui-flowamb-"));
+    const strictPath = join(dir, "strict.json");
+    writeFileSync(
+      strictPath,
+      JSON.stringify({
+        name: "strict",
+        app: "com.example.app",
+        steps: [{ click: { sel: [{ text: "Open" }] } }],
+      }),
+    );
+    const strict = await runCli(["flow", "run", strictPath, "--json"], envFor(fake));
+    expect(strict.code).toBe(1);
+    const record = obj(JSON.parse(strict.stdout.trim().split("\n")[0]));
+    expect(record.code).toBe("ambiguous");
+    expect(list(record.candidates).length).toBe(2);
+
+    const firstPath = join(dir, "first.json");
+    writeFileSync(
+      firstPath,
+      JSON.stringify({
+        name: "first",
+        app: "com.example.app",
+        steps: [{ click: { sel: [{ text: "Open" }] }, onAmbiguous: "first" }],
+      }),
+    );
+    const first = await runCli(["flow", "run", firstPath, "--json"], envFor(fake));
+    expect(first.code).toBe(0);
+    expect(first.stderr).toContain("ambiguous target");
+  });
+});

@@ -16,6 +16,21 @@ import {
   type Api,
 } from "./api.ts";
 import { OpError, act } from "./ops.ts";
+import { AxSelect } from "./select.ts";
+import {
+  AmbiguousError,
+  ExhaustedError,
+  Journal,
+  RecoveryTimeoutError,
+  candidateViews,
+  captureFailureShot,
+  nodeInScope,
+  observedOf,
+  safeTree,
+  resolveCandidates,
+  runWithRecovery,
+  type BudgetState,
+} from "./recover.ts";
 import type {
   ActVerify,
   Condition,
@@ -32,6 +47,12 @@ export interface FlowOptions {
   vars?: Record<string, string>;
   /** Where flow `log` steps write; the CLI/MCP may route this away from stdout. */
   log?: (...args: unknown[]) => void;
+  /** R1: JSONL attempt journal path. */
+  journal?: string;
+  /** R1: capture a PNG on a failed attempt. */
+  shotOnFail?: boolean;
+  /** R1: scope every target lookup and recovery scroll. */
+  within?: Selector;
 }
 
 const STEP_KEYS = [
@@ -151,7 +172,9 @@ function collectVars(raw: Record<string, unknown>, overrides: Record<string, str
 
 function validateStep(value: unknown, index: number, flowApp: string | undefined, nested = false): FlowStep {
   const raw = parseObject(value, `step ${index}`);
-  const actionKeys = Object.keys(raw).filter((key) => key !== "id" && key !== "onFail");
+  const actionKeys = Object.keys(raw).filter(
+    (key) => key !== "id" && key !== "onFail" && key !== "recover" && key !== "onAmbiguous",
+  );
   if (actionKeys.length !== 1) {
     throw new FlowError(`step ${index} must contain exactly one action key (got: ${actionKeys.join(", ")})`);
   }
@@ -171,6 +194,31 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
       throw new FlowError(`step ${index}.onFail must be "abort" or "continue"`);
     }
     step.onFail = raw.onFail;
+  }
+  if (raw.onAmbiguous !== undefined) {
+    if (raw.onAmbiguous !== "fail" && raw.onAmbiguous !== "first") {
+      throw new FlowError(`step ${index}.onAmbiguous must be "fail" or "first"`);
+    }
+    step.onAmbiguous = raw.onAmbiguous;
+  }
+  if (raw.recover !== undefined) {
+    if (nested) throw new FlowError(`step ${index}: recover is not supported inside retry groups`);
+    if (typeof raw.recover === "boolean") {
+      step.recover = raw.recover;
+    } else {
+      const body = parseObject(raw.recover, `step ${index}.recover`);
+      const back = optionalBoolean(body.back, `step ${index}.recover.back`);
+      const relaunch = optionalBoolean(body.relaunch, `step ${index}.recover.relaunch`);
+      const max = optionalNumber(body.max, `step ${index}.recover.max`);
+      if (max !== undefined && (!Number.isInteger(max) || max < 0 || max > 10)) {
+        throw new FlowError(`step ${index}.recover.max must be an integer 0..10`);
+      }
+      step.recover = {
+        ...(back === undefined ? {} : { back }),
+        ...(relaunch === undefined ? {} : { relaunch }),
+        ...(max === undefined ? {} : { max }),
+      };
+    }
   }
 
   switch (key) {
@@ -373,7 +421,8 @@ function validateFlow(substituted: unknown, file: string): Flow {
   const steps = root.steps.map((raw, i) => validateStep(raw, i + 1, app));
   if (steps.length === 0) throw new FlowError(`${file}: flow has no steps`);
   const guards = validateGuards(root.guards);
-  return { name, app, steps, guards };
+  const restart = optionalBoolean(root.restart, "restart");
+  return { name, app, ...(restart === undefined ? {} : { restart }), steps, guards };
 }
 
 function actionKey(step: FlowStep): StepKey {
@@ -381,6 +430,45 @@ function actionKey(step: FlowStep): StepKey {
     if (step[key] !== undefined) return key;
   }
   throw new FlowError("empty step");
+}
+
+async function scopedEntries(
+  client: BridgeClient,
+  sel: Selector,
+  within: Selector,
+): Promise<NodeHandle[]> {
+  const tree = await dumpTree(client);
+  if (AxSelect.first(tree.root, within) === null) {
+    throw new ApiError(`within selector matched nothing: ${JSON.stringify(within)}`, "scope_not_found");
+  }
+  return AxSelect.find(tree.root, sel, { limit: 200 })
+    .filter((entry) => nodeInScope(tree, entry.node, within))
+    .map((entry) => new NodeHandle(client, tree, entry.node));
+}
+
+async function waitScoped(
+  client: BridgeClient,
+  sel: Selector,
+  within: Selector,
+  timeoutMs: number,
+  present: boolean,
+): Promise<NodeHandle | null> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  for (;;) {
+    const entries = await scopedEntries(client, sel, within);
+    const hit = entries[0] ?? null;
+    if (present ? hit !== null : hit === null) return hit;
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      throw new ApiError(
+        present
+          ? `selector not found within ${timeoutMs}ms: ${JSON.stringify(sel)}`
+          : `selector still present: ${JSON.stringify(sel)}`,
+        "timeout",
+      );
+    }
+    await sleep(Math.min(POLL_MS, left));
+  }
 }
 
 async function waitAbsent(client: BridgeClient, sel: Selector, timeoutMs: number): Promise<void> {
@@ -405,6 +493,7 @@ class GuardRunner {
   constructor(
     private readonly client: BridgeClient,
     private readonly guards: FlowGuard[],
+    private readonly within?: Selector,
   ) {
     this.lastRun = guards.map(() => undefined);
   }
@@ -423,8 +512,14 @@ class GuardRunner {
 
       let found: NodeHandle | null;
       try {
-        found = await selectorBuilder(this.client, guard.sel).findOne();
+        if (this.within !== undefined) {
+          const entries = await scopedEntries(this.client, guard.sel, this.within);
+          found = entries[0] ?? null;
+        } else {
+          found = await selectorBuilder(this.client, guard.sel).findOne();
+        }
       } catch (err) {
+        if (err instanceof ApiError && err.code === "scope_not_found") throw err;
         this.report(`guard: ${guard.action} lookup failed: ${errorText(err)}`);
         continue;
       }
@@ -452,15 +547,36 @@ class GuardRunner {
   }
 }
 
+async function resolveNode(
+  client: BridgeClient,
+  sel: Selector,
+  action: "click" | "long" | "type" | "wait",
+  onAmbiguous: "fail" | "first" | undefined,
+  within: Selector | undefined,
+): Promise<NodeHandle> {
+  const tree = await dumpTree(client);
+  const outcome = resolveCandidates(tree, {
+    selector: sel,
+    action,
+    first: onAmbiguous === "first",
+    ...(within === undefined ? {} : { within }),
+  });
+  if (outcome.scopeMissing) throw new ApiError(`within selector matched nothing: ${JSON.stringify(within ?? [])}`, "scope_not_found");
+  if (outcome.candidate) {
+    if (outcome.ambiguous) process.stderr.write("ambiguous target: acting on the top candidate\n");
+    return new NodeHandle(client, tree, outcome.candidate.node);
+  }
+  if (outcome.ambiguous) throw new AmbiguousError(candidateViews(outcome.candidates), outcome.observed);
+  throw new ApiError(`no node matched ${JSON.stringify(sel)}`, "not_found");
+}
+
 async function locateTypingTarget(
   client: BridgeClient,
   step: NonNullable<FlowStep["type"]>,
+  onAmbiguous: "fail" | "first" | undefined,
+  within: Selector | undefined,
 ): Promise<NodeHandle | null> {
-  if (step.sel) {
-    const found = await selectorBuilder(client, step.sel).findOne();
-    if (!found) throw new ApiError(`no node matched ${JSON.stringify(step.sel)}`, "not_found");
-    return found;
-  }
+  if (step.sel) return resolveNode(client, step.sel, "type", onAmbiguous, within);
   if (step.key) {
     const tree = await dumpTree(client);
     const node = locateByKey(tree.root, step.key);
@@ -477,6 +593,7 @@ async function executeStep(
   jsonMode: boolean,
   vars: Record<string, string>,
   guards: GuardRunner | null,
+  within?: Selector,
 ): Promise<unknown> {
   if (guards) await guards.maybeRun(vars);
 
@@ -488,7 +605,7 @@ async function executeStep(
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         for (const nested of steps) {
-          await executeStep(client, api, nested, jsonMode, vars, guards);
+          await executeStep(client, api, nested, jsonMode, vars, guards, within);
         }
         return { attempts: attempt };
       } catch (err) {
@@ -504,11 +621,21 @@ async function executeStep(
     return { pkg: resolved.launch.app };
   }
   if (resolved.waitFor) {
-    const found = await api.waitFor(resolved.waitFor.sel, resolved.waitFor.timeoutMs ?? 10000);
+    const timeoutMs = resolved.waitFor.timeoutMs ?? 10000;
+    if (within !== undefined) {
+      const found = await waitScoped(client, resolved.waitFor.sel, within, timeoutMs, true);
+      if (!found) throw new WaitTimeoutError(resolved.waitFor.sel, timeoutMs);
+      return { key: found.key(), text: found.text() };
+    }
+    const found = await api.waitFor(resolved.waitFor.sel, timeoutMs);
     return { key: found.key(), text: found.text() };
   }
   if (resolved.waitGone) {
     const { sel, timeoutMs = 5000 } = resolved.waitGone;
+    if (within !== undefined) {
+      await waitScoped(client, sel, within, timeoutMs, false);
+      return { gone: true };
+    }
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const builder = selectorBuilder(client, sel);
     for (;;) {
@@ -522,8 +649,13 @@ async function executeStep(
     const click = resolved.click;
     const verifyRequested =
       click.verifyGone !== undefined || click.verifyPkg !== undefined || click.verifyText !== undefined;
-    const found = await selectorBuilder(client, click.sel).findOne();
-    if (!found) throw new ApiError(`no node matched ${JSON.stringify(click.sel)}`, "not_found");
+    const found = await resolveNode(
+      client,
+      click.sel,
+      click.long === true ? "long" : "click",
+      step.onAmbiguous,
+      within,
+    );
     if (!verifyRequested) {
       const clicked = await found.click(click.long === true);
       return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
@@ -532,11 +664,36 @@ async function executeStep(
     const verifyTimeout = Math.min(Math.max(click.timeoutMs ?? 3000, 0), 55000);
     const verify: ActVerify = { timeoutMs: verifyTimeout };
     if (click.verifyGone) {
-      const goneNode = await selectorBuilder(client, click.verifyGone).findOne();
+      const goneNode =
+        within !== undefined
+          ? (await scopedEntries(client, click.verifyGone, within))[0] ?? null
+          : await selectorBuilder(client, click.verifyGone).findOne();
       if (goneNode) verify.goneKey = goneNode.key();
     }
-    if (click.verifyText !== undefined) verify.appearText = click.verifyText;
+    const scopedText = within !== undefined && click.verifyText !== undefined;
+    if (click.verifyText !== undefined && !scopedText) verify.appearText = click.verifyText;
     if (click.verifyPkg !== undefined) verify.pkg = click.verifyPkg;
+    if (scopedText && click.verifyGone === undefined && click.verifyPkg === undefined) {
+      const clicked = await found.click(click.long === true);
+      try {
+        await waitScoped(
+          client,
+          [
+            { textContains: click.verifyText },
+            { descContains: click.verifyText },
+            { idContains: click.verifyText },
+            { clsContains: click.verifyText },
+          ],
+          within,
+          verifyTimeout,
+          true,
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
+        throw err;
+      }
+      return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord, verified: true };
+    }
     const result = await act(client, {
       action: click.long === true ? "longClick" : "click",
       key: found.key(),
@@ -544,6 +701,25 @@ async function executeStep(
       verify,
     });
     if (!result.verified) throw new AssertionError("verification failed");
+    if (scopedText) {
+      try {
+        await waitScoped(
+          client,
+          [
+            { textContains: click.verifyText },
+            { descContains: click.verifyText },
+            { idContains: click.verifyText },
+            { clsContains: click.verifyText },
+          ],
+          within,
+          verifyTimeout,
+          true,
+        );
+      } catch (err) {
+        if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
+        throw err;
+      }
+    }
     return {
       key: result.acted.key,
       text: result.acted.text,
@@ -552,7 +728,7 @@ async function executeStep(
     };
   }
   if (resolved.type) {
-    const found = await locateTypingTarget(client, resolved.type);
+    const found = await locateTypingTarget(client, resolved.type, step.onAmbiguous, within);
     if (found) {
       await found.setText(resolved.type.text, resolved.type.clear === true);
       return { key: found.key(), text: resolved.type.text };
@@ -586,12 +762,22 @@ async function executeStep(
     if (assertion.sel !== undefined) {
       const absent = assertion.gone === true || (assertion.gone === undefined && assertion.exists === false);
       if (absent) {
-        await waitAbsent(client, assertion.sel, timeoutMs);
+        if (within !== undefined) {
+          try {
+            await waitScoped(client, assertion.sel, within, timeoutMs, false);
+          } catch (err) {
+            if (err instanceof ApiError && err.code === "timeout") {
+              throw new AssertionError(`expected node still present: ${JSON.stringify(assertion.sel)}`);
+            }
+            throw err;
+          }
+        } else await waitAbsent(client, assertion.sel, timeoutMs);
       } else {
         try {
-          await api.waitFor(assertion.sel, timeoutMs);
+          if (within !== undefined) await waitScoped(client, assertion.sel, within, timeoutMs, true);
+          else await api.waitFor(assertion.sel, timeoutMs);
         } catch (err) {
-          if (err instanceof WaitTimeoutError) {
+          if (err instanceof WaitTimeoutError || (err instanceof ApiError && err.code === "timeout")) {
             throw new AssertionError(`expected node missing: ${JSON.stringify(assertion.sel)}`);
           }
           throw err;
@@ -610,8 +796,7 @@ async function executeStep(
       return { name: setVar.name, value: setVar.value };
     }
     const sel = setVar.sel as Selector;
-    const found = await selectorBuilder(client, sel).findOne();
-    if (!found) throw new ApiError(`no node matched ${JSON.stringify(sel)}`, "not_found");
+    const found = await resolveNode(client, sel, "wait", step.onAmbiguous, within);
     const field: FlowVarField = setVar.field ?? "text";
     const value =
       field === "text" ? found.text() : field === "desc" ? found.desc() : field === "id" ? found.id() : found.cls();
@@ -642,7 +827,22 @@ async function executeStep(
   throw new FlowError("unsupported step");
 }
 
+function stepSelector(step: FlowStep): Selector | undefined {
+  return step.click?.sel ?? step.type?.sel ?? step.waitFor?.sel ?? step.waitGone?.sel ?? step.setVar?.sel;
+}
+
+function stepTarget(step: FlowStep): string | undefined {
+  const sel = stepSelector(step);
+  if (sel !== undefined) return JSON.stringify(sel);
+  if (step.launch) return step.launch.app;
+  if (step.type?.key) return step.type.key;
+  if (step.assertApp) return step.assertApp.pkg;
+  return step.id ?? actionKey(step);
+}
+
 function stepExitCode(err: unknown): number {
+  if (err instanceof AmbiguousError || err instanceof ExhaustedError) return 1;
+  if (err instanceof RecoveryTimeoutError) return 4;
   if (err instanceof AssertionError) return 5;
   if (err instanceof BridgeError) return /timed? ?out|abort/i.test(err.message) ? 4 : 3;
   if (err instanceof OpError && err.code === "timeout") return 4;
@@ -687,31 +887,136 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   }
 
   const api = createApi(client, opts.log === undefined ? {} : { log: opts.log });
-  const guards = flow.guards && flow.guards.length > 0 ? new GuardRunner(client, flow.guards) : null;
+  const guards =
+    flow.guards && flow.guards.length > 0 ? new GuardRunner(client, flow.guards, opts.within) : null;
+  const journal = new Journal(opts.journal);
+  const within = opts.within;
+  const budgetState: BudgetState = { scrolls: 0, backs: 0, relaunches: 0 };
+  const completed: FlowStep[] = [];
   let exitCode = 0;
+
+  const replay = async (): Promise<void> => {
+    const candidates = [flow.app, ...completed.map((entry) => entry.launch?.app)];
+    const app = candidates.find((value): value is string => typeof value === "string" && value !== "");
+    if (!app) throw new FlowError("relaunch needs a flow-level app or a launch step");
+    await api.launch(app);
+    for (const entry of completed) {
+      const key = actionKey(entry);
+      if (key === "log" || key === "screenshot" || key === "sleep" || key === "toast" || key === "assert" || key === "assertApp") {
+        continue;
+      }
+      await executeStep(client, api, entry, opts.json === true, vars, guards, within);
+    }
+  };
 
   for (let i = 0; i < flow.steps.length; i++) {
     const step = flow.steps[i];
     const index = i + 1;
     const label = step.id ?? actionKey(step);
     const started = Date.now();
+    const attempt = (): Promise<unknown> =>
+      executeStep(client, api, step, opts.json === true, vars, guards, within);
     try {
-      const value = await executeStep(client, api, step, opts.json === true, vars, guards);
+      let value: unknown;
+      let attempts = 1;
+      let recovered = false;
+      if (step.recover === false) {
+        value = await attempt();
+        const tree = await dumpTree(client);
+        journal.record({
+          step: index,
+          action: actionKey(step),
+          target: stepTarget(step),
+          attempt: 1,
+          strategy: "direct",
+          tree,
+          ok: true,
+          ms: Date.now() - started,
+        });
+      } else {
+        const recover = typeof step.recover === "object" ? step.recover : {};
+        const outcome = await runWithRecovery({
+          client,
+          journal,
+          step: index,
+          action: actionKey(step),
+          target: stepTarget(step),
+          selector: stepSelector(step),
+          budgets: {
+            deadline: Number.POSITIVE_INFINITY,
+            maxRecover: recover.max ?? 2,
+            maxScroll: 5,
+            maxBack: 2,
+            maxRelaunch: 1,
+            allowBack: recover.back !== false,
+            allowDismiss: true,
+            allowRelaunch: flow.restart === true || recover.relaunch === true,
+            ...(within === undefined ? {} : { within }),
+            state: budgetState,
+          },
+          attempt,
+          relaunch: replay,
+          shotOnFail: opts.shotOnFail === true,
+        });
+        value = outcome.value;
+        attempts = outcome.attempts;
+        recovered = outcome.recovered;
+      }
       const ms = Date.now() - started;
       if (opts.json) {
         const record: Record<string, unknown> = { index, step: label, ok: true, ms };
         if (value !== undefined) record.value = value;
+        if (attempts > 1) {
+          record.attempts = attempts;
+          record.recovered = recovered;
+        }
         process.stdout.write(`${JSON.stringify(record)}\n`);
       } else {
-        process.stderr.write(`step ${index} ${label}: ok (${ms}ms)\n`);
+        const extra = attempts > 1 ? `, recovered after ${attempts} attempts` : "";
+        process.stderr.write(`step ${index} ${label}: ok (${ms}ms${extra})\n`);
       }
+      completed.push(step);
     } catch (err) {
       const ms = Date.now() - started;
       const message = errorText(err);
       if (opts.json) {
-        process.stdout.write(`${JSON.stringify({ index, step: label, ok: false, ms, error: message })}\n`);
+        const record: Record<string, unknown> = { index, step: label, ok: false, ms, error: message };
+        if (err instanceof AmbiguousError) {
+          record.code = "ambiguous";
+          record.candidates = err.candidates;
+          record.observed = err.observed;
+        } else if (err instanceof ExhaustedError) {
+          record.code = "exhausted";
+          record.attempts = err.attempts;
+          record.observed = err.observed;
+        } else if (err instanceof Error && "code" in err && typeof err.code === "string") {
+          record.code = err.code;
+        }
+        process.stdout.write(`${JSON.stringify(record)}\n`);
       } else {
         process.stderr.write(`step ${index} ${label}: fail (${ms}ms): ${message}\n`);
+      }
+      if (opts.journal !== undefined && step.recover === false) {
+        const tree = await safeTree(client);
+        if (tree) {
+          const code =
+            err instanceof Error && "code" in err && typeof err.code === "string" ? err.code : "error";
+          const attempt = journal.record({
+            step: index,
+            action: actionKey(step),
+            target: stepTarget(step),
+            attempt: 1,
+            strategy: "direct",
+            selector: stepSelector(step),
+            tree,
+            ok: false,
+            code,
+            ms,
+            ...(err instanceof AmbiguousError ? { candidates: err.candidates } : {}),
+          });
+          const png = opts.shotOnFail === true ? await captureFailureShot(client) : undefined;
+          journal.annotate(attempt, observedOf(tree), png);
+        }
       }
       const code = stepExitCode(err);
       if (exitCode === 0) exitCode = code;
