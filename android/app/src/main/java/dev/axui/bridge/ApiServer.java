@@ -2,6 +2,7 @@ package dev.axui.bridge;
 
 import android.os.Build;
 import android.os.Handler;
+import android.util.Log;
 import android.os.Looper;
 
 import org.json.JSONArray;
@@ -500,7 +501,13 @@ final class ApiServer {
             return;
         } catch (ExecutionException e) {
             future.cancel(true);
-            JSONObject out = error("device_error", "internal error");
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            Log.e("axbridge", "op " + op + " failed", cause);
+            String detail = cause.getMessage();
+            if (detail == null || detail.isEmpty()) {
+                detail = cause.getClass().getSimpleName();
+            }
+            JSONObject out = error("device_error", detail);
             Json.put(out, "ms", System.currentTimeMillis() - started);
             exchange.sendJson(500, out);
             return;
