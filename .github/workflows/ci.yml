@@ -56,6 +56,11 @@ jobs:
           name: axbridge-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ax-testapp-debug-apk
+          path: android/testapp/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
   emulator:
     runs-on: ubuntu-latest
@@ -70,6 +75,10 @@ jobs:
         with:
           name: axbridge-debug-apk
           path: android/app/build/outputs/apk/debug
+      - uses: actions/download-artifact@v4
+        with:
+          name: ax-testapp-debug-apk
+          path: android/testapp/build/outputs/apk/debug
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -83,6 +92,12 @@ jobs:
           arch: x86_64
           disable-animations: true
           script: |
+            adb install -r android/testapp/build/outputs/apk/debug/testapp-debug.apk
+            adb shell am start -W -n dev.axui.testapp/.MainActivity
+            if [ -z "$(adb shell pidof dev.axui.testapp | tr -d '\r')" ]; then
+              echo "dev.axui.testapp did not stay running" >&2
+              exit 1
+            fi
             bash scripts/emulator-e2e.sh android/app/build/outputs/apk/debug/app-debug.apk
             bash scripts/bench-emulator.sh
       - name: Upload benchmark results

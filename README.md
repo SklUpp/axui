@@ -84,13 +84,15 @@ Output: human text on stderr, `--json` on stdout. Exit codes: `0` ok, `1` device
 - [docs/FLOW.md](docs/FLOW.md) — flow format, guards, retries.
 - [docs/BENCH.md](docs/BENCH.md) — emulator benchmark.
 - [docs/STRUCTURAL.md](docs/STRUCTURAL.md) — structural navigation plan.
+- [docs/TESTAPP.md](docs/TESTAPP.md) — test-only Compose/WebView fixture app.
 
 ## Development
 
 ```sh
 bun test                     # unit + fake-bridge tests
 bun scripts/e2e.ts           # CLI e2e against the fake bridge
-cd android && gradle assembleDebug
+cd android && gradle assembleDebug   # bridge + test-only testapp fixtures
 ```
 
-CI builds the APK and runs the emulator e2e plus benchmark on every push.
+CI builds the bridge APK plus the test-only testapp fixture APK, then runs the
+emulator e2e plus benchmark on every push. Release builds only `:app`.

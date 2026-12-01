@@ -35,7 +35,7 @@ jobs:
         with:
           gradle-version: "8.9"
       - name: assembleDebug
-        run: gradle -p android assembleDebug --no-daemon --stacktrace
+        run: gradle -p android :app:assembleDebug --no-daemon --stacktrace
       - name: Verify signature (stable debug key)
         run: |
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
