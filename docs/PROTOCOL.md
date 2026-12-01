@@ -282,16 +282,16 @@ the first action and unlock in a `finally`, including errors and SIGINT/SIGTERM 
 ```
 ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
 ax init                                  create empty config
-ax doctor                                check app server, token, service state, termux deps
-ax status                                /health summary
+ax doctor [--json]                       check app server, token, service state, termux deps
+ax status [--json]                       /health summary
 ax off [--json]                          shut the bridge down (stop switch) and exit 0 once `/health` fails
 ax lock [on|off] [--message S] [--timeout 60000] [--json]  block/report/unlock user input
 ax apps                                  launchable packages
 ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
-ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
+ax tree [--json|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
 ax find [selector flags] [--all] [--json]
 ax analyze [--query WORD] [--depth N] [--all] [--json]
-ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
+ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--shot-on-fail] [--json]
 ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000]
 ax type [selector flags] --text S [--clear]
 ax swipe X1 Y1 X2 Y2 [--ms 300]
@@ -304,7 +304,7 @@ ax clipboard [get | set <text>] [--json]
 ax gesture --path "x,y;x,y;..." [--ms 400] [--json]
 ax record [-o flow.json] [--duration 15000] [--json]
 ax batch <json|-> [--json]
-ax shot [-o file.png]
+ax shot [-o file.png] [--scale 1]
 ax watch [--interval 400] [--json] [--count N]
 ax run <file.js> [-- args...]
 ax flow run <flow.json> [--lock] [--json] [--var k=v ...]
@@ -328,20 +328,23 @@ group. Positional shorthand when no flags: `#id` id exact, `~desc` desc exact, `
 value is only accepted in the equals form, so a bare flag never consumes the next token); the bare form
 verifies the acted node disappeared. Also `--verify-text S`, `--verify-pkg P`, `--timeout 3000`, and
 `--idem K` for idempotency.
-JSON output is `{ok, action, key, sid, text, verified, deduped, observed, ms, acted}` and exit is `0` even
-when `verified` is false (the action itself succeeded).
+JSON output is `{ok, action, key, sid, text, verified, deduped, observed, ms, acted}`. Exit is `0`
+when no verify flag was supplied (the action itself succeeded) and `5` when verify flags were supplied
+and the verdict is `verified:false`; that JSON then carries `ok:false`, `code:"assertion"`, and
+`error:"verification failed"` while keeping the observed data. `click` and `type` remain fire-and-forget
+and always exit 0 on a successful device op.
 
 ### 5.1 `analyze` and `do`
 
-`ax analyze` dumps the full (unpruned) tree, including nodes marked invisible, and searches it case-insensitively in `text`, `desc`,
-`id`, and `cls`. Every self-match is reported with its ancestor path and descendants of a matching
+`ax analyze` dumps the visible tree by default (the same domain `click` uses) and searches it
+case-insensitively in `text`, `desc`, `id`, and `cls`; `--all` also includes nodes marked invisible.
+Every self-match is reported with its ancestor path and descendants of a matching
 container are reported as `matchedBy:"ancestor"`. Selector candidates (`id`, `desc`, `text`,
 `cls+text`, `boundsInside`) are checked with the real matcher; `unique` means exactly one node in the
 tree matches. `recommended` follows `id > desc > text > cls+text > boundsInside` and `actionHint`
 is `type` for editable nodes, `scroll` for scroll-only nodes, otherwise `click` on the nearest
 clickable ancestor. Without `--query` it prints a summary (counts by class/depth, interactive and
-editable nodes, duplicate labels). `--all` is accepted for compatibility; the tree is always
-fetched unpruned. No matches is still exit 0 with an empty list.
+editable nodes, duplicate labels). No matches is still exit 0 with an empty list.
 
 `ax do` executes a deterministic goal. Segments are separated by `;` or `->`:
 
@@ -355,7 +358,7 @@ swipe up|down|left|right
 scroll up|down                  scroll down = finger up
 ```
 
-Each segment observes the full nested tree and analyzes it by word. If the target is absent and a
+Each segment observes the visible tree (the same domain `click` uses) and analyzes it by word. `ax analyze --all` still includes invisible nodes for inspection. If the target is absent and a
 scrollable container exists, `ax do` scrolls it by node action up to `--max-scroll` times and
 re-analyzes; it falls back to a swipe only when input is unlocked. While input is locked, explicit
 `swipe`/`scroll`-goal handling uses node scroll for `scroll up|down` and fails `swipe` immediately
@@ -374,14 +377,15 @@ explicitly asks.
 
 `--dry-run` prints the planned flow without acting; `--lock` (with optional `--lock-message`) locks
 input before the first action and unlocks in a `finally`, including errors and SIGINT/SIGTERM.
-A temp flow is written under the OS temp dir for
-audit and removed unless `--keep`. JSON output is one document with `ok`, `steps`, `warnings`,
+A temp flow is written under the OS temp dir only with `--keep` (for audit); otherwise nothing is
+written. JSON output is one document with `ok`, `steps`, `warnings`,
 `errors`, `exitCode`, and `flow`; human notes go to stderr. Exit: `0` all segments verified, `1`
 unverified/not found, `2` usage/ambiguous/unsupported, `3` bridge unreachable, `4` timeout. MCP
-`ax_do` accepts the same intent as a schema-validated `steps` array instead of a string.
+`ax_auto` accepts the same intent as a schema-validated `steps` array instead of a string; MCP
+`ax_inspect` is its read-only screen-map counterpart.
 
 Exit codes: `0` ok, `1` device/op error, `2` usage, `3` bridge unreachable/service off, `4` timeout,
-`5` assertion failed (flows).
+`5` assertion failed (flows and `act` with verify flags).
 
 ## 6. Script runner (`ax run`)
 

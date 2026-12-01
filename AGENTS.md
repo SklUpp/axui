@@ -155,17 +155,17 @@ stdout, diagnostics on stderr, EOF exits 0. It reads `AX_URL`/`AX_TOKEN` like th
 
 1. `initialize` → protocol version, `tools` capability, server name `axui`.
 2. `notifications/initialized` → no response.
-3. `tools/list` → the main tools are `ax_analyze` and `ax_do`; escape hatches include
-   `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`, `ax_key`, `ax_launch`,
-   `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_off`, `ax_lock`, `ax_act`,
-   `ax_windows`, `ax_idle`.
-4. `tools/call` with `{name, arguments}`; the result content text is JSON except `ax_do`, whose
-   text is a human summary and whose `structuredContent` carries `{ok, steps, warnings, errors?}`.
-   Tool failures set `isError: true` and carry `{ok:false, code, error}`.
+3. `tools/list` → exactly seven tools: `ax_inspect`, `ax_act`, `ax_auto`, `ax_screenshot`,
+   `ax_app`, `ax_service`, `ax_flow`.
+4. `tools/call` with `{name, arguments}`. `ax_inspect` returns a text summary plus
+   structured `{pkg, nodes, total, ...}`; `ax_act`/`ax_auto` failures set `isError: true`
+   with the partial structured document and a failure screenshot. `ax_screenshot` returns
+   image content plus geometry.
 
-Call `ax_analyze` once (optionally with a query), then `ax_do` with a schema-validated
-`steps` array (`open`, `click`/`long`, `type`, `wait`, `swipe`) — or a `goal` string. Use the
-low-level tools only when `ax_do` cannot express the intent.
+Call `ax_inspect` once (optionally with a `query`), then `ax_auto` with a schema-validated
+`steps` array (`open`, `click`/`long`, `type`, `wait`, `swipe`) — or a `goal` string. Use
+`ax_act` for a single verified action, `ax_screenshot` only when an image is needed, and
+`ax_service` for status/lock/unlock/disable.
 
 ## 8. Safety
 
@@ -176,12 +176,12 @@ low-level tools only when `ax_do` cannot express the intent.
 - Screenshots may contain secrets (tokens, messages, personal data). Keep them out of
   logs and reports unless asked.
 - Don't retry a failed tap blindly: re-map the screen and decide again.
-- Stop automation with `ax off` (or the `ax_off` MCP tool), the **Stop** action on the
+- Stop automation with `ax off` (or the `ax_service {op:"disable"}` MCP tool), the **Stop** action on the
   `axbridge` notification, or Accessibility settings. `ax off` exits 0 once the bridge
   stops answering, including when it was already off.
 - Block user input only when the user explicitly asks for it (`ax lock on`, or
   `ax do --lock` / `ax flow run --lock` for one run). Always unlock afterwards: the CLI
-  wrappers do it in a `finally`, MCP callers must call `ax_lock {on:false}`. The overlay
+  wrappers do it in a `finally`, MCP callers must use `ax_service {op:"unlock"}`. The overlay
   auto-expires, and its Unlock button, the notification Unlock action, and hardware
   Back/Home all remain available. Node actions and node `scroll` keep working; `swipe`,
   `gesture`, `click --xy`, and click coordinate fallbacks fail with a `locked` error, and

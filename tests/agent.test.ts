@@ -147,8 +147,10 @@ describe("screen map", () => {
     const tree = buildTree(createFakeState());
     const all = buildScreen(tree, { all: true });
     expect(all.nodes).toHaveLength(10);
+    expect(all.total).toBe(10);
     const capped = buildScreen(tree, { max: 2 });
     expect(capped.nodes).toHaveLength(2);
+    expect(capped.total).toBe(4);
     expect(capped.truncated).toBe(true);
     const exact = buildScreen(tree, { max: 4 });
     expect(exact.nodes).toHaveLength(4);
@@ -189,6 +191,10 @@ describe("screen map", () => {
     const screen = jsonDoc(machine.stdout);
     expect(screen.pkg).toBe(PKG);
     expect(list(screen.nodes)).toHaveLength(4);
+    expect(screen.total).toBe(4);
+    const machineNodes = list(screen.nodes).map(obj);
+    expect(String(machineNodes[0]?.sid)).toHaveLength(12);
+    expect(typeof machineNodes[0]?.focused).toBe("boolean");
 
     const tiny = await runCli(["screen", "--json", "--max", "1"], env);
     expect(tiny.code).toBe(0);
@@ -201,6 +207,7 @@ describe("screen map", () => {
     const briefDoc = jsonDoc(brief.stdout);
     expect(briefDoc.pkg).toBe(PKG);
     expect(list(briefDoc.nodes).length).toBe(10);
+    expect(briefDoc.total).toBe(10);
   });
 });
 
@@ -306,6 +313,12 @@ describe("schema", () => {
     const textFlags = typeFlags.filter((flag) => flag.name === "text");
     expect(textFlags).toHaveLength(1);
     expect(textFlags[0]?.required).toBe(true);
+
+    const treeCommand = commands.find((command) => command.name === "tree");
+    expect(list(treeCommand?.flags).map(obj).some((flag) => flag.name === "tree")).toBe(false);
+    const staleFlag = await runCli(["tree", "--tree"], envFor(fake));
+    expect(staleFlag.code).toBe(2);
+    expect(staleFlag.stderr).toContain("unknown flag --tree");
 
     for (const command of SCHEMA.commands) {
       expect(command.usage.startsWith("ax ")).toBe(true);
@@ -678,8 +691,10 @@ describe("act edge cases", () => {
       ["act", "--key", "0.4", "--scroll", "--verify-gone", "forward", "--json", "--timeout", "100"],
       envFor(fake),
     );
-    expect(result.code).toBe(0);
-    expect(jsonDoc(result.stdout).action).toBe("scroll");
+    expect(result.code).toBe(5);
+    const doc = jsonDoc(result.stdout);
+    expect(doc.action).toBe("scroll");
+    expect(doc.verified).toBe(false);
   });
 
   test("active window follows the launched package", async () => {
@@ -716,8 +731,9 @@ describe("act verify forms", () => {
       ["act", "--sid", sid, "--click", "--json", "--verify-gone", "--verify-text", "Nope", "--timeout", "100"],
       env,
     );
-    expect(result.code).toBe(0);
+    expect(result.code).toBe(5);
     const doc = jsonDoc(result.stdout);
+    expect(doc.ok).toBe(false);
     expect(doc.verified).toBe(false);
     expect(obj(doc.acted).text).toBe("Login");
   });

@@ -270,8 +270,9 @@ check(
 const mcp = Bun.spawn(["bun", "src/cli.ts", "mcp"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 const mcpText = new Response(mcp.stdout).text();
 mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
+mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }) + "\n");
 mcp.stdin.write(
-  JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ax_screen", arguments: {} } }) +
+  JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ax_inspect", arguments: {} } }) +
     "\n",
 );
 await mcp.stdin.flush();
@@ -281,13 +282,25 @@ const mcpLines = mcpRaw
   .trim()
   .split("\n")
   .map((line) => json<Record<string, unknown>>(line));
-const callMsg = mcpLines[1];
-const callResult = callMsg?.result as { content?: { text?: string }[] } | undefined;
-const callText = callResult?.content?.[0]?.text;
-const callValue = typeof callText === "string" ? json<{ pkg?: string }>(callText) : null;
+const toolsResult = mcpLines[1]?.result as { tools?: { name?: string }[] } | undefined;
+const toolNames = (toolsResult?.tools ?? []).map((tool) => tool.name);
+const callMsg = mcpLines[2];
+const callResult = callMsg?.result as { structuredContent?: { pkg?: string } } | undefined;
+check(
+  "mcp tools/list is the 7 unified tools",
+  mcpCode === 0 &&
+    toolNames.length === 7 &&
+    ["ax_inspect", "ax_act", "ax_auto", "ax_screenshot", "ax_app", "ax_service", "ax_flow"].every((name) =>
+      toolNames.includes(name),
+    ),
+  `code=${mcpCode} tools=${toolNames.join(",")}`,
+);
 check(
   "mcp tools/call round trip",
-  mcpCode === 0 && mcpLines.length === 2 && mcpLines[0]?.result !== undefined && callValue?.pkg === "com.example.app",
+  mcpCode === 0 &&
+    mcpLines.length === 3 &&
+    mcpLines[0]?.result !== undefined &&
+    callResult?.structuredContent?.pkg === "com.example.app",
   `code=${mcpCode}`,
 );
 

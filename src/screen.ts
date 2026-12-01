@@ -5,6 +5,7 @@ import type { Bounds, TreeInfo, UiNode } from "./types.ts";
 
 export interface BriefNode {
   key: string;
+  sid: string;
   cls: string;
   text: string;
   desc: string;
@@ -16,6 +17,7 @@ export interface BriefNode {
   scrollable: boolean;
   checked: boolean;
   enabled: boolean;
+  focused: boolean;
 }
 
 export interface ScreenInfo {
@@ -25,6 +27,7 @@ export interface ScreenInfo {
   rotation: number;
   ts: number;
   nodes: BriefNode[];
+  total: number;
   truncated: boolean;
 }
 
@@ -47,6 +50,7 @@ function labelOf(node: UiNode): string {
 export function toBriefNode(node: UiNode): BriefNode {
   return {
     key: node.key,
+    sid: node.sid,
     cls: node.cls,
     text: node.text,
     desc: node.desc,
@@ -58,6 +62,7 @@ export function toBriefNode(node: UiNode): BriefNode {
     scrollable: node.scrollable,
     checked: node.checked,
     enabled: node.enabled,
+    focused: node.focused,
   };
 }
 
@@ -80,6 +85,7 @@ export function buildScreen(tree: TreeInfo, opts: ScreenOptions = {}): ScreenInf
     rotation: tree.rotation,
     ts: tree.ts,
     nodes: picked.slice(0, max).map(toBriefNode),
+    total: picked.length,
     truncated,
   };
 }

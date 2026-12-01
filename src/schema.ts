@@ -89,18 +89,18 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "doctor",
       summary: "Check app server, token, and accessibility service state.",
-      usage: "ax doctor",
+      usage: "ax doctor [--json]",
       mutates: false,
-      flags: [],
-      output: "stderr-human",
+      flags: [JSON_FLAG],
+      output: "both",
     },
     {
       name: "status",
       summary: "Print the /health summary.",
-      usage: "ax status",
+      usage: "ax status [--json]",
       mutates: false,
-      flags: [],
-      output: "stderr-human",
+      flags: [JSON_FLAG],
+      output: "both",
     },
     {
       name: "off",
@@ -144,11 +144,10 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "tree",
       summary: "Dump the accessibility tree.",
-      usage: "ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]",
+      usage: "ax tree [--json|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]",
       mutates: false,
       flags: [
         JSON_FLAG,
-        { name: "tree", type: "boolean" },
         { name: "flat", type: "boolean" },
         { name: "brief", type: "boolean" },
         { name: "depth", type: "number" },
@@ -182,7 +181,7 @@ export const SCHEMA: SchemaDoc = {
       flags: [
         { name: "query", type: "string" },
         { name: "depth", type: "number" },
-        { name: "all", type: "boolean" },
+        { name: "all", type: "boolean", note: "include invisible nodes (default: visible only)" },
         JSON_FLAG,
       ],
       output: "both",
@@ -191,7 +190,7 @@ export const SCHEMA: SchemaDoc = {
       name: "do",
       summary: "Execute a deterministic goal (open/click/type/wait/swipe/scroll) with verification.",
       usage:
-        'ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]',
+        'ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--shot-on-fail] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
@@ -201,6 +200,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "max-scroll", type: "number", default: 5 },
         { name: "max-actions", type: "number", default: 25 },
         { name: "keep", type: "boolean", note: "keep the temp audit flow" },
+        { name: "shot-on-fail", type: "boolean", note: "write a temp PNG when the run fails" },
         JSON_FLAG,
       ],
       output: "both",
@@ -368,11 +368,12 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "shot",
       summary: "Capture a screenshot to a PNG file.",
-      usage: "ax shot [-o file.png] [--json]",
+      usage: "ax shot [-o file.png] [--scale 1] [--json]",
       mutates: false,
       flags: [
         { name: "o", type: "string" },
         { name: "output", type: "string" },
+        { name: "scale", type: "number", default: 1, note: "0 < scale <= 1" },
         JSON_FLAG,
       ],
       output: "both",

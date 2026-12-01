@@ -470,9 +470,15 @@ export interface Api extends ApiGlobals {
   enabled(): SelectorBuilder;
 }
 
+export interface ApiOptions {
+  /** Where `log()` writes; defaults to stdout for `ax run`. */
+  log?: (...args: unknown[]) => void;
+}
+
 /** Builds the global surface injected into user scripts (docs/PROTOCOL.md §6). */
-export function createApi(client: BridgeClient): Api {
+export function createApi(client: BridgeClient, options: ApiOptions = {}): Api {
   const builder = (): SelectorBuilder => new SelectorBuilder(client, [{}]);
+  const writeLog = options.log ?? ((...args: unknown[]) => console.log(...args));
 
   const waitForSelector = (sel: SelectorInput, ms: number): Promise<NodeHandle> =>
     selectorBuilder(client, sel).waitFor(ms);
@@ -565,7 +571,7 @@ export function createApi(client: BridgeClient): Api {
     waitFor: waitForSelector,
 
     log(...args) {
-      console.log(...args);
+      writeLog(...args);
     },
 
     exit(code = 0) {

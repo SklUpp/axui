@@ -1,8 +1,10 @@
 // MCP stdio server: JSON-RPC 2.0, one JSON object per line on stdin/stdout.
 // stdout carries protocol responses only; diagnostics go to stderr.
 // Protocol revision: MCP 2025-06-18 (tools + structuredContent + cancellation).
-import { writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { BridgeError, clientFromEnv, type BridgeClient } from "./client.ts";
 import {
@@ -10,37 +12,41 @@ import {
   act,
   appsFromValue,
   checkResult,
-  clickKey,
-  clickSelector,
   clickXY,
+  currentApp,
   disableBridge,
   dumpTree,
+  idle,
   inputLock,
   launchApp,
   pressKey,
+  screenshot,
   sleep,
   swipe,
   typeText,
   waitForSelector,
-  windows,
-  withLock,
   type ClickedResult,
 } from "./ops.ts";
 import { AxSelect } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
+import { runFlow } from "./flow.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
 import { UsageError } from "./args.ts";
-import { buildScreen, toBriefNode } from "./screen.ts";
+import { buildScreen, type BriefNode } from "./screen.ts";
 import type {
   ActAction,
   ActArgs,
   ActResult,
   ActVerify,
+  Bounds,
   Condition,
   Expect,
   KeyName,
+  LockState,
   ScrollDirection,
   Selector,
+  TreeInfo,
+  UiNode,
 } from "./types.ts";
 
 const PROTOCOL_VERSION = "2025-06-18";
@@ -48,16 +54,16 @@ const SERVER_NAME = "axui";
 const SERVER_VERSION = "0.1.0";
 
 const INSTRUCTIONS =
-  "axui drives a real Android device deterministically. Prefer one ax_analyze call (optional " +
-  "query) to map the full nested screen, then ax_do with a structured steps array (or, on the " +
-  "CLI, a goal string) for open/click/type/wait/swipe. ax_do analyzes by word, scrolls when " +
-  "bounded, prefers unique selectors, retries one alternate, and verifies every action. Use the " +
-  "low-level tools (ax_tree, ax_find, ax_click, ax_type, ax_act, ...) only when ax_do cannot " +
-  "express the intent. Actions change real device state; ask the user before destructive or " +
-  "irreversible steps (purchases, deletion, sending messages). ax_off is the stop switch: it " +
-  "closes the bridge and turns the accessibility service off. ax_lock blocks user input with a " +
-  "full-screen overlay: use it only when the user asked to block input, and always unlock " +
-  "(on=false) when the run ends.";
+  "axui drives a real Android device deterministically. Start with ax_inspect (optional query) " +
+  "to map the visible screen; then ax_auto with a structured steps array (or a goal string) for " +
+  "open/click/type/wait/swipe. ax_auto analyzes by word, scrolls when bounded, prefers unique " +
+  "selectors, retries one alternate, and verifies every action. Use ax_act for one verified " +
+  "action (click/long/type/swipe/key/scroll/check/...) and ax_screenshot only when an image is needed. " +
+  "ax_service handles status/lock/unlock/disable; ax_app launches or lists apps. Actions change real " +
+  "device state; ask the user before destructive or irreversible steps (purchases, deletion, " +
+  "sending messages). ax_service op=disable is the stop switch: it closes the bridge and turns the " +
+  "accessibility service off. ax_service op=lock blocks user input with a full-screen overlay: " +
+  "use it only when the user asked to block input, and unlock when the run ends.";
 
 const KEY_NAMES: KeyName[] = [
   "back",
@@ -71,19 +77,27 @@ const KEY_NAMES: KeyName[] = [
   "volumeDown",
 ];
 
-const ACT_ACTIONS: ActAction[] = [
+const ACT_ACTIONS = [
   "click",
-  "longClick",
+  "long",
+  "type",
+  "swipe",
+  "key",
   "scroll",
   "check",
+  "uncheck",
   "imeEnter",
   "paste",
   "copy",
   "cut",
   "focus",
-];
+  "wait",
+] as const;
+type McpActAction = (typeof ACT_ACTIONS)[number];
 
 const DIRECTIONS: ScrollDirection[] = ["forward", "backward", "left", "right"];
+const SWIPE_DIRECTIONS = ["up", "down", "left", "right"] as const;
+type SwipeDirection = (typeof SWIPE_DIRECTIONS)[number];
 
 interface Annotations {
   readOnlyHint: boolean;
@@ -136,268 +150,98 @@ function annotations(
   return { readOnlyHint, destructiveHint, idempotentHint, openWorldHint };
 }
 
-const SELECTOR_PROPERTIES = {
+const SELECTOR_SCHEMA = { type: "array", items: { type: "object" } } as const;
+
+const TARGET_SCHEMA = objectSchema({
+  key: STRING,
+  sid: STRING,
   text: STRING,
   desc: STRING,
   id: STRING,
   cls: STRING,
-} as const;
+  clickable: BOOLEAN,
+  editable: BOOLEAN,
+  scrollable: BOOLEAN,
+});
 
-const SELECTOR_REQUIRED = {
-  anyOf: ["text", "desc", "id", "cls", "clickable", "editable", "scrollable"].map((name) => ({ required: [name] })),
-};
+const VERIFY_SCHEMA = objectSchema({
+  goneKey: STRING,
+  appearText: STRING,
+  pkg: STRING,
+  timeoutMs: INTEGER,
+});
 
-// --- output schemas -------------------------------------------------------
-
-const BRIEF_SCHEMA = {
-  type: "object",
-  properties: {
-    key: STRING,
-    cls: STRING,
-    text: STRING,
-    desc: STRING,
-    label: STRING,
-    bounds: BOUNDS_SCHEMA,
-    clickable: BOOLEAN,
-    longClickable: BOOLEAN,
-    editable: BOOLEAN,
-    scrollable: BOOLEAN,
-    checked: BOOLEAN,
-    enabled: BOOLEAN,
-  },
-  required: ["key", "cls", "label", "bounds"],
-  additionalProperties: true,
-} as const;
-
-const NODE_DEF = {
-  type: "object",
-  properties: {
-    key: STRING,
-    idx: INTEGER,
-    depth: INTEGER,
-    sid: STRING,
-    cls: STRING,
-    id: STRING,
-    text: STRING,
-    desc: STRING,
-    pkg: STRING,
-    bounds: BOUNDS_SCHEMA,
-    clickable: BOOLEAN,
-    longClickable: BOOLEAN,
-    scrollable: BOOLEAN,
-    editable: BOOLEAN,
-    checkable: BOOLEAN,
-    checked: BOOLEAN,
-    selected: BOOLEAN,
-    enabled: BOOLEAN,
-    visible: BOOLEAN,
-    focused: BOOLEAN,
-    actions: { type: "array", items: STRING },
-    children: { type: "array", items: { $ref: "#/$defs/node" } },
-  },
-  required: ["key", "sid", "cls", "text", "desc", "bounds", "children"],
-  additionalProperties: true,
-} as const;
-
-const SCREEN_SCHEMA = {
-  type: "object",
-  properties: {
-    pkg: STRING,
-    activity: STRING,
-    screen: objectSchema({ width: INTEGER, height: INTEGER }, ["width", "height"]),
-    rotation: INTEGER,
-    ts: INTEGER,
-    nodes: { type: "array", items: BRIEF_SCHEMA },
-    truncated: BOOLEAN,
-  },
-  required: ["pkg", "activity", "screen", "nodes", "truncated"],
-  additionalProperties: true,
-} as const;
-
-const CLICK_SCHEMA = {
-  type: "object",
-  properties: {
-    ok: BOOLEAN,
-    action: STRING,
-    key: STRING,
-    text: STRING,
-    bounds: BOUNDS_SCHEMA,
-    byCoord: BOOLEAN,
-    ms: INTEGER,
-  },
-  required: ["ok", "action", "key", "ms"],
-  additionalProperties: true,
-} as const;
-
-const IDLE_SCHEMA = {
-  type: "object",
-  properties: { stable: BOOLEAN, hash: STRING, waitedMs: INTEGER },
-  required: ["stable", "hash", "waitedMs"],
-  additionalProperties: false,
-} as const;
-
-const ACT_SCHEMA = {
-  type: "object",
-  properties: {
-    ok: BOOLEAN,
-    acted: {
-      type: "object",
-      properties: {
-        key: STRING,
-        sid: STRING,
-        action: STRING,
-        text: STRING,
-        bounds: BOUNDS_SCHEMA,
-        byCoord: BOOLEAN,
-      },
-      required: ["key", "sid", "action", "bounds", "byCoord"],
-      additionalProperties: true,
-    },
-    verified: BOOLEAN,
-    deduped: BOOLEAN,
-    observed: objectSchema(
-      { pkg: STRING, activity: STRING, hash: STRING },
-      ["pkg", "activity", "hash"],
-    ),
-    ms: INTEGER,
-  },
-  required: ["ok", "acted", "verified", "observed", "ms"],
-  additionalProperties: true,
-} as const;
-
-const WINDOWS_SCHEMA = {
-  type: "object",
-  properties: {
-    activeId: INTEGER,
-    windows: {
-      type: "array",
-      items: {
-        type: "object",
-        properties: {
-          id: INTEGER,
-          type: INTEGER,
-          typeName: STRING,
-          active: BOOLEAN,
-          focused: BOOLEAN,
-          pkg: STRING,
-          title: STRING,
-          bounds: BOUNDS_SCHEMA,
-        },
-        required: ["id", "type", "typeName", "active", "focused", "bounds"],
-        additionalProperties: true,
-      },
-    },
-  },
-  required: ["activeId", "windows"],
-  additionalProperties: false,
-} as const;
-
-const NODE_REF_SCHEMA = objectSchema(
-  { key: STRING, cls: STRING, label: STRING, bounds: BOUNDS_SCHEMA },
-  ["key", "cls", "label", "bounds"],
+const IMAGE_SCHEMA = objectSchema(
+  { width: INTEGER, height: INTEGER, scale: NUMBER, bytes: INTEGER },
+  ["width", "height", "scale", "bytes"],
 );
 
-const SELECTOR_SCHEMA = { type: "array", items: { type: "object" } } as const;
-
-const CANDIDATE_SCHEMA = objectSchema(
-  {
-    kind: STRING,
-    sel: SELECTOR_SCHEMA,
-    unique: BOOLEAN,
-    count: INTEGER,
-  },
-  ["kind", "sel", "unique", "count"],
-);
-
-const MATCH_SCHEMA = objectSchema(
+const OBSERVE_NODE_SCHEMA = objectSchema(
   {
     key: STRING,
     sid: STRING,
     cls: STRING,
-    id: STRING,
-    text: STRING,
-    desc: STRING,
+    role: STRING,
     label: STRING,
     bounds: BOUNDS_SCHEMA,
-    flags: objectSchema(
-      {
-        clickable: BOOLEAN,
-        longClickable: BOOLEAN,
-        editable: BOOLEAN,
-        scrollable: BOOLEAN,
-        checked: BOOLEAN,
-        enabled: BOOLEAN,
-      },
-      ["clickable", "longClickable", "editable", "scrollable", "checked", "enabled"],
-    ),
+    flags: { type: "array", items: STRING },
+    editable: BOOLEAN,
+    clickable: BOOLEAN,
+  },
+  ["key", "sid", "cls", "role", "label", "bounds", "flags", "editable", "clickable"],
+);
+
+const OBSERVE_MATCH_SCHEMA = objectSchema(
+  {
+    key: STRING,
+    sid: STRING,
+    cls: STRING,
+    label: STRING,
     matchedBy: STRING,
-    ancestors: { type: "array", items: NODE_REF_SCHEMA },
-    candidates: { type: "array", items: CANDIDATE_SCHEMA },
-    recommended: { anyOf: [SELECTOR_SCHEMA, { type: "null" }] },
-    recommendedKind: { anyOf: [STRING, { type: "null" }] },
     actionHint: STRING,
     targetKey: STRING,
-    warnings: { type: "array", items: STRING },
+    recommended: { anyOf: [SELECTOR_SCHEMA, { type: "null" }] },
   },
-  [
-    "key",
-    "sid",
-    "cls",
-    "id",
-    "text",
-    "desc",
-    "label",
-    "bounds",
-    "flags",
-    "matchedBy",
-    "ancestors",
-    "candidates",
-    "recommended",
-    "recommendedKind",
-    "actionHint",
-    "targetKey",
-    "warnings",
-  ],
+  ["key", "sid", "cls", "label", "matchedBy", "actionHint", "targetKey"],
 );
 
-const ANALYZE_SCHEMA = objectSchema(
+const OBSERVE_SCHEMA = objectSchema(
   {
-    mode: STRING,
-    query: { anyOf: [STRING, { type: "null" }] },
     pkg: STRING,
     activity: STRING,
-    hash: STRING,
     screen: objectSchema({ width: INTEGER, height: INTEGER }, ["width", "height"]),
     rotation: INTEGER,
-    nodes: INTEGER,
-    interactive: INTEGER,
-    editable: INTEGER,
-    matched: INTEGER,
-    matches: { type: "array", items: MATCH_SCHEMA },
-    interactiveNodes: { type: "array", items: NODE_REF_SCHEMA },
-    editableNodes: { type: "array", items: NODE_REF_SCHEMA },
-    counts: objectSchema(
-      {
-        byDepth: {
-          type: "array",
-          items: objectSchema({ depth: INTEGER, count: INTEGER }, ["depth", "count"]),
-        },
-        byClass: {
-          type: "array",
-          items: objectSchema({ cls: STRING, count: INTEGER }, ["cls", "count"]),
-        },
-      },
-      ["byDepth", "byClass"],
-    ),
-    duplicates: {
-      type: "array",
-      items: objectSchema(
-        { label: STRING, count: INTEGER, keys: { type: "array", items: STRING } },
-        ["label", "count", "keys"],
-      ),
-    },
+    hash: STRING,
+    stable: BOOLEAN,
+    nodes: { type: "array", items: OBSERVE_NODE_SCHEMA },
+    total: INTEGER,
+    truncated: BOOLEAN,
+    matches: { type: "array", items: OBSERVE_MATCH_SCHEMA },
+    image: IMAGE_SCHEMA,
   },
-  ["mode", "query", "pkg", "matched", "matches", "counts", "duplicates"],
+  ["pkg", "activity", "screen", "rotation", "hash", "stable", "nodes", "total", "truncated"],
+);
+
+const ACT_SCHEMA = objectSchema(
+  {
+    ok: BOOLEAN,
+    action: STRING,
+    verified: BOOLEAN,
+    observed: objectSchema({ pkg: STRING, hash: STRING, activity: STRING }, ["pkg", "hash"]),
+    key: STRING,
+    sid: STRING,
+    text: STRING,
+    bounds: BOUNDS_SCHEMA,
+    deduped: BOOLEAN,
+    ms: INTEGER,
+    direction: STRING,
+    found: BOOLEAN,
+    code: STRING,
+    error: STRING,
+    shotPath: STRING,
+    image: IMAGE_SCHEMA,
+  },
+  ["ok", "action", "verified"],
 );
 
 const DO_STEP_SCHEMA = objectSchema(
@@ -420,108 +264,116 @@ const DO_SCHEMA = objectSchema(
     warnings: { type: "array", items: STRING },
     errors: { type: "array", items: STRING },
     flowPath: STRING,
+    observed: objectSchema({ pkg: STRING, hash: STRING, activity: STRING }, ["pkg", "hash"]),
+    shotPath: STRING,
+    image: IMAGE_SCHEMA,
   },
   ["ok", "steps", "warnings"],
 );
 
-const LOCK_SCHEMA = {
-  type: "object",
-  properties: {
+const SHOT_SCHEMA = objectSchema(
+  {
+    width: INTEGER,
+    height: INTEGER,
+    scale: NUMBER,
+    bytes: INTEGER,
+    path: STRING,
+  },
+  ["width", "height", "scale", "bytes"],
+);
+
+const APP_SCHEMA = objectSchema(
+  {
+    op: STRING,
+    ok: BOOLEAN,
+    pkg: STRING,
+    activity: STRING,
+    ms: INTEGER,
+    items: {
+      type: "array",
+      items: objectSchema({ pkg: STRING, label: STRING }, ["pkg"]),
+    },
+  },
+  ["op"],
+);
+
+const CONTROL_SCHEMA = objectSchema(
+  {
+    op: STRING,
     locked: BOOLEAN,
     overlay: { anyOf: [{ type: "string", enum: ["accessibility", "application"] }, { type: "null" }] },
     expiresAt: INTEGER,
+    off: BOOLEAN,
+    disabled: BOOLEAN,
+    ok: BOOLEAN,
+    version: STRING,
+    uptimeMs: INTEGER,
+    service: objectSchema({ connected: BOOLEAN, ready: BOOLEAN }, ["connected", "ready"]),
+    package: STRING,
+    device: objectSchema({ sdk: INTEGER, model: STRING }),
   },
-  required: ["locked", "overlay"],
-  additionalProperties: false,
-} as const;
+  ["op"],
+);
+
+const FLOW_SCHEMA = objectSchema({ ok: BOOLEAN, exitCode: INTEGER }, ["ok", "exitCode"]);
 
 const TOOLS: ToolDef[] = [
   {
-    name: "ax_screen",
-    title: "Screen map",
-    description: "Compact map of interactive nodes: key, class, label, bounds, state.",
-    inputSchema: objectSchema({ all: BOOLEAN, max: INTEGER }),
-    outputSchema: SCREEN_SCHEMA,
-    annotations: annotations(true, false, true, true),
-  },
-  {
-    name: "ax_tree",
-    title: "Accessibility tree",
-    description: "Dump the accessibility tree; brief=true returns flat BriefNode entries.",
-    inputSchema: objectSchema({ depth: INTEGER, all: BOOLEAN, brief: BOOLEAN }),
-    outputSchema: {
-      type: "object",
-      $defs: { node: NODE_DEF, brief: BRIEF_SCHEMA },
-      properties: {
-        pkg: STRING,
-        activity: STRING,
-        screen: objectSchema({ width: INTEGER, height: INTEGER }, ["width", "height"]),
-        rotation: INTEGER,
-        ts: INTEGER,
-        hash: STRING,
-        root: {
-          anyOf: [
-            { type: "object", maxProperties: 0 },
-            { $ref: "#/$defs/node" },
-          ],
-        },
-        items: { type: "array", items: { $ref: "#/$defs/brief" } },
-      },
-      anyOf: [
-        { required: ["items"] },
-        { required: ["pkg", "activity", "screen", "rotation", "ts", "hash", "root"] },
-      ],
-      additionalProperties: true,
-    },
-    annotations: annotations(true, false, true, true),
-  },
-  {
-    name: "ax_find",
-    title: "Find nodes",
-    description: "Find tree nodes matching a selector.",
-    inputSchema: {
-      ...objectSchema({
-        ...SELECTOR_PROPERTIES,
-        clickable: BOOLEAN,
-        editable: BOOLEAN,
-        scrollable: BOOLEAN,
-        all: BOOLEAN,
-        brief: BOOLEAN,
-      }),
-      ...SELECTOR_REQUIRED,
-    },
-    outputSchema: {
-      type: "object",
-      $defs: { node: NODE_DEF, brief: BRIEF_SCHEMA },
-      properties: {
-        items: {
-          type: "array",
-          items: { anyOf: [{ $ref: "#/$defs/node" }, { $ref: "#/$defs/brief" }] },
-        },
-      },
-      required: ["items"],
-      additionalProperties: true,
-    },
-    annotations: annotations(true, false, true, true),
-  },
-  {
-    name: "ax_analyze",
-    title: "Analyze whole screen",
+    name: "ax_inspect",
+    title: "Observe screen",
     description:
-      "Search every node (including nested rows) for a word and report matches, ancestor hits, " +
-      "selector candidates with uniqueness, and the recommended action target.",
-    inputSchema: objectSchema({ query: STRING, depth: INTEGER, all: BOOLEAN }),
-    outputSchema: ANALYZE_SCHEMA,
+      "Map the visible screen: package/activity, geometry, hash, keyed interactive nodes with " +
+      "stable sid and role, and optional word matches with selector advice. Set capture to " +
+      "include a PNG; the long edge is capped at 1280 via a scale factor only.",
+    inputSchema: objectSchema({
+      query: STRING,
+      includeInvisible: BOOLEAN,
+      waitIdle: BOOLEAN,
+      max: INTEGER,
+      capture: {
+        anyOf: [
+          { type: "boolean" },
+          objectSchema({ scale: { type: "number", exclusiveMinimum: 0, maximum: 1 } }),
+        ],
+      },
+    }),
+    outputSchema: OBSERVE_SCHEMA,
     annotations: annotations(true, false, true, true),
   },
   {
-    name: "ax_do",
+    name: "ax_act",
+    title: "Verified action",
+    description:
+      "Perform exactly one action (click, long, type, swipe, key, scroll, check, uncheck, " +
+      "imeEnter, paste, copy, cut, focus, wait) on a target node, coordinates, or the focused " +
+      "editor. A supplied verify block is authoritative: an unmet condition returns isError " +
+      "with the observed package/hash and, unless captureOnFail=false, a failure screenshot.",
+    inputSchema: objectSchema(
+      {
+        action: { type: "string", enum: ACT_ACTIONS },
+        key: STRING,
+        target: TARGET_SCHEMA,
+        xy: XY,
+        text: STRING,
+        clear: BOOLEAN,
+        direction: { type: "string", enum: [...SWIPE_DIRECTIONS, ...DIRECTIONS] },
+        verify: VERIFY_SCHEMA,
+        captureOnFail: BOOLEAN,
+        timeoutMs: INTEGER,
+      },
+      ["action"],
+    ),
+    outputSchema: ACT_SCHEMA,
+    annotations: annotations(false, true, false, true),
+  },
+  {
+    name: "ax_auto",
     title: "Deterministic executor",
     description:
-      "Preferred action tool. Accepts a structured steps array (or a goal string on the CLI): " +
-      "open/click/long/type/wait/swipe. It analyzes the full tree, scrolls within bounds, prefers " +
-      "unique selectors, retries one alternate, verifies each action, and returns structured " +
-      "warnings. Use dryRun=true to plan without acting.",
+      "Preferred multi-step tool. Accepts a structured steps array (or a goal string on the " +
+      "CLI): open/click/long/type/wait/swipe. It analyzes the full tree, scrolls within bounds, " +
+      "prefers unique selectors, retries one alternate, verifies each action, and returns " +
+      "structured warnings. Failures return isError with the partial steps and a screenshot.",
     inputSchema: objectSchema(
       {
         goal: STRING,
@@ -541,228 +393,70 @@ const TOOLS: ToolDef[] = [
         timeoutMs: INTEGER,
         keep: BOOLEAN,
         lock: BOOLEAN,
-      }),
+        captureOnFail: BOOLEAN,
+      },
+      [],
+    ),
     outputSchema: DO_SCHEMA,
     annotations: annotations(false, true, false, true),
-  },
-  {
-    name: "ax_click",
-    title: "Click",
-    description: "Click a keyed node, coordinates, or the first selector match.",
-    inputSchema: objectSchema({
-      ...SELECTOR_PROPERTIES,
-      key: STRING,
-      xy: XY,
-      long: BOOLEAN,
-      timeoutMs: INTEGER,
-    }),
-    outputSchema: CLICK_SCHEMA,
-    annotations: annotations(false, true, false, true),
-  },
-  {
-    name: "ax_type",
-    title: "Type text",
-    description: "Type text into a keyed, matched, or focused editor.",
-    inputSchema: objectSchema(
-      { ...SELECTOR_PROPERTIES, key: STRING, text: STRING, clear: BOOLEAN },
-      ["text"],
-    ),
-    outputSchema: {
-      type: "object",
-      properties: { ok: BOOLEAN, action: STRING, key: STRING, text: STRING, ms: INTEGER },
-      required: ["ok", "action", "text", "ms"],
-      additionalProperties: true,
-    },
-    annotations: annotations(false, true, false, true),
-  },
-  {
-    name: "ax_swipe",
-    title: "Swipe",
-    description: "Swipe between two points.",
-    inputSchema: objectSchema(
-      { x1: { type: "number" }, y1: { type: "number" }, x2: { type: "number" }, y2: { type: "number" }, ms: INTEGER },
-      ["x1", "y1", "x2", "y2"],
-    ),
-    outputSchema: {
-      type: "object",
-      properties: { ok: BOOLEAN, action: STRING, ms: INTEGER },
-      required: ["ok", "action", "ms"],
-      additionalProperties: true,
-    },
-    annotations: annotations(false, true, false, true),
-  },
-  {
-    name: "ax_key",
-    title: "Press system key",
-    description: "Press a system key.",
-    inputSchema: objectSchema({ name: { type: "string", enum: KEY_NAMES } }, ["name"]),
-    outputSchema: {
-      type: "object",
-      properties: { ok: BOOLEAN, action: STRING, name: STRING },
-      required: ["ok", "action", "name"],
-      additionalProperties: false,
-    },
-    annotations: annotations(false, true, false, true),
-  },
-  {
-    name: "ax_launch",
-    title: "Launch app",
-    description: "Launch an app by package or label and wait for its window.",
-    inputSchema: objectSchema({ app: STRING, timeoutMs: INTEGER }, ["app"]),
-    outputSchema: {
-      type: "object",
-      properties: { ok: BOOLEAN, action: STRING, pkg: STRING, ms: INTEGER },
-      required: ["ok", "action", "pkg", "ms"],
-      additionalProperties: true,
-    },
-    annotations: annotations(false, false, false, true),
-  },
-  {
-    name: "ax_wait",
-    title: "Wait for selector",
-    description: "Wait for a selector to appear, or to disappear with gone=true.",
-    inputSchema: objectSchema({
-      ...SELECTOR_PROPERTIES,
-      clickable: BOOLEAN,
-      editable: BOOLEAN,
-      gone: BOOLEAN,
-      timeoutMs: INTEGER,
-      intervalMs: INTEGER,
-    }),
-    outputSchema: {
-      type: "object",
-      properties: { found: BOOLEAN, ms: INTEGER, node: BRIEF_SCHEMA },
-      required: ["found", "ms"],
-      additionalProperties: true,
-    },
-    annotations: annotations(true, false, true, true),
   },
   {
     name: "ax_screenshot",
     title: "Screenshot",
     description:
-      "Capture a PNG screenshot. The image is returned as MCP image content (base64); pass path to also save it.",
-    inputSchema: objectSchema({ path: STRING, scale: { type: "number", exclusiveMinimum: 0, maximum: 1 } }),
-    outputSchema: {
-      type: "object",
-      properties: { bytes: INTEGER, path: STRING },
-      required: ["bytes"],
-      additionalProperties: false,
-    },
-    annotations: annotations(false, true, true, true),
-  },
-  {
-    name: "ax_apps",
-    title: "List apps",
-    description: "List launchable packages.",
-    inputSchema: objectSchema({}),
-    outputSchema: {
-      type: "object",
-      properties: {
-        items: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: { pkg: STRING, label: STRING },
-            required: ["pkg"],
-            additionalProperties: true,
-          },
-        },
-      },
-      required: ["items"],
-      additionalProperties: true,
-    },
+      "Capture a PNG screenshot as MCP image content, with width/height/scale/bytes geometry. " +
+      "Pass path to also save it. Use it only when an image is actually needed.",
+    inputSchema: objectSchema({
+      scale: { type: "number", exclusiveMinimum: 0, maximum: 1 },
+      path: STRING,
+    }),
+    outputSchema: SHOT_SCHEMA,
     annotations: annotations(true, false, true, true),
   },
   {
-    name: "ax_status",
-    title: "Bridge status",
-    description: "Report bridge and accessibility service health.",
-    inputSchema: objectSchema({}),
-    outputSchema: {
-      type: "object",
-      properties: {
-        ok: BOOLEAN,
-        version: STRING,
-        uptimeMs: INTEGER,
-        service: objectSchema({ connected: BOOLEAN, ready: BOOLEAN }, ["connected", "ready"]),
-        package: STRING,
-        device: objectSchema({ sdk: INTEGER, model: STRING }),
-      },
-      required: ["ok", "service"],
-      additionalProperties: true,
-    },
-    annotations: annotations(true, false, true, false),
-  },
-  {
-    name: "ax_off",
-    title: "Stop bridge",
-    description:
-      "The stop switch: shut the bridge down, close the loopback port, and turn the accessibility service off. Idempotent; use it whenever automation must end.",
-    inputSchema: objectSchema({}),
-    outputSchema: {
-      type: "object",
-      properties: { off: BOOLEAN },
-      required: ["off"],
-      additionalProperties: false,
-    },
-    annotations: annotations(false, true, true, false),
-  },
-  {
-    name: "ax_lock",
-    title: "Lock input",
-    description:
-      "Block user touches with a full-screen overlay and switch the ongoing notification to " +
-      "locked. Use it only when the user asked to block input; always unlock when the run ends. " +
-      "The overlay auto-expires, has an Unlock button, and the notification carries an Unlock " +
-      "action; hardware Back/Home still work.",
-    inputSchema: objectSchema(
-      { on: BOOLEAN, message: STRING, timeoutMs: INTEGER },
-      ["on"],
-    ),
-    outputSchema: LOCK_SCHEMA,
-    annotations: annotations(false, true, true, false),
-  },
-  {
-    name: "ax_idle",
-    title: "Wait for idle",
-    description:
-      "Wait until the active screen hash and the event stream have both been quiet; returns the settled hash.",
-    inputSchema: objectSchema({ timeoutMs: INTEGER, quietMs: INTEGER }),
-    outputSchema: IDLE_SCHEMA,
-    annotations: annotations(true, false, true, false),
-  },
-  {
-    name: "ax_act",
-    title: "Verified action",
-    description:
-      "Perform one device-verified action on a key, sid, or selector match; optional verify checks confirm the outcome.",
+    name: "ax_app",
+    title: "Apps",
+    description: "Launch an app by package or label, list launchable packages, or report the current app.",
     inputSchema: objectSchema(
       {
-        action: { type: "string", enum: ACT_ACTIONS },
-        key: STRING,
-        sid: STRING,
-        ...SELECTOR_PROPERTIES,
-        direction: { type: "string", enum: DIRECTIONS },
-        checked: BOOLEAN,
-        verifyGone: STRING,
-        verifyText: STRING,
-        verifyPkg: STRING,
-        timeoutMs: INTEGER,
-        idem: STRING,
+        op: { type: "string", enum: ["launch", "list", "current"] },
+        app: STRING,
       },
-      ["action"],
+      ["op"],
     ),
-    outputSchema: ACT_SCHEMA,
-    annotations: annotations(false, true, false, true),
+    outputSchema: APP_SCHEMA,
+    annotations: annotations(false, false, false, true),
   },
   {
-    name: "ax_windows",
-    title: "Accessibility windows",
-    description: "List accessibility windows and the active window id.",
-    inputSchema: objectSchema({}),
-    outputSchema: WINDOWS_SCHEMA,
-    annotations: annotations(true, false, true, false),
+    name: "ax_service",
+    title: "Service control",
+    description:
+      "Control the bridge service: status, lock, unlock, or disable. op=disable is the stop switch; " +
+      "op=lock blocks user touches and must be unlocked when the run ends.",
+    inputSchema: objectSchema(
+      {
+        op: { type: "string", enum: ["status", "lock", "unlock", "disable"] },
+        message: STRING,
+        timeoutMs: INTEGER,
+      },
+      ["op"],
+    ),
+    outputSchema: CONTROL_SCHEMA,
+    annotations: annotations(false, true, true, false),
+  },
+  {
+    name: "ax_flow",
+    title: "Run flow",
+    description: "Run an existing JSON flow file with optional variables. There are no authoring tools.",
+    inputSchema: objectSchema(
+      {
+        file: STRING,
+        vars: { type: "object", additionalProperties: STRING },
+      },
+      ["file"],
+    ),
+    outputSchema: FLOW_SCHEMA,
+    annotations: annotations(false, true, false, true),
   },
 ];
 
@@ -786,8 +480,9 @@ function intArg(args: Record<string, unknown>, name: string): number | undefined
 }
 
 const MAX_TIMEOUT_MS = 600_000;
-const MAX_DEPTH = 1000;
 const MAX_NODES = 1_000_000;
+const DEFAULT_OBSERVE_MAX = 40;
+const MAX_IMAGE_EDGE = 1280;
 
 function boundedArg(args: Record<string, unknown>, name: string, max: number): number | undefined {
   const value = intArg(args, name);
@@ -801,12 +496,18 @@ function timeoutArg(args: Record<string, unknown>, name: string): number | undef
   return boundedArg(args, name, MAX_TIMEOUT_MS);
 }
 
-function numArg(args: Record<string, unknown>, name: string): number {
-  const value = args[name];
-  if (typeof value !== "number" || !Number.isFinite(value)) {
-    throw new OpError("bad_request", `${name} must be a number`);
+function coordinatePair(raw: unknown): [number, number] {
+  if (
+    !Array.isArray(raw) ||
+    raw.length !== 2 ||
+    typeof raw[0] !== "number" ||
+    !Number.isFinite(raw[0]) ||
+    typeof raw[1] !== "number" ||
+    !Number.isFinite(raw[1])
+  ) {
+    throw new OpError("bad_request", "xy must be [x,y]");
   }
-  return value;
+  return [raw[0], raw[1]];
 }
 
 /** Builds one AND-group from whichever selector fields the caller supplied. */
@@ -831,12 +532,445 @@ function selectorFromArgs(args: Record<string, unknown>): Selector {
 
 interface ToolOutcome {
   value: unknown;
-  /** Overrides the default text-only content, e.g. screenshots. */
+  /** Overrides the default text-only content, e.g. screenshots and failures. */
   content?: ContentItem[];
+  isError?: boolean;
 }
 
 function outcome(value: unknown): ToolOutcome {
   return { value };
+}
+
+function roleOf(cls: string): string {
+  const trimmed = cls.trim();
+  if (trimmed === "") return "";
+  const dot = trimmed.lastIndexOf(".");
+  return (dot >= 0 ? trimmed.slice(dot + 1) : trimmed).toLowerCase();
+}
+
+function briefFlags(node: BriefNode): string[] {
+  const flags: string[] = [];
+  if (node.clickable) flags.push("clickable");
+  if (node.longClickable) flags.push("longClickable");
+  if (node.editable) flags.push("editable");
+  if (node.scrollable) flags.push("scrollable");
+  if (node.checked) flags.push("checked");
+  if (node.focused) flags.push("focused");
+  if (!node.enabled) flags.push("disabled");
+  return flags;
+}
+
+function observeNode(node: BriefNode): Record<string, unknown> {
+  return {
+    key: node.key,
+    sid: node.sid,
+    cls: node.cls,
+    role: roleOf(node.cls),
+    label: node.label,
+    bounds: node.bounds,
+    flags: briefFlags(node),
+    editable: node.editable,
+    clickable: node.clickable,
+  };
+}
+
+function imageMeta(
+  shot: { png: string; width?: number; height?: number; scale: number },
+  fallback?: { width: number; height: number },
+): { width: number; height: number; scale: number; bytes: number } {
+  const bytes = Buffer.from(shot.png, "base64");
+  const width = shot.width ?? (fallback ? Math.round(fallback.width * shot.scale) : 0);
+  const height = shot.height ?? (fallback ? Math.round(fallback.height * shot.scale) : 0);
+  return { width, height, scale: shot.scale, bytes: bytes.length };
+}
+
+/** Best-effort failure capture; a screenshot error never masks the real failure. */
+async function failureCapture(
+  client: BridgeClient,
+): Promise<{ shotPath?: string; content?: ContentItem[]; image?: Record<string, unknown> }> {
+  try {
+    const shot = await screenshot(client);
+    const bytes = Buffer.from(shot.png, "base64");
+    const dir = mkdtempSync(join(tmpdir(), "axui-mcp-"));
+    const path = join(dir, "shot.png");
+    writeFileSync(path, bytes);
+    return {
+      shotPath: path,
+      content: [{ type: "image", data: shot.png, mimeType: "image/png" }],
+      image: imageMeta(shot),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function failureOutcome(value: Record<string, unknown>, content: ContentItem[]): ToolOutcome {
+  return {
+    value,
+    isError: true,
+    content: [...content, { type: "text", text: JSON.stringify(value) }],
+  };
+}
+
+interface Target {
+  key?: string;
+  sid?: string;
+  selector: Selector;
+}
+
+function targetFromArgs(args: Record<string, unknown>): Target {
+  const raw = args.target;
+  if (raw !== undefined && (raw === null || typeof raw !== "object" || Array.isArray(raw))) {
+    throw new OpError("bad_request", "target must be an object");
+  }
+  const rec = raw === undefined ? {} : (raw as Record<string, unknown>);
+  const key = strArg(args, "key") ?? strArg(rec, "key");
+  const sid = strArg(rec, "sid");
+  const selector = selectorFromArgs(rec);
+  const target: Target = { selector };
+  if (key !== undefined) target.key = key;
+  if (sid !== undefined) target.sid = sid;
+  return target;
+}
+
+function targetModes(target: Target): number {
+  return Number(target.key !== undefined) + Number(target.sid !== undefined) + Number(target.selector.length > 0);
+}
+
+function verifyFromArgs(args: Record<string, unknown>): ActVerify | undefined {
+  const raw = args.verify;
+  if (raw === undefined) return undefined;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new OpError("bad_request", "verify must be an object");
+  }
+  const rec = raw as Record<string, unknown>;
+  const verify: ActVerify = {};
+  const goneKey = strArg(rec, "goneKey");
+  if (goneKey !== undefined) verify.goneKey = goneKey;
+  const appearText = strArg(rec, "appearText");
+  if (appearText !== undefined) verify.appearText = appearText;
+  const pkg = strArg(rec, "pkg");
+  if (pkg !== undefined) verify.pkg = pkg;
+  const timeoutMs = boundedArg(rec, "timeoutMs", MAX_TIMEOUT_MS);
+  if (timeoutMs !== undefined) verify.timeoutMs = timeoutMs;
+  return verify;
+}
+
+function findByKey(node: UiNode, key: string): UiNode | null {
+  if (node.key === key) return node;
+  for (const child of node.children) {
+    const found = findByKey(child, key);
+    if (found) return found;
+  }
+  return null;
+}
+
+function treeContainsText(node: UiNode, needle: string): boolean {
+  const haystack = `${node.text}\n${node.desc}`;
+  if (haystack.includes(needle)) return true;
+  for (const child of node.children) {
+    if (treeContainsText(child, needle)) return true;
+  }
+  return false;
+}
+
+function verifyHolds(tree: TreeInfo, verify: ActVerify): boolean {
+  if (verify.goneKey !== undefined && findByKey(tree.root, verify.goneKey) !== null) return false;
+  if (verify.appearText !== undefined && !treeContainsText(tree.root, verify.appearText)) return false;
+  if (verify.pkg !== undefined && tree.pkg !== verify.pkg) return false;
+  return true;
+}
+
+interface VerifyOutcome {
+  verified: boolean;
+  observed: { pkg: string; hash: string };
+}
+
+/** Polls the settled tree until the requested conditions hold or the timeout expires. */
+async function verifyRequested(
+  client: BridgeClient,
+  verify: ActVerify,
+  timeoutMs: number,
+): Promise<VerifyOutcome> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let tree = await dumpTree(client);
+  for (;;) {
+    if (verifyHolds(tree, verify)) {
+      return { verified: true, observed: { pkg: tree.pkg, hash: tree.hash } };
+    }
+    if (Date.now() >= deadline) {
+      return { verified: false, observed: { pkg: tree.pkg, hash: tree.hash } };
+    }
+    await sleep(175);
+    tree = await dumpTree(client);
+  }
+}
+
+async function actOnSelector(
+  client: BridgeClient,
+  selector: Selector,
+  args: ActArgs,
+  timeoutMs?: number,
+): Promise<ActResult> {
+  const deadline = Date.now() + Math.max(1, timeoutMs ?? 5000);
+  for (;;) {
+    const tree = await dumpTree(client);
+    const entry = AxSelect.first(tree.root, selector);
+    if (!entry) {
+      if (Date.now() >= deadline) throw new OpError("not_found", "ax_act selector matched no node");
+      await sleep(120);
+      continue;
+    }
+    const node = entry.node;
+    const expect: Expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
+    try {
+      return await act(client, { ...args, key: node.key, expect });
+    } catch (err) {
+      if (
+        err instanceof OpError &&
+        (err.code === "stale_key" || err.code === "not_found") &&
+        Date.now() < deadline
+      ) {
+        await sleep(120);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+function swipePoints(bounds: Bounds, direction: SwipeDirection): { x1: number; y1: number; x2: number; y2: number } {
+  const [left, top, right, bottom] = bounds;
+  const cx = Math.round((left + right) / 2);
+  const cy = Math.round((top + bottom) / 2);
+  const dx = Math.round((right - left) / 3);
+  const dy = Math.round((bottom - top) / 3);
+  switch (direction) {
+    case "up":
+      return { x1: cx, y1: cy + dy, x2: cx, y2: cy - dy };
+    case "down":
+      return { x1: cx, y1: cy - dy, x2: cx, y2: cy + dy };
+    case "left":
+      return { x1: cx + dx, y1: cy, x2: cx - dx, y2: cy };
+    case "right":
+      return { x1: cx - dx, y1: cy, x2: cx + dx, y2: cy };
+  }
+}
+
+function requireSwipeDirection(raw: string | undefined): SwipeDirection {
+  const found = SWIPE_DIRECTIONS.find((candidate) => candidate === raw);
+  if (!found) throw new OpError("bad_request", `direction must be one of ${SWIPE_DIRECTIONS.join(", ")}`);
+  return found;
+}
+
+function requireScrollDirection(raw: string | undefined): ScrollDirection {
+  const found = DIRECTIONS.find((candidate) => candidate === raw);
+  if (!found) throw new OpError("bad_request", `direction must be one of ${DIRECTIONS.join(", ")}`);
+  return found;
+}
+
+function actArgsFor(target: Target, action: ActAction): ActArgs {
+  if (target.key !== undefined) return { key: target.key, action };
+  if (target.sid !== undefined) return { sid: target.sid, action };
+  return { action };
+}
+
+interface ActDetail {
+  detail: Record<string, unknown>;
+  observed?: { pkg: string; hash: string };
+}
+
+async function performAct(
+  client: BridgeClient,
+  action: McpActAction,
+  args: Record<string, unknown>,
+): Promise<ActDetail> {
+  const target = targetFromArgs(args);
+  const detail: Record<string, unknown> = {};
+
+  if (action === "key") {
+    const raw = strArg(args, "key") ?? target.key;
+    const keyName = KEY_NAMES.find((candidate) => candidate === raw);
+    if (!keyName) throw new OpError("bad_request", `key must be one of ${KEY_NAMES.join(", ")}`);
+    const result = await pressKey(client, keyName);
+    detail.key = result.name;
+    return { detail };
+  }
+
+  if (action === "wait") {
+    const timeoutMs = timeoutArg(args, "timeoutMs") ?? 10000;
+    if (target.selector.length > 0) {
+      const result = await waitForSelector(client, target.selector, { timeoutMs, gone: false });
+      if (!result.found) throw new OpError("timeout", "wait timed out");
+      detail.found = true;
+      detail.ms = result.ms;
+      if (result.node) detail.key = result.node.key;
+      return { detail };
+    }
+    if (target.key !== undefined || target.sid !== undefined) {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const tree = await dumpTree(client);
+        const present = target.sid !== undefined
+          ? target.sid !== "" && findBySid(tree, target.sid) !== null
+          : findByKey(tree.root, target.key ?? "") !== null;
+        if (present) {
+          detail.found = true;
+          return { detail, observed: { pkg: tree.pkg, hash: tree.hash } };
+        }
+        if (Date.now() >= deadline) throw new OpError("timeout", "wait timed out");
+        await sleep(120);
+      }
+    }
+    throw new OpError("bad_request", "wait needs a selector, key, or sid");
+  }
+
+  if (action === "swipe") {
+    const direction = requireSwipeDirection(strArg(args, "direction"));
+    const tree = await dumpTree(client);
+    const points = swipePoints(tree.root.bounds, direction);
+    const result = await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
+    detail.direction = direction;
+    detail.ms = result.ms;
+    return { detail, observed: { pkg: tree.pkg, hash: tree.hash } };
+  }
+
+  if (action === "type") {
+    const text = strArg(args, "text");
+    if (text === undefined) throw new OpError("bad_request", "type needs text");
+    if (targetModes(target) > 1) {
+      throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+    }
+    let key = target.key;
+    if (target.sid !== undefined) {
+      const tree = await dumpTree(client);
+      const node = findBySid(tree, target.sid);
+      if (!node) throw new OpError("not_found", `no node with sid ${target.sid}`);
+      key = node.key;
+    }
+    const result = await typeText(client, {
+      ...(target.selector.length > 0 ? { selector: target.selector } : {}),
+      ...(key === undefined ? {} : { key }),
+      text,
+      clear: boolArg(args, "clear") === true,
+    });
+    detail.text = text;
+    if (result.key !== null) detail.key = result.key;
+    detail.ms = result.ms;
+    return { detail };
+  }
+
+  if (action === "click" || action === "long") {
+    if (targetModes(target) === 0 && args.xy === undefined) {
+      throw new OpError("bad_request", "click needs a target, key, or xy");
+    }
+    if (targetModes(target) > 0 && args.xy !== undefined) {
+      throw new OpError("bad_request", "use either xy or a target, not both");
+    }
+    if (targetModes(target) > 1) {
+      throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+    }
+    const long = action === "long";
+    if (args.xy !== undefined) {
+      const [x, y] = coordinatePair(args.xy);
+      const clicked: ClickedResult = await clickXY(client, x, y, { long });
+      const node = clicked.clicked;
+      if (node) {
+        detail.key = node.key;
+        detail.text = node.text;
+        detail.bounds = node.bounds;
+      }
+      detail.ms = clicked.ms;
+      return { detail };
+    }
+    const actArgs = actArgsFor(target, long ? "longClick" : "click");
+    const result = target.selector.length > 0
+      ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"))
+      : await act(client, actArgs);
+    detail.key = result.acted.key;
+    detail.sid = result.acted.sid;
+    detail.text = result.acted.text;
+    detail.bounds = result.acted.bounds;
+    detail.ms = result.ms;
+    if (result.deduped === true) detail.deduped = true;
+    return { detail, observed: result.observed };
+  }
+
+  let actArgs: ActArgs;
+  switch (action) {
+    case "scroll":
+      actArgs = { ...actArgsFor(target, "scroll"), direction: requireScrollDirection(strArg(args, "direction")) };
+      break;
+    case "check":
+    case "uncheck":
+      actArgs = { ...actArgsFor(target, "check"), checked: action === "check" };
+      break;
+    case "imeEnter":
+    case "paste":
+    case "copy":
+    case "cut":
+    case "focus":
+      actArgs = actArgsFor(target, action);
+      break;
+    default: {
+      const exhaustive: never = action;
+      throw new OpError("bad_request", `unknown action ${String(exhaustive)}`);
+    }
+  }
+  if (targetModes(target) === 0) {
+    throw new OpError("bad_request", `${action} needs a target, key, or sid`);
+  }
+  if (targetModes(target) > 1) {
+    throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+  }
+  const result = target.selector.length > 0
+    ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"))
+    : await act(client, actArgs);
+  detail.key = result.acted.key;
+  detail.sid = result.acted.sid;
+  detail.action = result.acted.action;
+  detail.text = result.acted.text;
+  detail.bounds = result.acted.bounds;
+  detail.ms = result.ms;
+  if (result.deduped === true) detail.deduped = true;
+  return { detail, observed: result.observed };
+}
+
+function findBySid(tree: TreeInfo, sid: string): UiNode | null {
+  const stack: UiNode[] = [tree.root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.sid === sid) return node;
+    for (const child of node.children) stack.push(child);
+  }
+  return null;
+}
+
+function captureScaleArg(raw: unknown): number | undefined {
+  if (raw === undefined || raw === false) return undefined;
+  if (raw === true) return 0.5;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new OpError("bad_request", "capture must be true or {scale}");
+  }
+  const scale = (raw as Record<string, unknown>).scale;
+  if (scale === undefined) return 0.5;
+  if (typeof scale !== "number" || !Number.isFinite(scale) || scale <= 0 || scale > 1) {
+    throw new OpError("bad_request", "capture.scale must be a number in (0,1]");
+  }
+  return scale;
+}
+
+function observeSummary(value: Record<string, unknown>): string {
+  const screen = value.screen as { width: number; height: number };
+  const nodes = Array.isArray(value.nodes) ? value.nodes.length : 0;
+  const matches = Array.isArray(value.matches) ? value.matches.length : undefined;
+  const total = typeof value.total === "number" ? value.total : nodes;
+  return (
+    `${value.pkg} ${value.activity} ${screen.width}x${screen.height} rotation=${value.rotation} ` +
+    `nodes=${nodes}/${total}${value.truncated === true ? " truncated" : ""}` +
+    `${matches === undefined ? "" : ` matches=${matches}`} hash=${value.hash}`
+  );
 }
 
 async function callTool(
@@ -846,22 +980,133 @@ async function callTool(
   signal?: AbortSignal,
 ): Promise<ToolOutcome> {
   switch (name) {
-    case "ax_analyze": {
+    case "ax_inspect": {
       const query = strArg(args, "query");
       if (query !== undefined && query.trim() === "") {
         throw new OpError("bad_request", "query must not be empty");
       }
-      const tree = await dumpTree(client, {
-        depth: boundedArg(args, "depth", MAX_DEPTH),
-        visibleOnly: false,
-      });
-      return outcome(analyzeTree(tree, { query }));
+      const includeInvisible = boolArg(args, "includeInvisible") === true;
+      const waitIdle = boolArg(args, "waitIdle") === true;
+      const max = boundedArg(args, "max", MAX_NODES) ?? DEFAULT_OBSERVE_MAX;
+      const tree = await dumpTree(client, { visibleOnly: !includeInvisible });
+      const screen = buildScreen(tree, { max });
+      let stable = true;
+      let hash = tree.hash;
+      if (waitIdle) {
+        const settled = await idle(client);
+        stable = settled.stable;
+        hash = settled.hash;
+      }
+      const value: Record<string, unknown> = {
+        pkg: tree.pkg,
+        activity: tree.activity,
+        screen: tree.screen,
+        rotation: tree.rotation,
+        hash,
+        stable,
+        nodes: screen.nodes.map(observeNode),
+        total: screen.total,
+        truncated: screen.truncated,
+      };
+      if (query !== undefined) {
+        const analysis = analyzeTree(tree, { query });
+        value.matches = analysis.matches.map((match) => ({
+          key: match.key,
+          sid: match.sid,
+          cls: match.cls,
+          label: match.label,
+          matchedBy: match.matchedBy,
+          actionHint: match.actionHint,
+          targetKey: match.targetKey,
+          recommended: match.recommended,
+        }));
+      }
+      const content: ContentItem[] = [];
+      const requestedScale = captureScaleArg(args.capture);
+      if (requestedScale !== undefined) {
+        const longEdge = Math.max(tree.screen.width, tree.screen.height);
+        const scale = longEdge > 0 ? Math.min(requestedScale, MAX_IMAGE_EDGE / longEdge) : requestedScale;
+        const shot = await screenshot(client, { scale, signal });
+        const meta = imageMeta(shot, tree.screen);
+        value.image = meta;
+        content.push({ type: "image", data: shot.png, mimeType: "image/png" });
+      }
+      content.push({ type: "text", text: observeSummary(value) });
+      return { value, content };
     }
-    case "ax_do": {
+    case "ax_act": {
+      const rawAction = strArg(args, "action");
+      const action = ACT_ACTIONS.find((candidate) => candidate === rawAction);
+      if (!action) throw new OpError("bad_request", `action must be one of ${ACT_ACTIONS.join(", ")}`);
+      const verify = verifyFromArgs(args);
+      const captureOnFail = boolArg(args, "captureOnFail") !== false;
+      let result: ActDetail;
+      try {
+        result = await performAct(client, action, args);
+      } catch (err) {
+        if (!(err instanceof OpError) || err.code === "bad_request") throw err;
+        const extra = captureOnFail ? await failureCapture(client) : {};
+        let observed: { pkg: string; hash: string } | undefined;
+        try {
+          const tree = await dumpTree(client);
+          observed = { pkg: tree.pkg, hash: tree.hash };
+        } catch {
+          // The action error is what matters; observed is best effort.
+        }
+        const value: Record<string, unknown> = {
+          ok: false,
+          action,
+          verified: false,
+          code: err.code,
+          error: err.message,
+          ...(observed === undefined ? {} : { observed }),
+          ...(extra.shotPath === undefined ? {} : { shotPath: extra.shotPath }),
+          ...(extra.image === undefined ? {} : { image: extra.image }),
+        };
+        return failureOutcome(value, extra.content ?? []);
+      }
+
+      if (verify !== undefined) {
+        const timeoutMs = verify.timeoutMs ?? timeoutArg(args, "timeoutMs") ?? 3000;
+        const check = await verifyRequested(client, verify, timeoutMs);
+        if (!check.verified) {
+          const extra = captureOnFail ? await failureCapture(client) : {};
+          const value: Record<string, unknown> = {
+            ok: false,
+            action,
+            verified: false,
+            error: "verification failed",
+            observed: check.observed,
+            ...result.detail,
+            ...(extra.shotPath === undefined ? {} : { shotPath: extra.shotPath }),
+            ...(extra.image === undefined ? {} : { image: extra.image }),
+          };
+          return failureOutcome(value, extra.content ?? []);
+        }
+        const value: Record<string, unknown> = {
+          ok: true,
+          action,
+          verified: true,
+          observed: check.observed,
+          ...result.detail,
+        };
+        return outcome(value);
+      }
+
+      const value: Record<string, unknown> = {
+        ok: true,
+        action,
+        verified: true,
+        ...(result.observed === undefined ? {} : { observed: result.observed }),
+        ...result.detail,
+      };
+      return outcome(value);
+    }
+    case "ax_auto": {
       const goal = strArg(args, "goal");
       const steps = args.steps;
       if (goal === undefined && steps === undefined) {
-        throw new OpError("bad_request", "ax_do needs goal or steps");
+        throw new OpError("bad_request", "ax_auto needs goal or steps");
       }
       if (goal !== undefined && steps !== undefined) {
         throw new OpError("bad_request", "use either goal or steps, not both");
@@ -870,6 +1115,8 @@ async function callTool(
         throw new OpError("bad_request", "goal must not be empty");
       }
       const dryRun = boolArg(args, "dryRun") === true;
+      const lock = boolArg(args, "lock") === true && !dryRun;
+      const captureOnFail = boolArg(args, "captureOnFail") !== false;
       const run = (): Promise<DoResult> => runDo(client, {
         ...(goal === undefined ? {} : { goal }),
         ...(steps === undefined ? {} : { steps }),
@@ -878,158 +1125,34 @@ async function callTool(
         maxActions: intArg(args, "maxActions"),
         timeoutMs: timeoutArg(args, "timeoutMs"),
         keep: boolArg(args, "keep") === true,
+        lock,
       });
       let result: DoResult;
       try {
-        result = boolArg(args, "lock") === true && !dryRun
-          ? await withLock(client, { signals: false }, run)
-          : await run();
+        result = lock ? await withLocked(client, run) : await run();
       } catch (err) {
         if (err instanceof UsageError) throw new OpError("bad_request", err.message);
         throw err;
       }
       if (!result.ok) {
-        const message = (result.errors ?? []).join("; ") || summarizeDo(result);
-        const code = result.exitCode === 4
-          ? "timeout"
-          : result.exitCode === 2
-            ? "bad_request"
-            : result.exitCode === 3
-              ? "unreachable"
-              : result.exitCode === 5
-                ? "assertion"
-                : "not_found";
-        throw new OpError(code, message);
+        const value: Record<string, unknown> = { ...doPublic(result) };
+        try {
+          const tree = await dumpTree(client);
+          value.observed = { pkg: tree.pkg, hash: tree.hash };
+        } catch {
+          // The failure itself is what matters; observed is best effort.
+        }
+        if (result.kept) value.flowPath = result.tempPath;
+        const extra = captureOnFail ? await failureCapture(client) : {};
+        if (extra.shotPath !== undefined) value.shotPath = extra.shotPath;
+        if (extra.image !== undefined) value.image = extra.image;
+        return failureOutcome(value, extra.content ?? []);
       }
-      const value = {
+      const value: Record<string, unknown> = {
         ...doPublic(result),
         ...(result.kept ? { flowPath: result.tempPath } : {}),
       };
       return { value, content: [{ type: "text", text: summarizeDo(result) }] };
-    }
-    case "ax_screen": {
-      const tree = await dumpTree(client);
-      return outcome(buildScreen(tree, { all: boolArg(args, "all"), max: boundedArg(args, "max", MAX_NODES) }));
-    }
-    case "ax_tree": {
-      const all = boolArg(args, "all") === true;
-      const tree = await dumpTree(client, { depth: boundedArg(args, "depth", MAX_DEPTH), visibleOnly: !all });
-      return outcome(
-        boolArg(args, "brief") === true ? buildScreen(tree, { all: true, max: MAX_NODES }).nodes : tree,
-      );
-    }
-    case "ax_find": {
-      const selector = selectorFromArgs(args);
-      if (selector.length === 0) throw new OpError("bad_request", "ax_find needs a selector field");
-      const tree = await dumpTree(client);
-      const entries = AxSelect.find(tree.root, selector, boolArg(args, "all") === true ? {} : { limit: 1 });
-      return outcome(
-        boolArg(args, "brief") === true
-          ? entries.map((entry) => toBriefNode(entry.node))
-          : entries.map((entry) => entry.node),
-      );
-    }
-    case "ax_click": {
-      const long = boolArg(args, "long") === true;
-      const key = strArg(args, "key");
-      const selector = selectorFromArgs(args);
-      let xy: [number, number] | null = null;
-      const rawXY = args.xy;
-      if (rawXY !== undefined) {
-        if (
-          !Array.isArray(rawXY) ||
-          rawXY.length !== 2 ||
-          typeof rawXY[0] !== "number" ||
-          !Number.isFinite(rawXY[0]) ||
-          typeof rawXY[1] !== "number" ||
-          !Number.isFinite(rawXY[1])
-        ) {
-          throw new OpError("bad_request", "xy must be [x,y]");
-        }
-        xy = [rawXY[0], rawXY[1]];
-      }
-      const modes = Number(key !== undefined) + Number(xy !== null) + Number(selector.length > 0);
-      if (modes > 1) throw new OpError("bad_request", "use only one of key, xy, or selector fields");
-      let result: ClickedResult;
-      if (xy !== null) {
-        result = await clickXY(client, xy[0], xy[1], { long });
-      } else if (key !== undefined) {
-        result = await clickKey(client, key, { long });
-      } else if (selector.length > 0) {
-        result = await clickSelector(client, selector, { long, timeoutMs: timeoutArg(args, "timeoutMs") });
-      } else {
-        throw new OpError("bad_request", "ax_click needs key, xy, or a selector field");
-      }
-      const clicked = result.clicked;
-      if (!clicked) throw new OpError("bad_response", "click op returned a malformed value");
-      return outcome({
-        ok: true,
-        action: "click",
-        key: clicked.key,
-        text: clicked.text,
-        bounds: clicked.bounds,
-        byCoord: clicked.byCoord,
-        ms: result.ms,
-      });
-    }
-    case "ax_type": {
-      const text = strArg(args, "text");
-      if (text === undefined) throw new OpError("bad_request", "text is required");
-      // `text` is the payload here, not a selector field: match by key/desc/id/cls only.
-      const selectorArgs: Record<string, unknown> = { ...args };
-      delete selectorArgs.text;
-      const selector = selectorFromArgs(selectorArgs);
-      const key = strArg(args, "key");
-      if (key !== undefined && selector.length > 0) {
-        throw new OpError("bad_request", "use either a selector or key");
-      }
-      const result = await typeText(client, {
-        selector: selector.length > 0 ? selector : undefined,
-        key,
-        text,
-        clear: boolArg(args, "clear") === true,
-      });
-      const payload: Record<string, unknown> = { ok: true, action: "type", text, ms: result.ms };
-      // TypedResult.key is string|null (focused paths may not report a key); keep the
-      // output schema's optional string honest by omitting it.
-      if (result.key !== null) payload.key = result.key;
-      return outcome(payload);
-    }
-    case "ax_swipe": {
-      const result = await swipe(
-        client,
-        numArg(args, "x1"),
-        numArg(args, "y1"),
-        numArg(args, "x2"),
-        numArg(args, "y2"),
-        boundedArg(args, "ms", MAX_TIMEOUT_MS) ?? 300,
-      );
-      return outcome({ ok: true, action: "swipe", ...result });
-    }
-    case "ax_key": {
-      const raw = strArg(args, "name");
-      const keyName = KEY_NAMES.find((candidate) => candidate === raw);
-      if (!keyName) throw new OpError("bad_request", `name must be one of ${KEY_NAMES.join(", ")}`);
-      const result = await pressKey(client, keyName);
-      return outcome({ ok: true, action: "key", name: result.name });
-    }
-    case "ax_launch": {
-      const app = strArg(args, "app");
-      if (app === undefined) throw new OpError("bad_request", "app is required");
-      const result = await launchApp(client, app, { timeoutMs: timeoutArg(args, "timeoutMs") });
-      return outcome({ ok: true, action: "launch", pkg: result.pkg, ms: result.ms });
-    }
-    case "ax_wait": {
-      const selector = selectorFromArgs(args);
-      if (selector.length === 0) throw new OpError("bad_request", "ax_wait needs a selector field");
-      const result = await waitForSelector(client, selector, {
-        gone: boolArg(args, "gone") === true,
-        timeoutMs: timeoutArg(args, "timeoutMs"),
-        intervalMs: timeoutArg(args, "intervalMs"),
-      });
-      const payload: Record<string, unknown> = { found: result.found, ms: result.ms };
-      if (result.node) payload.node = toBriefNode(result.node);
-      return outcome(payload);
     }
     case "ax_screenshot": {
       const rawScale = args.scale;
@@ -1040,190 +1163,140 @@ async function callTool(
         }
         scale = rawScale;
       }
-      const res = await client.call("screenshot", scale === undefined ? {} : { scale }, 15000, { signal });
-      checkResult(res);
-      const raw = res.value;
-      const png = raw && typeof raw === "object" ? (raw as Record<string, unknown>).png : undefined;
-      if (typeof png !== "string") throw new OpError("bad_response", "screenshot op returned no PNG");
-      if (png.length > 12 * 1024 * 1024) {
-        throw new OpError("bad_response", "screenshot PNG exceeds the 12 MB limit");
-      }
-      const bytes = Buffer.from(png, "base64");
-      if (
-        bytes.length < 8 ||
-        bytes[0] !== 0x89 ||
-        bytes[1] !== 0x50 ||
-        bytes[2] !== 0x4e ||
-        bytes[3] !== 0x47
-      ) {
-        throw new OpError("bad_response", "screenshot payload is not a PNG");
-      }
+      const shot = await screenshot(client, scale === undefined ? { signal } : { scale, signal });
+      const bytes = Buffer.from(shot.png, "base64");
       const path = strArg(args, "path");
       if (path !== undefined) writeFileSync(path, bytes);
-      const value: Record<string, unknown> = { bytes: bytes.length };
+      const width = shot.width ?? 0;
+      const height = shot.height ?? 0;
+      const value: Record<string, unknown> = {
+        width,
+        height,
+        scale: shot.scale,
+        bytes: bytes.length,
+      };
       if (path !== undefined) value.path = path;
       return {
         value,
         content: [
-          { type: "image", data: bytes.toString("base64"), mimeType: "image/png" },
+          { type: "image", data: shot.png, mimeType: "image/png" },
           { type: "text", text: JSON.stringify(value) },
         ],
       };
     }
-    case "ax_apps": {
-      const res = await client.call("apps", {}, 15000, { signal });
-      checkResult(res);
-      return outcome(appsFromValue(res.value));
+    case "ax_app": {
+      const op = strArg(args, "op");
+      if (op === "launch") {
+        const app = strArg(args, "app");
+        if (app === undefined) throw new OpError("bad_request", "app is required for op=launch");
+        const result = await launchApp(client, app, { timeoutMs: timeoutArg(args, "timeoutMs") });
+        return outcome({ op, ok: true, pkg: result.pkg, ms: result.ms });
+      }
+      if (op === "list") {
+        const res = await client.call("apps", {}, 15000, { signal });
+        checkResult(res);
+        return outcome({ op, items: appsFromValue(res.value) });
+      }
+      if (op === "current") {
+        const app = await currentApp(client);
+        return outcome({ op, pkg: app.pkg, activity: app.activity });
+      }
+      throw new OpError("bad_request", "op must be one of launch, list, current");
     }
-    case "ax_status": {
-      const health = await client.health();
-      return outcome({
-        ok: health.ok,
-        version: health.version,
-        overlay: typeof health.overlay === "boolean" ? health.overlay : null,
-        foreground: typeof health.foreground === "boolean" ? health.foreground : null,
-        uptimeMs: health.uptimeMs,
-        service: { connected: health.agent.connected, ready: health.agent.ready },
-        package: health.agent.pkg,
-        device: { sdk: health.agent.sdk, model: health.agent.model },
-      });
-    }
-    case "ax_off": {
-      try {
-        await disableBridge(client);
-      } catch (err) {
-        // Already unreachable means already off; a timeout proves nothing.
-        if (
-          !(err instanceof BridgeError) ||
-          err.code !== "unreachable" ||
-          /timed? ?out|timeout|abort/i.test(err.message)
-        ) {
-          throw err;
-        }
-      }
-      return outcome({ off: true });
-    }
-    case "ax_lock": {
-      const on = boolArg(args, "on");
-      if (on === undefined) throw new OpError("bad_request", "on is required");
-      const timeoutMs = boundedArg(args, "timeoutMs", 600_000);
-      if (timeoutMs !== undefined && timeoutMs < 1) {
-        throw new OpError("bad_request", "timeoutMs must be in 1..600000");
-      }
-      const state = await inputLock(client, {
-        on,
-        ...(strArg(args, "message") === undefined ? {} : { message: strArg(args, "message") }),
-        ...(timeoutMs === undefined ? {} : { timeoutMs }),
-      });
-      return outcome(state);
-    }
-    case "ax_idle": {
-      const timeoutMs = timeoutArg(args, "timeoutMs") ?? 2000;
-      const quietMs = boundedArg(args, "quietMs", MAX_TIMEOUT_MS) ?? 300;
-      // Direct call (ops.idle has no signal hook): cancellation aborts this request.
-      const res = await client.call("idle", { timeoutMs, quietMs }, timeoutMs + 2000, { signal });
-      checkResult(res);
-      const value = res.value;
-      if (!value || typeof value !== "object") throw new OpError("bad_response", "idle op returned no value");
-      const rec = value as Record<string, unknown>;
-      if (typeof rec.stable !== "boolean" || typeof rec.hash !== "string" || typeof rec.waitedMs !== "number") {
-        throw new OpError("bad_response", "idle op returned a malformed value");
-      }
-      return outcome({ stable: rec.stable, hash: rec.hash, waitedMs: rec.waitedMs });
-    }
-    case "ax_act": {
-      const rawAction = strArg(args, "action");
-      const action = ACT_ACTIONS.find((candidate) => candidate === rawAction);
-      if (!action) throw new OpError("bad_request", `action must be one of ${ACT_ACTIONS.join(", ")}`);
-      const key = strArg(args, "key");
-      const sid = strArg(args, "sid");
-      const selector = selectorFromArgs(args);
-      const modes =
-        Number(key !== undefined) + Number(sid !== undefined) + Number(selector.length > 0);
-      if (modes !== 1) {
-        throw new OpError("bad_request", "ax_act needs exactly one of key, sid, or a selector field");
-      }
-      let actArgs: ActArgs;
-      if (key !== undefined) {
-        actArgs = { key, action };
-      } else if (sid !== undefined) {
-        actArgs = { sid, action };
-      } else {
-        actArgs = { action };
-      }
-      const rawDirection = strArg(args, "direction");
-      if (rawDirection !== undefined) {
-        const direction = DIRECTIONS.find((candidate) => candidate === rawDirection);
-        if (!direction) {
-          throw new OpError("bad_request", `direction must be one of ${DIRECTIONS.join(", ")}`);
-        }
-        actArgs.direction = direction;
-      }
-      const checked = boolArg(args, "checked");
-      if (checked !== undefined) actArgs.checked = checked;
-      const verifyGone = strArg(args, "verifyGone");
-      const verifyText = strArg(args, "verifyText");
-      const verifyPkg = strArg(args, "verifyPkg");
-      const verifyTimeout = timeoutArg(args, "timeoutMs");
-      if (
-        verifyGone !== undefined ||
-        verifyText !== undefined ||
-        verifyPkg !== undefined ||
-        verifyTimeout !== undefined
-      ) {
-        const verify: ActVerify = {};
-        if (verifyGone !== undefined) verify.goneKey = verifyGone;
-        if (verifyText !== undefined) verify.appearText = verifyText;
-        if (verifyPkg !== undefined) verify.pkg = verifyPkg;
-        if (verifyTimeout !== undefined) verify.timeoutMs = verifyTimeout;
-        actArgs.verify = verify;
-      }
-      const idem = strArg(args, "idem");
-      if (idem !== undefined) actArgs.idempotencyKey = idem;
-      let result: ActResult;
-      if (selector.length > 0) {
-        // Mirror clickSelector: re-resolve and retry on a stale key within a bounded window.
-        const deadline = Date.now() + 5000;
-        for (;;) {
-          const tree = await dumpTree(client);
-          const entry = AxSelect.first(tree.root, selector);
-          if (!entry) {
-            if (Date.now() >= deadline) throw new OpError("not_found", "ax_act selector matched no node");
-            await sleep(120);
-            continue;
+    case "ax_service": {
+      const op = strArg(args, "op");
+      switch (op) {
+        case "lock":
+        case "unlock": {
+          const timeoutMs = boundedArg(args, "timeoutMs", MAX_TIMEOUT_MS);
+          if (timeoutMs !== undefined && timeoutMs < 1) {
+            throw new OpError("bad_request", "timeoutMs must be in 1..600000");
           }
-          const node = entry.node;
-          const expect: Expect = {
-            text: node.text,
-            id: node.id,
-            cls: node.cls,
-            bounds: node.bounds,
-          };
+          const message = strArg(args, "message");
+          if (message !== undefined && op !== "lock") {
+            throw new OpError("bad_request", "message only applies to op=lock");
+          }
+          const state: LockState = await inputLock(client, {
+            on: op === "lock",
+            ...(message === undefined ? {} : { message }),
+            ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          });
+          return outcome({ op, ...state });
+        }
+        case "disable": {
           try {
-            result = await act(client, { ...actArgs, key: node.key, expect });
-            break;
+            await disableBridge(client);
           } catch (err) {
             if (
-              err instanceof OpError &&
-              (err.code === "stale_key" || err.code === "not_found") &&
-              Date.now() < deadline
+              !(err instanceof BridgeError) ||
+              err.code !== "unreachable" ||
+              /timed? ?out|timeout|abort/i.test(err.message)
             ) {
-              await sleep(120);
-              continue;
+              throw err;
             }
-            throw err;
           }
+          return outcome({ op, off: true, disabled: true, ok: true });
         }
-      } else {
-        result = await act(client, actArgs);
+        case "status": {
+          const health = await client.health();
+          return outcome({
+            op,
+            ok: health.ok,
+            version: health.version,
+            uptimeMs: health.uptimeMs,
+            service: { connected: health.agent.connected, ready: health.agent.ready },
+            package: health.agent.pkg,
+            device: { sdk: health.agent.sdk, model: health.agent.model },
+          });
+        }
+        default:
+          throw new OpError("bad_request", "op must be one of status, lock, unlock, disable");
       }
-      return outcome({ ok: true, ...result });
     }
-    case "ax_windows": {
-      return outcome(await windows(client));
+    case "ax_flow": {
+      const file = strArg(args, "file");
+      if (file === undefined || file.trim() === "") {
+        throw new OpError("bad_request", "file is required");
+      }
+      const rawVars = args.vars;
+      const vars: Record<string, string> = {};
+      if (rawVars !== undefined) {
+        if (rawVars === null || typeof rawVars !== "object" || Array.isArray(rawVars)) {
+          throw new OpError("bad_request", "vars must be an object of strings");
+        }
+        for (const [key, value] of Object.entries(rawVars as Record<string, unknown>)) {
+          if (typeof value !== "string") throw new OpError("bad_request", `vars.${key} must be a string`);
+          vars[key] = value;
+        }
+      }
+      const exitCode = await runFlow(client, file, {
+        json: false,
+        vars,
+        // MCP stdout is protocol-only: flow `log` steps go to stderr.
+        log: (...parts: unknown[]) => {
+          process.stderr.write(parts.map((part) => String(part)).join(" ") + "\n");
+        },
+      });
+      return {
+        value: { ok: exitCode === 0, exitCode },
+        isError: exitCode !== 0,
+      };
     }
     default:
       throw new OpError("unknown_tool", `unknown tool ${JSON.stringify(name)}`);
+  }
+}
+
+async function withLocked<T>(client: BridgeClient, fn: () => Promise<T>): Promise<T> {
+  const state = await inputLock(client, { on: true });
+  try {
+    return await fn();
+  } finally {
+    try {
+      await inputLock(client, { on: false });
+    } catch {
+      process.stderr.write(`ax mcp: unlock failed (${state.overlay ?? "overlay"})\n`);
+    }
   }
 }
 
@@ -1288,7 +1361,7 @@ async function handleRequest(
         result.content ?? [{ type: "text", text: JSON.stringify(result.value) }];
       const response: Record<string, unknown> = {
         content,
-        isError: false,
+        isError: result.isError === true,
       };
       const structured = structuredOf(result.value);
       if (structured) response.structuredContent = structured;

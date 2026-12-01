@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
 // ax — Termux CLI for the axbridge accessibility bridge. Protocol: docs/PROTOCOL.md.
 // Human output goes to stderr; machine output (--json/--flat) goes to stdout.
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   assertFlags,
   flagValue,
@@ -77,17 +79,17 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
 
   ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
   ax init                                  create empty config
-  ax doctor                                check app server, token, service state
-  ax status                                /health summary
+  ax doctor [--json]                       check app server, token, service state
+  ax status [--json]                       /health summary
   ax off [--json]                          stop the bridge and disable the accessibility service
   ax lock [on|off] [--message S] [--timeout 60000] [--json]  block/report/unlock user input
   ax apps [--json]                         launchable packages
   ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
-  ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
+  ax tree [--json|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
   ax find [selector flags] [--all] [--brief] [--json]
   ax screen [--json] [--all] [--max N]     compact map of interactive nodes
   ax analyze [--query WORD] [--depth N] [--all] [--json]  whole-tree search and selector advice
-  ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--json]
+  ax do "<goal>" [--dry-run] [--lock [--lock-message S]] [--timeout 30000] [--max-scroll 5] [--max-actions 25] [--keep] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
   ax wait [selector flags] [--gone] [--timeout 10000] [--interval 250] [--json]
   ax click [selector flags | --key K | --xy X,Y] [--long] [--timeout 5000] [--json]
@@ -102,7 +104,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax gesture --path "x,y;x,y;..." [--ms 400] [--json]
   ax record [-o flow.json] [--duration 15000] [--json]  record input into a flow
   ax batch <json|-> [--json]              ordered device-side steps in one RTT
-  ax shot [-o file.png] [--json]
+  ax shot [-o file.png] [--scale 1] [--json]
   ax watch [--interval 400] [--json] [--count N]
   ax run <file.js> [-- args...]
   ax flow run <flow.json> [--lock] [--json] [--var k=v ...]
@@ -197,12 +199,22 @@ async function cmdInit(rest: string[]): Promise<number> {
 }
 
 async function cmdDoctor(rest: string[]): Promise<number> {
-  noExtra(splitArgv(rest));
-  return runDoctor(clientFromEnv(), loadConfig());
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("doctor takes no arguments");
+  const lines: string[] = [];
+  const code = await runDoctor(clientFromEnv(), loadConfig(), { line: (message) => lines.push(message) });
+  for (const line of lines) log(line);
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ ok: code === 0, exitCode: code, checks: lines }) + "\n");
+  }
+  return code;
 }
 
 async function cmdStatus(rest: string[]): Promise<number> {
-  noExtra(splitArgv(rest));
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("status takes no arguments");
   const health = await clientFromEnv().health();
   const agent = health.agent;
   log(`server   ${health.version}  uptime ${Math.floor(health.uptimeMs / 1000)}s`);
@@ -212,7 +224,22 @@ async function cmdStatus(rest: string[]): Promise<number> {
   const overlay = typeof health.overlay === "boolean" ? (health.overlay ? "granted" : "not granted") : "unknown";
   const foreground = typeof health.foreground === "boolean" ? (health.foreground ? "on" : "off") : "unknown";
   log(`overlay  ${overlay}  foreground ${foreground}`);
-  return agent.connected && agent.ready ? 0 : 3;
+  const code = agent.connected && agent.ready ? 0 : 3;
+  if (hasFlag(parsed.flags, "json")) {
+    out(
+      JSON.stringify({
+        ok: code === 0,
+        version: health.version,
+        uptimeMs: health.uptimeMs,
+        service: { connected: agent.connected, ready: agent.ready },
+        package: agent.pkg,
+        device: { sdk: agent.sdk, model: agent.model },
+        overlay: typeof health.overlay === "boolean" ? health.overlay : null,
+        foreground: typeof health.foreground === "boolean" ? health.foreground : null,
+      }) + "\n",
+    );
+  }
+  return code;
 }
 
 async function cmdOff(rest: string[]): Promise<number> {
@@ -423,7 +450,7 @@ async function cmdBatch(rest: string[]): Promise<number> {
 
 async function cmdTree(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "tree", "flat", "depth", "all", "brief", "interactive", "since"]);
+  assertFlags(parsed.flags, ["json", "flat", "depth", "all", "brief", "interactive", "since"]);
   if (parsed.positionals.length > 0) throw new UsageError("tree takes no positional arguments");
   const depth = intFlag(parsed.flags, "depth");
   const visibleOnly = !hasFlag(parsed.flags, "all");
@@ -1094,10 +1121,12 @@ async function cmdAct(rest: string[]): Promise<number> {
     verified = result.verified && sidGone;
   }
 
+  const asserted = verifyRequested && !verified;
   if (json) {
     out(
       JSON.stringify({
-        ok: true,
+        ok: !asserted,
+        ...(asserted ? { code: "assertion", error: "verification failed" } : {}),
         action: result.acted.action,
         key: result.acted.key,
         sid: result.acted.sid,
@@ -1112,19 +1141,37 @@ async function cmdAct(rest: string[]): Promise<number> {
   } else {
     log(`acted ${result.acted.action} ${result.acted.key || result.acted.sid} ${JSON.stringify(result.acted.text)} verified=${verified}`);
   }
-  return 0;
+  return asserted ? 5 : 0;
 }
 
 async function cmdShot(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["o", "output", "json"]);
+  assertFlags(parsed.flags, ["o", "output", "scale", "json"]);
   if (parsed.positionals.length > 0) throw new UsageError("shot takes no positional arguments");
+  const scaleRaw = flagValue(parsed.flags, "scale");
+  let scale: number | undefined;
+  if (scaleRaw !== undefined) {
+    scale = Number(scaleRaw);
+    if (!Number.isFinite(scale) || scale <= 0 || scale > 1) {
+      throw new UsageError("--scale must be a number in (0,1]");
+    }
+  }
   const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o") ?? `axshot-${Date.now()}.png`;
-  const png = await screenshot(clientFromEnv());
-  const bytes = Buffer.from(png.png, "base64");
+  const shot = await screenshot(clientFromEnv(), scale === undefined ? {} : { scale });
+  const bytes = Buffer.from(shot.png, "base64");
   writeFileSync(file, bytes);
   if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify({ ok: true, action: "screenshot", path: file, bytes: bytes.length }) + "\n");
+    out(
+      JSON.stringify({
+        ok: true,
+        action: "screenshot",
+        path: file,
+        bytes: bytes.length,
+        width: shot.width,
+        height: shot.height,
+        scale: shot.scale,
+      }) + "\n",
+    );
   } else {
     out(file + "\n");
   }
@@ -1345,7 +1392,17 @@ async function cmdAnalyze(rest: string[]): Promise<number> {
 
 async function cmdDo(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest, { ...VALUE_FLAGS, "lock-message": true });
-  assertFlags(parsed.flags, ["dry-run", "json", "keep", "timeout", "max-scroll", "max-actions", "lock", "lock-message"]);
+  assertFlags(parsed.flags, [
+    "dry-run",
+    "json",
+    "keep",
+    "timeout",
+    "max-scroll",
+    "max-actions",
+    "lock",
+    "lock-message",
+    "shot-on-fail",
+  ]);
   const goal = parsed.positionals.join(" ").trim();
   if (goal === "") throw new UsageError('do needs a goal, e.g. ax do "open Settings; click Wi-Fi"');
   const timeoutMs = intFlag(parsed.flags, "timeout", 30000) ?? 30000;
@@ -1367,10 +1424,15 @@ async function cmdDo(rest: string[]): Promise<number> {
     maxScroll,
     maxActions,
     keep: hasFlag(parsed.flags, "keep"),
+    lock: lock && !dryRun,
   });
   const result = lock && !dryRun
     ? await withLock(client, { ...lockNotes(), ...(lockMessage === undefined ? {} : { message: lockMessage }), signals: true }, run)
     : await run();
+  let shotPath: string | undefined;
+  if (result.exitCode !== 0 && hasFlag(parsed.flags, "shot-on-fail")) {
+    shotPath = await captureFailureShot(client);
+  }
   if (hasFlag(parsed.flags, "json")) {
     out(
       JSON.stringify({
@@ -1378,13 +1440,28 @@ async function cmdDo(rest: string[]): Promise<number> {
         exitCode: result.exitCode,
         flow: result.flow,
         ...(result.kept ? { flowPath: result.tempPath } : {}),
+        ...(shotPath === undefined ? {} : { shotPath }),
       }) + "\n",
     );
   } else {
     log(summarizeDo(result));
-    log(`do: flow ${result.tempPath} (${result.kept ? "kept" : "removed"})`);
+    if (result.kept) log(`do: flow ${result.tempPath} (kept)`);
+    if (shotPath !== undefined) log(`do: failure screenshot ${shotPath}`);
   }
   return result.exitCode;
+}
+
+/** Best-effort failure capture; a screenshot error never masks the real failure. */
+async function captureFailureShot(client: BridgeClient): Promise<string | undefined> {
+  try {
+    const dir = mkdtempSync(join(tmpdir(), "axui-do-"));
+    const path = join(dir, "shot.png");
+    const shot = await screenshot(client);
+    writeFileSync(path, Buffer.from(shot.png, "base64"));
+    return path;
+  } catch {
+    return undefined;
+  }
 }
 
 async function cmdShell(rest: string[]): Promise<number> {

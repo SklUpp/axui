@@ -156,6 +156,25 @@ describe("ax do", () => {
     expect(notFound.stdout).toContain("not found");
   });
 
+  test("--shot-on-fail writes a temp PNG only when the run fails", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const failed = await runCli(
+      ["do", "click definitely-absent", "--max-scroll", "0", "--shot-on-fail", "--json"],
+      env,
+    );
+    expect(failed.code).toBe(1);
+    const doc = obj(JSON.parse(failed.stdout));
+    const shotPath = String(doc.shotPath ?? "");
+    expect(shotPath).not.toBe("");
+    expect(existsSync(shotPath)).toBe(true);
+    rmSync(dirname(shotPath), { recursive: true, force: true });
+
+    const ok = await runCli(["do", "open com.example.app", "--shot-on-fail", "--json"], env);
+    expect(ok.code).toBe(0);
+    expect(obj(JSON.parse(ok.stdout)).shotPath).toBeUndefined();
+  });
+
   test("wait polls for the timeout without scrolling", async () => {
     const fake = await bridge();
     const started = Date.now();

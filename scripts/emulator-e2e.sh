@@ -217,11 +217,14 @@ ok "schema"
 echo "== mcp tools/call"
 cat >"$WORK/mcp-in.jsonl" <<'EOF'
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}
-{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ax_screen","arguments":{}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ax_inspect","arguments":{}}}
 EOF
 ax mcp <"$WORK/mcp-in.jsonl" >"$WORK/mcp.jsonl" 2>"$WORK/mcp.err" || fail "mcp exited non-zero"
-MCP_PKG=$(sed -n '2p' "$WORK/mcp.jsonl" | jq -r '.result.content[0].text | fromjson | .pkg')
-[ "$MCP_PKG" = "$PKG" ] || fail "mcp ax_screen pkg=$MCP_PKG ($(cat "$WORK/mcp.err"))"
+MCP_TOOLS=$(sed -n '2p' "$WORK/mcp.jsonl" | jq -r '.result.tools | length')
+[ "$MCP_TOOLS" = "7" ] || fail "mcp tools/list count=$MCP_TOOLS ($(cat "$WORK/mcp.err"))"
+MCP_PKG=$(sed -n '3p' "$WORK/mcp.jsonl" | jq -r '.result.structuredContent.pkg')
+[ "$MCP_PKG" = "$PKG" ] || fail "mcp ax_inspect pkg=$MCP_PKG ($(cat "$WORK/mcp.err"))"
 ok "mcp"
 
 echo "== run script"

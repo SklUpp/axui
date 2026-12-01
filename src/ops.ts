@@ -493,15 +493,57 @@ export async function launchApp(
   return { pkg, ms };
 }
 
-export async function screenshot(client: BridgeClient): Promise<{ png: string }> {
-  const res = await client.call("screenshot");
+export interface ScreenshotOptions {
+  scale?: number;
+  signal?: AbortSignal;
+}
+
+export interface ScreenshotInfo {
+  png: string;
+  width?: number;
+  height?: number;
+  scale: number;
+}
+
+export async function screenshot(
+  client: BridgeClient,
+  opts: ScreenshotOptions = {},
+): Promise<ScreenshotInfo> {
+  const res = await client.call(
+    "screenshot",
+    opts.scale === undefined ? {} : { scale: opts.scale },
+    15000,
+    opts.signal === undefined ? undefined : { signal: opts.signal },
+  );
   checkResult(res);
   if (!res.value || typeof res.value !== "object") {
     throw new OpError("bad_response", "screenshot op returned no value");
   }
-  const png = (res.value as Record<string, unknown>).png;
+  const value = res.value as Record<string, unknown>;
+  const png = value.png;
   if (typeof png !== "string" || png === "") throw new OpError("bad_response", "screenshot op returned no png");
-  return { png };
+  // Keep the 12 MB base64 cap and the PNG magic check in one place: both the
+  // CLI and the MCP server consume screenshots through this function.
+  if (png.length > 12 * 1024 * 1024) {
+    throw new OpError("bad_response", "screenshot PNG exceeds the 12 MB limit");
+  }
+  const bytes = Buffer.from(png, "base64");
+  if (
+    bytes.length < 8 ||
+    bytes[0] !== 0x89 ||
+    bytes[1] !== 0x50 ||
+    bytes[2] !== 0x4e ||
+    bytes[3] !== 0x47
+  ) {
+    throw new OpError("bad_response", "screenshot payload is not a PNG");
+  }
+  const info: ScreenshotInfo = {
+    png,
+    scale: typeof value.scale === "number" ? value.scale : opts.scale ?? 1,
+  };
+  if (typeof value.width === "number") info.width = value.width;
+  if (typeof value.height === "number") info.height = value.height;
+  return info;
 }
 
 // --- protocol v3: idle, act, windows --------------------------------------

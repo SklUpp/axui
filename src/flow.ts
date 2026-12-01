@@ -30,6 +30,8 @@ import type {
 export interface FlowOptions {
   json?: boolean;
   vars?: Record<string, string>;
+  /** Where flow `log` steps write; the CLI/MCP may route this away from stdout. */
+  log?: (...args: unknown[]) => void;
 }
 
 const STEP_KEYS = [
@@ -684,7 +686,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     return 2;
   }
 
-  const api = createApi(client);
+  const api = createApi(client, opts.log === undefined ? {} : { log: opts.log });
   const guards = flow.guards && flow.guards.length > 0 ? new GuardRunner(client, flow.guards) : null;
   let exitCode = 0;
 

@@ -103,7 +103,7 @@ Graph-level queries:
    choice is reported with alternatives.
 3. **Plan** — if the target is not on the current screen, ask the graph for a path; otherwise
    build a single action with an expected structural delta (`appear: gid`, `screen: id`).
-4. **Act** — `ax_act`/`ax_do` executes the action and verifies the delta; on failure the
+4. **Act** — `ax_act`/`ax_auto` executes the action and verifies the delta; on failure the
    graph is updated with an `attempt` and the agent gets the observed screen + screenshot.
 5. **Learn** — verified transitions add edges; repeated failures lower edge confidence;
    app-version change invalidates edges.
@@ -130,8 +130,8 @@ dependency.
 
 ## Integration points
 
-- `ax observe` (MCP `ax_observe`) returns `screenId`, `fingerprint`, `gid` per node, roles and
-  optional image; `ax_analyze` remains for ad-hoc text search.
+- `ax observe` (MCP `ax_inspect`) returns `screenId`, `fingerprint`, `gid` per node, roles and
+  optional image; `ax_inspect` with a `query` remains for ad-hoc text search.
 - `ax do`/`flow` accept structural selectors and record verified edges when the graph is
   enabled (`--graph` or `AX_GRAPH=1`); default off keeps current behavior.
 - `ax graph` is CLI-only in the first iteration; MCP exposes read-only `ax_graph_path` later.
@@ -152,7 +152,7 @@ dependency.
 2. **M2** — graph store (load/save/prune), edge recording from verified `do`/`act`, `ax graph
    screens|show|find`.
 3. **M3** — `ax graph path`, `--graph` recording in `do`/`flow`, invalidation on version change.
-4. **M4** — bounded `ax graph build`, MCP `ax_observe` + `ax_graph_path`, docs and bench task
+4. **M4** — bounded `ax graph build`, MCP `ax_inspect` + `ax_graph_path`, docs and bench task
    ("navigate to Wi-Fi settings via graph path" vs text search) to quantify RTT.
 
 ## Non-goals

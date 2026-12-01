@@ -35,7 +35,7 @@ service (or force-stopping the app) closes the port.
 
 There are three equivalent off switches:
 
-1. `ax off` from Termux (or the `ax_off` MCP tool) — the remote switch. It answers
+1. `ax off` from Termux (or the `ax_service {op:"disable"}` MCP tool) — the remote switch. It answers
    immediately, then closes the port and disables the service. It exits 0 once
    `/health` stops answering (already off is also 0), 1 if still reachable after 3 s,
    and 3 if the token is rejected.

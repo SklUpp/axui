@@ -531,6 +531,46 @@ describe("ax CLI", () => {
     expect(result.stderr).toContain("ax pair");
   });
 
+  test("shot --scale reports bridge geometry in one JSON document", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const target = join(String(env.AX_CONFIG_DIR), "scaled.png");
+    const result = await runCli(["shot", "-o", target, "--scale", "0.5", "--json"], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.action).toBe("screenshot");
+    expect(doc.path).toBe(target);
+    expect(doc.scale).toBe(0.5);
+    expect(typeof doc.width).toBe("number");
+    expect(typeof doc.height).toBe("number");
+    expect(doc.bytes).toBe(readFileSync(target).length);
+
+    const bad = await runCli(["shot", "--scale", "1.5"], env);
+    expect(bad.code).toBe(2);
+  });
+
+  test("status and doctor emit one JSON document with human notes on stderr", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const status = await runCli(["status", "--json"], env);
+    expect(status.code).toBe(0);
+    expect(status.stderr).toContain("service");
+    const statusDoc = obj(JSON.parse(status.stdout));
+    expect(statusDoc.ok).toBe(true);
+    expect(obj(statusDoc.service).ready).toBe(true);
+    expect(statusDoc.package).toBe(PKG);
+
+    const doctor = await runCli(["doctor", "--json"], env);
+    expect(doctor.code).toBe(0);
+    expect(doctor.stderr).toContain("doctor: all checks passed");
+    const doctorDoc = obj(JSON.parse(doctor.stdout));
+    expect(doctorDoc.ok).toBe(true);
+    expect(doctorDoc.exitCode).toBe(0);
+    expect(list(doctorDoc.checks).length).toBeGreaterThan(0);
+  });
+
   test("off shuts the bridge down and emits one JSON document", async () => {
     const fake = await bridge();
     const env = envFor(fake);

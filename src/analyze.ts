@@ -2,7 +2,7 @@
 // `ax analyze` reports every node that matches a word (and descendants of a
 // matching container) with selector candidates checked by the real matcher.
 // `ax do` consumes the same resolver for deterministic execution.
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BridgeClient } from "./client.ts";
@@ -414,7 +414,7 @@ export async function analyzeScreen(
   opts: AnalyzeOptions = {},
 ): Promise<{ tree: TreeInfo; result: AnalyzeResult }> {
   const tree = await dumpTree(client, {
-    visibleOnly: false,
+    visibleOnly: opts.all !== true,
     ...(opts.depth === undefined ? {} : { depth: opts.depth }),
   });
   return { tree, result: analyzeTree(tree, opts) };
@@ -431,11 +431,6 @@ export function writeTempFlow(flow: Flow): TempFlow {
   const path = join(dir, "flow.json");
   writeFileSync(path, JSON.stringify(flow, null, 2) + "\n");
   return { path, dir };
-}
-
-/** Removes a temp flow directory created by writeTempFlow. */
-export function removeTempFlow(temp: TempFlow): void {
-  rmSync(temp.dir, { recursive: true, force: true });
 }
 
 function flagsText(flags: NodeFlags): string {

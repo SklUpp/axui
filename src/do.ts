@@ -21,7 +21,6 @@ import {
 import { AxSelect } from "./select.ts";
 import {
   analyzeTree,
-  removeTempFlow,
   resolveTarget,
   writeTempFlow,
   type MatchInfo,
@@ -47,6 +46,7 @@ export interface DoOptions {
   maxScroll?: number;
   maxActions?: number;
   keep?: boolean;
+  lock?: boolean;
 }
 
 export interface DoStepResult {
@@ -577,9 +577,8 @@ function makeResult(
     name: `do ${opts.goal}`.trim(),
     steps: opts.flowSteps.length > 0 ? opts.flowSteps : [{ log: "no steps executed" }],
   };
-  const temp = writeTempFlow(flow);
   const keep = options.keep === true;
-  if (!keep) removeTempFlow(temp);
+  const tempPath = keep ? writeTempFlow(flow).path : "";
   return {
     ok: exitCode === 0,
     exitCode,
@@ -587,7 +586,7 @@ function makeResult(
     warnings: opts.warnings,
     ...(opts.errors.length > 0 ? { errors: opts.errors } : {}),
     flow,
-    tempPath: temp.path,
+    tempPath,
     kept: keep,
   };
 }
@@ -734,13 +733,15 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       return makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
     }
 
-    // One status read drives scroll strategy and fail-fast swipe errors; an
-    // older bridge without the lock op is treated as unlocked.
+    // A lock read is only needed when the caller asked to run locked; an
+    // explicit locked device still surfaces through gesture/coordinate errors.
     let locked = false;
-    try {
-      locked = (await inputLock(client)).locked;
-    } catch {
-      locked = false;
+    if (options.lock === true) {
+      try {
+        locked = (await inputLock(client)).locked;
+      } catch {
+        locked = false;
+      }
     }
 
     for (const [index, segment] of segments.entries()) {

@@ -154,10 +154,13 @@ describe("ax analyze", () => {
     expect(obj(textCandidate).unique).toBe(true);
   });
 
-  test("includes invisible nodes in the full-tree search", async () => {
+  test("includes invisible nodes only with --all", async () => {
     const fake = await bridge();
     fake.state.screen = "row";
-    const result = await runCli(["analyze", "--query", "Invisible", "--json"], envFor(fake));
+    const visible = await runCli(["analyze", "--query", "Invisible", "--json"], envFor(fake));
+    expect(visible.code).toBe(0);
+    expect(list(jsonDoc(visible.stdout).matches)).toHaveLength(0);
+    const result = await runCli(["analyze", "--query", "Invisible", "--all", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     const doc = jsonDoc(result.stdout);
     expect(list(doc.matches).map(obj).some((match) => match.text === "Invisible note")).toBe(true);

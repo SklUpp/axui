@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
@@ -156,7 +156,7 @@ function validateAgainst(
 }
 
 describe("ax mcp server", () => {
-  test("handshake, tools, structured results, images, cancellation, and errors", async () => {
+  test("handshake, the 7 unified tools, and each tool's structured result", async () => {
     const fake = await bridge();
     const proc = Bun.spawn([process.execPath, CLI, "mcp"], {
       env: envFor(fake),
@@ -208,11 +208,19 @@ describe("ax mcp server", () => {
       }
       return result;
     };
-    const callTool = async (id: number, name: string, args: Record<string, unknown>): Promise<unknown> => {
-      const result = await callToolResult(id, name, args);
-      const first = obj(list(result.content)[0]);
-      if (typeof first.text !== "string") throw new Error("tool content is not text");
-      return JSON.parse(first.text) as unknown;
+    const failureResult = async (
+      id: number,
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const response = await request(id, "tools/call", { name, arguments: args });
+      const result = obj(response.result);
+      expect(result.isError).toBe(true);
+      const structured = obj(result.structuredContent);
+      expect(structured.ok).toBe(false);
+      const schema = schemas.get(name);
+      if (schema) expect(validateAgainst(structured, schema, schema)).toBeNull();
+      return result;
     };
     const toolError = async (
       id: number,
@@ -238,8 +246,12 @@ describe("ax mcp server", () => {
     const initResult = obj(init.result);
     expect(initResult.protocolVersion).toBe("2025-06-18");
     expect(initResult.capabilities).toEqual({ tools: { listChanged: false } });
-    expect(typeof initResult.instructions).toBe("string");
-    expect((initResult.instructions as string).length).toBeGreaterThan(0);
+    const instructions = String(initResult.instructions);
+    expect(instructions).toContain("ax_inspect");
+    expect(instructions).toContain("ax_auto");
+    expect(instructions).toContain("ax_act");
+    expect(instructions).toContain("ax_screenshot");
+    expect(instructions).toContain("ax_service");
     const serverInfo = obj(initResult.serverInfo);
     expect(serverInfo.name).toBe("axui");
     expect(serverInfo.version).toBe("0.1.0");
@@ -252,25 +264,11 @@ describe("ax mcp server", () => {
     const tools = await request(3, "tools/list");
     const toolDefs = list(obj(tools.result).tools).map(obj);
     const names = toolDefs.map((tool) => String(tool.name));
-    expect(names).toHaveLength(19);
-    for (const name of [
-      "ax_screen",
-      "ax_analyze",
-      "ax_do",
-      "ax_tree",
-      "ax_find",
-      "ax_click",
-      "ax_type",
-      "ax_wait",
-      "ax_screenshot",
-      "ax_idle",
-      "ax_act",
-      "ax_windows",
-      "ax_off",
-      "ax_lock",
-    ]) {
-      expect(names).toContain(name);
-    }
+    expect(names).toHaveLength(7);
+    expect(new Set(names).size).toBe(7);
+    expect([...names].sort()).toEqual(
+      ["ax_act", "ax_app", "ax_auto", "ax_flow", "ax_inspect", "ax_screenshot", "ax_service"],
+    );
     for (const tool of toolDefs) {
       expect(typeof tool.title).toBe("string");
       expect((tool.title as string).length).toBeGreaterThan(0);
@@ -280,321 +278,329 @@ describe("ax mcp server", () => {
       expect(typeof ann.idempotentHint).toBe("boolean");
       expect(typeof ann.openWorldHint).toBe("boolean");
       expect(obj(tool.outputSchema).type).toBe("object");
+      schemas.set(String(tool.name), obj(tool.outputSchema));
     }
     const byName = new Map(toolDefs.map((tool) => [String(tool.name), tool]));
-    for (const tool of toolDefs) schemas.set(String(tool.name), obj(tool.outputSchema));
-    expect(obj(byName.get("ax_screen")?.annotations).readOnlyHint).toBe(true);
+    expect(obj(byName.get("ax_inspect")?.annotations).readOnlyHint).toBe(true);
+    expect(obj(byName.get("ax_screenshot")?.annotations).readOnlyHint).toBe(true);
+    expect(obj(byName.get("ax_screenshot")?.annotations).destructiveHint).toBe(false);
     expect(obj(byName.get("ax_act")?.annotations).destructiveHint).toBe(true);
     expect(obj(byName.get("ax_act")?.annotations).idempotentHint).toBe(false);
-    expect(obj(byName.get("ax_launch")?.annotations).destructiveHint).toBe(false);
-    expect(obj(byName.get("ax_launch")?.annotations).idempotentHint).toBe(false);
-    expect(obj(byName.get("ax_screenshot")?.annotations).readOnlyHint).toBe(false);
-    expect(obj(byName.get("ax_screenshot")?.annotations).destructiveHint).toBe(true);
-    expect(obj(byName.get("ax_off")?.annotations)).toMatchObject({
+    expect(obj(byName.get("ax_auto")?.annotations).destructiveHint).toBe(true);
+    expect(obj(byName.get("ax_app")?.annotations).readOnlyHint).toBe(false);
+    expect(obj(byName.get("ax_service")?.annotations)).toMatchObject({
       readOnlyHint: false,
       destructiveHint: true,
       idempotentHint: true,
       openWorldHint: false,
     });
-    expect(obj(byName.get("ax_lock")?.annotations)).toMatchObject({
-      readOnlyHint: false,
-      destructiveHint: true,
-      idempotentHint: true,
-      openWorldHint: false,
-    });
-    for (const name of ["ax_status", "ax_windows", "ax_idle"]) {
-      expect(obj(byName.get(name)?.annotations).openWorldHint).toBe(false);
-    }
-    expect(obj(byName.get("ax_screen")?.annotations).openWorldHint).toBe(true);
 
-    const screenResult = await callToolResult(4, "ax_screen", {});
-    const screen = obj(JSON.parse(String(obj(list(screenResult.content)[0]).text)));
-    expect(screen.pkg).toBe(PKG);
-    expect(obj(screenResult.structuredContent)).toEqual(screen);
-    const nodes = list(screen.nodes).map(obj);
+    // --- observe -----------------------------------------------------------
+    const observed = obj((await callToolResult(4, "ax_inspect", {})).structuredContent);
+    expect(observed.pkg).toBe(PKG);
+    expect(observed.stable).toBe(true);
+    expect(typeof observed.hash).toBe("string");
+    const nodes = list(observed.nodes).map(obj);
     expect(nodes.length).toBeGreaterThan(0);
-    expect(nodes.some((node) => node.key === "0.3" && node.label === "Login")).toBe(true);
+    const login = nodes.find((node) => node.key === "0.3");
+    expect(login?.label).toBe("Login");
+    expect(login?.role).toBe("button");
+    expect(String(login?.sid)).toHaveLength(12);
+    expect(list(login?.flags)).toContain("clickable");
+    expect(observed.total).toBeGreaterThanOrEqual(nodes.length);
+    expect(observed.truncated).toBe(false);
 
-    const analyzeResult = await callToolResult(60, "ax_analyze", { query: "Login" });
-    const analysis = obj(analyzeResult.structuredContent);
-    expect(analysis.mode).toBe("analyze");
-    expect(list(analysis.matches).length).toBeGreaterThan(0);
-    expect(obj(list(analysis.matches)[0]).recommendedKind).toBe("text");
+    const queried = obj((await callToolResult(5, "ax_inspect", { query: "Login" })).structuredContent);
+    const matches = list(queried.matches).map(obj);
+    expect(matches.length).toBeGreaterThan(0);
+    expect(matches[0]?.actionHint).toBeDefined();
+    expect(Array.isArray(matches[0]?.recommended) || matches[0]?.recommended === null).toBe(true);
 
-    const dryOut = await callToolResult(61, "ax_do", {
-      steps: [
-        { action: "open", app: PKG },
-        { action: "click", target: "Login" },
-      ],
-      dryRun: true,
+    const capped = obj((await callToolResult(6, "ax_inspect", { max: 1 })).structuredContent);
+    expect(list(capped.nodes)).toHaveLength(1);
+    expect(capped.truncated).toBe(true);
+
+    const captured = await callToolResult(7, "ax_inspect", { capture: true });
+    const capturedDoc = obj(captured.structuredContent);
+    const imageContent = obj(list(captured.content)[0]);
+    expect(imageContent.type).toBe("image");
+    expect(String(imageContent.data)).toStartWith("iVBORw0KGgo");
+    const image = obj(capturedDoc.image);
+    expect(typeof image.bytes).toBe("number");
+    expect(typeof image.scale).toBe("number");
+
+    const settled = obj(
+      (await callToolResult(8, "ax_inspect", { waitIdle: true })).structuredContent,
+    );
+    expect(settled.stable).toBe(true);
+
+    // --- act ---------------------------------------------------------------
+    const clicked = obj((await callToolResult(9, "ax_act", { action: "click", key: "0.3" })).structuredContent);
+    expect(clicked.ok).toBe(true);
+    expect(clicked.verified).toBe(true);
+    expect(clicked.key).toBe("0.3");
+    expect(obj(clicked.observed).pkg).toBe(PKG);
+
+    const failedVerify = await failureResult(10, "ax_act", {
+      action: "click",
+      key: "0.3",
+      verify: { appearText: "definitely-absent", timeoutMs: 200 },
     });
-    const dry = obj(dryOut.structuredContent);
+    const failedDoc = obj(failedVerify.structuredContent);
+    expect(failedDoc.verified).toBe(false);
+    expect(obj(failedDoc.observed).pkg).toBe(PKG);
+    const shotPath = String(failedDoc.shotPath ?? "");
+    expect(shotPath).not.toBe("");
+    expect(existsSync(shotPath)).toBe(true);
+    expect(obj(list(failedVerify.content)[0]).type).toBe("image");
+    rmSync(dirname(shotPath), { recursive: true, force: true });
+
+    const noCapture = await failureResult(11, "ax_act", {
+      action: "click",
+      key: "0.3",
+      verify: { appearText: "definitely-absent", timeoutMs: 100 },
+      captureOnFail: false,
+    });
+    expect(obj(noCapture.structuredContent).shotPath).toBeUndefined();
+    expect(list(noCapture.content)).toHaveLength(1);
+
+    const typed = obj(
+      (await callToolResult(12, "ax_act", {
+        action: "type",
+        target: { id: "username" },
+        text: "bob",
+      })).structuredContent,
+    );
+    expect(typed.ok).toBe(true);
+    expect(typed.text).toBe("bob");
+    expect(fake.state.fields.username).toBe("bob");
+
+    const verifiedClick = obj(
+      (await callToolResult(13, "ax_act", {
+        action: "click",
+        target: { text: "Login" },
+        verify: { appearText: "Welcome, bob", pkg: PKG },
+      })).structuredContent,
+    );
+    expect(verifiedClick.verified).toBe(true);
+    expect(fake.state.screen).toBe("welcome");
+
+    const swiped = obj(
+      (await callToolResult(14, "ax_act", { action: "swipe", direction: "up" })).structuredContent,
+    );
+    expect(swiped.ok).toBe(true);
+    expect(swiped.direction).toBe("up");
+
+    const keyed = obj(
+      (await callToolResult(15, "ax_act", { action: "key", key: "home" })).structuredContent,
+    );
+    expect(keyed.key).toBe("home");
+
+    await callToolResult(16, "ax_app", { op: "launch", app: PKG });
+    const waited = obj(
+      (await callToolResult(17, "ax_act", {
+        action: "wait",
+        target: { text: "Login" },
+        timeoutMs: 2000,
+      })).structuredContent,
+    );
+    expect(waited.ok).toBe(true);
+    expect(waited.found).toBe(true);
+
+    const actBadAction = await toolError(18, "ax_act", { action: "explode", key: "0.3" });
+    expect(actBadAction.code).toBe("bad_request");
+    const actMissing = await toolError(19, "ax_act", { action: "click" });
+    expect(actMissing.code).toBe("bad_request");
+    const actMixed = await toolError(20, "ax_act", {
+      action: "click",
+      key: "0.3",
+      target: { text: "Login" },
+    });
+    expect(actMixed.code).toBe("bad_request");
+
+    // --- do ----------------------------------------------------------------
+    const dry = obj(
+      (await callToolResult(21, "ax_auto", {
+        steps: [
+          { action: "open", app: PKG },
+          { action: "click", target: "Login" },
+        ],
+        dryRun: true,
+      })).structuredContent,
+    );
     expect(dry.ok).toBe(true);
     expect(list(dry.steps)).toHaveLength(2);
-    expect(typeof obj(list(dryOut.content)[0]).text).toBe("string");
-    expect(obj(list(dryOut.content)[0]).text).not.toStartWith("{");
 
-    const ranOut = await callToolResult(62, "ax_do", {
-      steps: [
-        { action: "open", app: PKG },
-        { action: "type", target: "username", text: "bob" },
-        { action: "click", target: "Login" },
-      ],
-      timeoutMs: 30000,
-    });
-    const ran = obj(ranOut.structuredContent);
-    expect(ran.ok).toBe(true);
-    expect(list(ran.steps)).toHaveLength(3);
-    for (const step of list(ran.steps).map(obj)) expect(step.verified).toBe(true);
-    await callToolResult(66, "ax_launch", { app: PKG });
     fake.state.fields = { username: "", password: "" };
+    const ran = obj(
+      (await callToolResult(22, "ax_auto", {
+        steps: [
+          { action: "open", app: PKG },
+          { action: "type", target: "username", text: "ann" },
+          { action: "click", target: "Login" },
+        ],
+        timeoutMs: 30000,
+      })).structuredContent,
+    );
+    expect(ran.ok).toBe(true);
+    for (const step of list(ran.steps).map(obj)) expect(step.verified).toBe(true);
 
-    const planBad = await toolError(63, "ax_do", { steps: [{ action: "explode" }] });
-    expect(planBad.code).toBe("bad_request");
-    const focusedDry = await callToolResult(67, "ax_do", { steps: [{ action: "type", text: "hello" }], dryRun: true });
-    expect(obj(focusedDry.structuredContent).ok).toBe(true);
-    const kept = await callToolResult(68, "ax_do", {
-      steps: [{ action: "open", app: PKG }],
-      dryRun: true,
-      keep: true,
-    });
-    const keptPath = String(obj(kept.structuredContent).flowPath ?? "");
+    const kept = obj(
+      (await callToolResult(23, "ax_auto", {
+        steps: [{ action: "open", app: PKG }],
+        dryRun: true,
+        keep: true,
+      })).structuredContent,
+    );
+    const keptPath = String(kept.flowPath ?? "");
     expect(keptPath).not.toBe("");
     expect(existsSync(keptPath)).toBe(true);
-    expect(obj(list(obj(kept.structuredContent).steps)[0]).verified).toBe(true);
-    expect(String(obj(list(kept.content)[0]).text)).toContain(keptPath);
     rmSync(dirname(keptPath), { recursive: true, force: true });
-    const doFailed = await toolError(69, "ax_do", { goal: "click absent", maxScroll: 0, timeoutMs: 2000 });
-    expect(doFailed.code).toBe("not_found");
-    const doBoth = await toolError(64, "ax_do", { goal: "click Login", steps: [{ action: "click", target: "Login" }] });
+
+    const doFailed = await failureResult(24, "ax_auto", {
+      goal: "click absent",
+      maxScroll: 0,
+      timeoutMs: 2000,
+    });
+    const doFailedDoc = obj(doFailed.structuredContent);
+    expect(list(doFailedDoc.steps).length).toBeGreaterThanOrEqual(0);
+    expect(obj(doFailedDoc.observed).pkg).toBe(PKG);
+    const doShot = String(doFailedDoc.shotPath ?? "");
+    expect(doShot).not.toBe("");
+    expect(existsSync(doShot)).toBe(true);
+    rmSync(dirname(doShot), { recursive: true, force: true });
+
+    const doBoth = await toolError(25, "ax_auto", {
+      goal: "click Login",
+      steps: [{ action: "click", target: "Login" }],
+    });
     expect(doBoth.code).toBe("bad_request");
 
-    const lockOn = await callToolResult(70, "ax_lock", { on: true, message: "mcp", timeoutMs: 60000 });
-    expect(obj(lockOn.structuredContent)).toMatchObject({ locked: true, overlay: "accessibility" });
-    const lockOff = await callToolResult(71, "ax_lock", { on: false });
-    expect(obj(lockOff.structuredContent)).toEqual({ locked: false, overlay: null });
-    const doLocked = await callToolResult(72, "ax_do", {
-      steps: [{ action: "open", app: PKG }],
-      lock: true,
-    });
-    expect(obj(doLocked.structuredContent).ok).toBe(true);
-    expect(fake.state.lock).toBeNull();
-    const lockBad = await toolError(73, "ax_lock", { message: "missing on" });
-    expect(lockBad.code).toBe("bad_request");
-
-    const analyzeBad = await toolError(65, "ax_analyze", { query: "  " });
-    expect(analyzeBad.code).toBe("bad_request");
-
-    const findResult = await callToolResult(5, "ax_find", { text: "Sign in" });
-    const found = list(JSON.parse(String(obj(list(findResult.content)[0]).text))).map(obj);
-    expect(found).toHaveLength(1);
-    expect(found[0]?.key).toBe("0.0");
-    // Array payloads stay arrays in text content and are wrapped in structuredContent.
-    expect(list(obj(findResult.structuredContent).items)).toHaveLength(1);
-
-    const clicked = obj(await callTool(6, "ax_click", { text: "Login" }));
-    expect(clicked).toMatchObject({ ok: true, action: "click", key: "0.3", text: "Login" });
-
-    const idle = obj(await callTool(7, "ax_idle", { timeoutMs: 500, quietMs: 100 }));
-    expect(idle.stable).toBe(true);
-    expect(String(idle.hash)).toHaveLength(16);
-
-    const winResult = await callToolResult(8, "ax_windows", {});
-    const win = obj(winResult.structuredContent);
-    expect(win.activeId).toBe(1);
-    expect(list(win.windows).length).toBeGreaterThan(0);
-
-    const acted = obj(await callTool(9, "ax_act", { action: "click", key: "0.3" }));
-    expect(obj(acted.acted).key).toBe("0.3");
-    expect(acted.verified).toBe(true);
-
-    const actedBySelector = obj(
-      await callTool(10, "ax_act", { action: "click", text: "Login", verifyPkg: PKG }),
-    );
-    expect(obj(actedBySelector.acted).key).toBe("0.3");
-    expect(actedBySelector.verified).toBe(true);
-
-    const actConflict = await toolError(11, "ax_act", { action: "click", key: "0.3", text: "Login" });
-    expect(actConflict.code).toBe("bad_request");
-    const actMissingTarget = await toolError(12, "ax_act", { action: "click" });
-    expect(actMissingTarget.code).toBe("bad_request");
-    const actBadAction = await toolError(13, "ax_act", { action: "explode", key: "0.3" });
-    expect(actBadAction.code).toBe("bad_request");
-
-    const shot = await callToolResult(14, "ax_screenshot", {});
+    // --- shot --------------------------------------------------------------
+    const shot = await callToolResult(26, "ax_screenshot", {});
     const shotContent = list(shot.content).map(obj);
     expect(shotContent[0]?.type).toBe("image");
     expect(shotContent[0]?.mimeType).toBe("image/png");
-    expect(String(shotContent[0]?.data)).toStartWith("iVBORw0KGgo");
-    expect(shotContent[1]?.type).toBe("text");
-    const shotMeta = obj(shot.structuredContent);
-    expect(typeof shotMeta.bytes).toBe("number");
-    expect(shotMeta.path).toBeUndefined();
-    expect(JSON.parse(String(shotContent[1]?.text))).toEqual(shotMeta);
+    const shotDoc = obj(shot.structuredContent);
+    expect(typeof shotDoc.bytes).toBe("number");
+    expect(typeof shotDoc.width).toBe("number");
+    expect(typeof shotDoc.height).toBe("number");
+    expect(shotDoc.scale).toBe(1);
+    expect(shotDoc.path).toBeUndefined();
 
-    const shotPath = join(mkdtempSync(join(tmpdir(), "axui-mcp-shot-")), "shot.png");
-    const shotSaved = await callToolResult(15, "ax_screenshot", { path: shotPath });
-    const savedMeta = obj(shotSaved.structuredContent);
-    expect(savedMeta.path).toBe(shotPath);
-    const png = new Uint8Array(await Bun.file(shotPath).arrayBuffer());
+    const shotPathTarget = join(mkdtempSync(join(tmpdir(), "axui-mcp-shot-")), "shot.png");
+    const saved = obj((await callToolResult(27, "ax_screenshot", { path: shotPathTarget, scale: 0.5 })).structuredContent);
+    expect(saved.path).toBe(shotPathTarget);
+    expect(saved.scale).toBe(0.5);
+    const png = new Uint8Array(await Bun.file(shotPathTarget).arrayBuffer());
     expect(png[0]).toBe(0x89);
-    expect(png.length).toBe(savedMeta.bytes as number);
-
-    const unknown = await request(16, "tools/call", { name: "nope", arguments: {} });
-    expect(obj(unknown.error).code).toBe(-32602);
-
-    const badMethod = await request(17, "does/not/exist");
-    expect(obj(badMethod.error).code).toBe(-32601);
-
-    const emptyFind = await toolError(18, "ax_find", {});
-    expect(emptyFind.code).toBe("bad_request");
-
-    const mixedClick = await toolError(19, "ax_click", { key: "0.3", xy: [10, 20] });
-    expect(mixedClick.code).toBe("bad_request");
-
-    const selectorClick = await toolError(20, "ax_click", { key: "0.3", text: "Login" });
-    expect(selectorClick.code).toBe("bad_request");
-
-    const badMax = await toolError(21, "ax_screen", { max: -1 });
-    expect(badMax.code).toBe("bad_request");
-
-    const missingText = await toolError(22, "ax_type", {});
-    expect(missingText.code).toBe("bad_request");
-
-    const treeFullResult = await callToolResult(40, "ax_tree", {});
-    const treeFull = obj(treeFullResult.structuredContent);
-    expect(treeFull.pkg).toBe(PKG);
-    expect(typeof obj(treeFull.root).sid).toBe("string");
-    expect(JSON.parse(String(obj(list(treeFullResult.content)[0]).text))).toEqual(treeFull);
-
-    const treeBriefResult = await callToolResult(41, "ax_tree", { brief: true });
-    const treeBriefText = list(JSON.parse(String(obj(list(treeBriefResult.content)[0]).text)));
-    const treeBriefItems = list(obj(treeBriefResult.structuredContent).items);
-    expect(treeBriefItems.length).toBeGreaterThan(0);
-    expect(treeBriefItems.length).toBe(treeBriefText.length);
-    expect(typeof obj(treeBriefItems[0]).label).toBe("string");
-
-    const findBriefResult = await callToolResult(42, "ax_find", { text: "Login", brief: true });
-    const findBrief = list(obj(findBriefResult.structuredContent).items).map(obj);
-    expect(findBrief).toHaveLength(1);
-    expect(findBrief[0]?.label).toBe("Login");
-
-    const appsResult = await callToolResult(43, "ax_apps", {});
-    const appsText = list(JSON.parse(String(obj(list(appsResult.content)[0]).text))).map(obj);
-    const appsStructured = list(obj(appsResult.structuredContent).items).map(obj);
-    expect(appsStructured).toHaveLength(2);
-    expect(appsStructured.map((app) => app.pkg)).toEqual(appsText.map((app) => app.pkg));
-    expect(appsStructured.some((app) => app.label === "Settings")).toBe(true);
-
-    const statusResult = await callToolResult(44, "ax_status", {});
-    const status = obj(statusResult.structuredContent);
-    expect(status.ok).toBe(true);
-    expect(obj(status.service).connected).toBe(true);
-    expect(JSON.parse(String(obj(list(statusResult.content)[0]).text))).toEqual(status);
-
-    const keyed = obj(await callTool(45, "ax_key", { name: "home" }));
-    expect(keyed).toEqual({ ok: true, action: "key", name: "home" });
-
-    const swiped = obj(await callTool(46, "ax_swipe", { x1: 1, y1: 2, x2: 3, y2: 4, ms: 50 }));
-    expect(swiped).toMatchObject({ ok: true, action: "swipe" });
-    expect(typeof swiped.ms).toBe("number");
-
-    const unverified = obj(
-      await callTool(47, "ax_act", { action: "click", key: "0.3", verifyText: "definitely-absent" }),
-    );
-    expect(unverified.verified).toBe(false);
-
-    const firstIdem = obj(await callTool(48, "ax_act", { action: "click", key: "0.3", idem: "idem-x" }));
-    expect(firstIdem.deduped).toBeUndefined();
-    const secondIdem = obj(await callTool(49, "ax_act", { action: "click", key: "0.3", idem: "idem-x" }));
-    expect(secondIdem.deduped).toBe(true);
-
-    const typed = obj(await callTool(50, "ax_type", { id: "username", text: "bob" }));
-    expect(typed).toMatchObject({ ok: true, action: "type", text: "bob" });
-
-    await callToolResult(55, "ax_click", { key: "0.1" });
-    const focusedTypedResult = await callToolResult(56, "ax_type", { text: "focused text" });
-    const focusedTyped = obj(focusedTypedResult.structuredContent);
-    expect(focusedTyped).toMatchObject({ ok: true, action: "type", text: "focused text" });
-    expect(focusedTyped.key === undefined || typeof focusedTyped.key === "string").toBe(true);
-
-    const treeSchema = obj(byName.get("ax_tree")?.outputSchema);
-    const normalTree = {
-      pkg: PKG,
-      activity: "com.example.app/.Main",
-      screen: { width: 1080, height: 2400 },
-      rotation: 0,
-      ts: 1,
-      hash: "0123456789abcdef",
-      root: { key: "", sid: "", cls: "android.widget.FrameLayout", text: "", desc: "", bounds: [0, 0, 0, 0], children: [] },
-    };
-    expect(validateAgainst(normalTree, treeSchema, treeSchema)).toBeNull();
-    expect(validateAgainst({ ...normalTree, root: {} }, treeSchema, treeSchema)).toBeNull();
-    expect(validateAgainst({ pkg: PKG }, treeSchema, treeSchema)).not.toBeNull();
-    expect(validateAgainst({ ...normalTree, root: { junk: 1 } }, treeSchema, treeSchema)).not.toBeNull();
-    const findSchema = obj(byName.get("ax_find")?.outputSchema);
-    expect(validateAgainst({ items: [{}] }, findSchema, findSchema)).not.toBeNull();
-
-    // ax_type.key is optional but must be a string: the old `key: null` shape fails.
-    const typeSchema = obj(byName.get("ax_type")?.outputSchema);
-    const typeBase = { ok: true, action: "type", text: "x", ms: 1 };
-    expect(validateAgainst(typeBase, typeSchema, typeSchema)).toBeNull();
-    expect(validateAgainst({ ...typeBase, key: "0.1" }, typeSchema, typeSchema)).toBeNull();
-    expect(validateAgainst({ ...typeBase, key: null }, typeSchema, typeSchema)).not.toBeNull();
-
-    const hugeMax = await toolError(57, "ax_screen", { max: 1000001 });
-    expect(hugeMax.code).toBe("bad_request");
-    const deepTree = await toolError(58, "ax_tree", { depth: 1001 });
-    expect(deepTree.code).toBe("bad_request");
-
-    const waitedOk = await callToolResult(59, "ax_wait", { text: "Login", timeoutMs: 2000, intervalMs: 50 });
-    expect(obj(waitedOk.structuredContent)).toMatchObject({ found: true });
-    expect(obj(obj(waitedOk.structuredContent).node).label).toBe("Login");
-
-    const launched = obj(await callTool(51, "ax_launch", { app: "com.android.settings" }));
-    expect(launched).toMatchObject({ ok: true, action: "launch", pkg: "com.android.settings" });
-
-    const scaled = await callToolResult(52, "ax_screenshot", { scale: 0.5 });
-    expect(obj(list(scaled.content)[0]).type).toBe("image");
-    const badScale = await toolError(53, "ax_screenshot", { scale: 1.5 });
+    expect(png.length).toBe(saved.bytes as number);
+    const badScale = await toolError(28, "ax_screenshot", { scale: 1.5 });
     expect(badScale.code).toBe("bad_request");
 
-    const longTimeout = await toolError(54, "ax_wait", { text: "Login", timeoutMs: 600001 });
-    expect(longTimeout.code).toBe("bad_request");
+    // --- app ---------------------------------------------------------------
+    const apps = obj((await callToolResult(29, "ax_app", { op: "list" })).structuredContent);
+    const items = list(apps.items).map(obj);
+    expect(items).toHaveLength(2);
+    expect(items.some((app) => app.label === "Settings")).toBe(true);
+    const current = obj((await callToolResult(30, "ax_app", { op: "current" })).structuredContent);
+    expect(current.pkg).toBe(PKG);
+    expect(typeof current.activity).toBe("string");
+    const launched = obj(
+      (await callToolResult(31, "ax_app", { op: "launch", app: "com.android.settings" })).structuredContent,
+    );
+    expect(launched.pkg).toBe("com.android.settings");
+    const appBad = await toolError(32, "ax_app", { op: "launch" });
+    expect(appBad.code).toBe("bad_request");
+
+    // --- service -----------------------------------------------------------
+    const status = obj((await callToolResult(33, "ax_service", { op: "status" })).structuredContent);
+    expect(status.ok).toBe(true);
+    expect(obj(status.service).connected).toBe(true);
+    const lockOn = obj(
+      (await callToolResult(34, "ax_service", { op: "lock", message: "mcp", timeoutMs: 60000 })).structuredContent,
+    );
+    expect(lockOn).toMatchObject({ locked: true, overlay: "accessibility" });
+    const lockOff = obj((await callToolResult(35, "ax_service", { op: "unlock" })).structuredContent);
+    expect(lockOff).toEqual({ op: "unlock", locked: false, overlay: null });
+    const controlBad = await toolError(36, "ax_service", { op: "explode" });
+    expect(controlBad.code).toBe("bad_request");
+
+    // --- flow --------------------------------------------------------------
+    const flowFile = join(mkdtempSync(join(tmpdir(), "axui-mcp-flow-")), "flow.json");
+    writeFileSync(
+      flowFile,
+      JSON.stringify({
+        name: "mcp",
+        steps: [
+          { launch: { app: PKG } },
+          { waitFor: { sel: [{ text: "Login" }], timeoutMs: 5000 } },
+          { log: "done" },
+        ],
+      }),
+    );
+    const flow = obj(
+      (await callToolResult(39, "ax_flow", { file: flowFile })).structuredContent,
+    );
+    expect(flow.ok).toBe(true);
+    expect(flow.exitCode).toBe(0);
+
+    const badFlowFile = join(mkdtempSync(join(tmpdir(), "axui-mcp-flow-")), "bad.json");
+    writeFileSync(badFlowFile, "{ not json");
+    const badFlow = await failureResult(40, "ax_flow", { file: badFlowFile });
+    expect(obj(badFlow.structuredContent).exitCode).toBe(2);
+
+    // --- protocol errors ---------------------------------------------------
+    const unknown = await request(41, "tools/call", { name: "nope", arguments: {} });
+    expect(obj(unknown.error).code).toBe(-32602);
+
+    const badMethod = await request(42, "does/not/exist");
+    expect(obj(badMethod.error).code).toBe(-32601);
+
+    const badArgs = await request(43, "tools/call", { name: "ax_inspect", arguments: [] });
+    expect(obj(badArgs.error).code).toBe(-32602);
+
+    const hugeMax = await toolError(44, "ax_inspect", { max: 1000001 });
+    expect(hugeMax.code).toBe("bad_request");
+    const emptyQuery = await toolError(45, "ax_inspect", { query: "  " });
+    expect(emptyQuery.code).toBe("bad_request");
+    const badCapture = await toolError(46, "ax_inspect", { capture: { scale: 2 } });
+    expect(badCapture.code).toBe("bad_request");
 
     // Cancelling an unknown requestId is ignored: the server keeps answering.
     await send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 999 } });
-    const pingAfterUnknownCancel = await request(23, "ping");
+    const pingAfterUnknownCancel = await request(47, "ping");
     expect(pingAfterUnknownCancel.result).toEqual({});
 
     // Cancellation suppresses the JSON-RPC response for the in-flight id and the
     // serial queue continues with the next request.
     await send({
       jsonrpc: "2.0",
-      id: 30,
+      id: 48,
       method: "tools/call",
       params: {
-        name: "ax_wait",
-        arguments: { text: "definitely-not-on-screen", timeoutMs: 1200, intervalMs: 100 },
+        name: "ax_act",
+        arguments: {
+          action: "wait",
+          target: { text: "definitely-not-on-screen" },
+          timeoutMs: 1200,
+        },
       },
     });
     await Bun.sleep(150); // let the server start the call
-    await send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 30 } });
-    await send({ jsonrpc: "2.0", id: 31, method: "ping" });
+    await send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 48 } });
+    await send({ jsonrpc: "2.0", id: 49, method: "ping" });
     const afterCancel = obj(JSON.parse(await nextLine()));
-    expect(afterCancel.id).toBe(31);
+    expect(afterCancel.id).toBe(49);
     expect(afterCancel.result).toEqual({});
 
     await sendRaw("not json\n");
     const parseFailure = obj(JSON.parse(await nextLine()));
     expect(obj(parseFailure.error).code).toBe(-32700);
 
-    await send({ jsonrpc: "2.0", id: 32 });
+    await send({ jsonrpc: "2.0", id: 50 });
     const invalid = obj(JSON.parse(await nextLine()));
     expect(obj(invalid.error).code).toBe(-32600);
-
-    const badArgs = await request(33, "tools/call", { name: "ax_screen", arguments: [] });
-    expect(obj(badArgs.error).code).toBe(-32602);
 
     expect(seenStdout.length).toBeGreaterThan(0);
     for (const entry of seenStdout) {
@@ -614,9 +620,9 @@ describe("ax mcp server", () => {
       // clean EOF, no trailing line
     }
     expect(trailing).toBe("");
-  }, 30000);
+  }, 60000);
 
-  test("ax_off stops the bridge and reports {off:true}", async () => {
+  test("ax_service disable stops the bridge and reports {off:true}", async () => {
     const fake = await bridge();
     const proc = Bun.spawn([process.execPath, CLI, "mcp"], {
       env: envFor(fake),
@@ -638,11 +644,16 @@ describe("ax mcp server", () => {
     });
     expect(obj(JSON.parse(await nextLine())).result).toBeDefined();
     await send({ jsonrpc: "2.0", method: "notifications/initialized" });
-    await send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ax_off", arguments: {} } });
+    await send({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "ax_service", arguments: { op: "disable" } },
+    });
     const response = obj(JSON.parse(await nextLine()));
     const result = obj(response.result);
     expect(result.isError).toBe(false);
-    expect(obj(result.structuredContent)).toEqual({ off: true });
+    expect(obj(result.structuredContent)).toMatchObject({ op: "disable", off: true, disabled: true });
     expect(fake.state.off).toBe(true);
     proc.stdin.end();
     expect(await proc.exited).toBe(0);
