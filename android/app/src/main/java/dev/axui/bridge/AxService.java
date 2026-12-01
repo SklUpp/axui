@@ -1,6 +1,7 @@
 package dev.axui.bridge;
 
 import android.accessibilityservice.AccessibilityService;
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -22,6 +23,8 @@ import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONObject;
+
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** AccessibilityService that owns the loopback bridge server. */
 public final class AxService extends AccessibilityService {
@@ -47,6 +50,20 @@ public final class AxService extends AccessibilityService {
     private static final long LOCK_ACTION_TIMEOUT_MS = 60000L;
     /** Signature permission guarding the in-app control broadcasts. */
     static final String CONTROL_PERMISSION = "dev.axui.bridge.permission.CONTROL";
+
+    /**
+     * Event types restored while a client request/stream, the HUD or the input
+     * lock is active. onServiceConnected replaces this with the configured mask
+     * (typeAllMask in the XML), so no delivered type is lost after idle.
+     */
+    private static final int DEFAULT_ACTIVE_EVENT_TYPES = AccessibilityEvent.TYPES_ALL_MASK;
+    /** Idle only tracks the foreground package/activity; no tree or hash work. */
+    private static final int EVENT_MASK_IDLE = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED;
+    /**
+     * Keep the full mask briefly after the last client activity so a polling
+     * client that just finished one request does not miss the next event.
+     */
+    private static final long IDLE_LINGER_MS = 5000L;
 
     private static volatile AxService instance;
 
@@ -77,6 +94,40 @@ public final class AxService extends AccessibilityService {
     private long lastUiAt;
     private String lastUiSignature = "";
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final AtomicInteger clientRequests = new AtomicInteger();
+    private final AtomicInteger openStreams = new AtomicInteger();
+    private volatile boolean hudShown;
+    private volatile boolean lockShown;
+    private volatile boolean idleEvents;
+    private volatile long lastActivityAt;
+    private volatile int activeEventTypes = DEFAULT_ACTIVE_EVENT_TYPES;
+    /** ServiceInfo copy with only eventTypes changed; never mutated in place. */
+    private volatile AccessibilityServiceInfo eventInfo;
+
+    private final Runnable applyEventMode = new Runnable() {
+        @Override
+        public void run() {
+            scheduleEventMode();
+        }
+    };
+
+    private final Runnable goIdle = new Runnable() {
+        @Override
+        public void run() {
+            if (eventBusy()) {
+                return;
+            }
+            long remaining = IDLE_LINGER_MS
+                    - (System.currentTimeMillis() - lastActivityAt);
+            if (remaining > 0L) {
+                mainHandler.postDelayed(goIdle, remaining);
+            } else {
+                setIdleEvents(true);
+            }
+        }
+    };
+
     static AxService get() {
         return instance;
     }
@@ -86,6 +137,11 @@ public final class AxService extends AccessibilityService {
         super.onServiceConnected();
         instance = this;
         accepting = true;
+        hudShown = false;
+        lockShown = false;
+        idleEvents = false;
+        lastActivityAt = 0L;
+        eventInfo = null;
         overlayLock = new OverlayLock(this);
         hud = new Hud(this);
         aborted = false;
@@ -114,6 +170,15 @@ public final class AxService extends AccessibilityService {
         Json.put(hello, "ready", true);
         ring.add("hello", hello);
         registerDisplayListener();
+
+        AccessibilityServiceInfo currentInfo = getServiceInfo();
+        if (currentInfo != null && currentInfo.eventTypes != 0 && currentInfo.eventTypes != EVENT_MASK_IDLE) {
+            activeEventTypes = currentInfo.eventTypes;
+        }
+        eventInfo = currentInfo == null ? null : copyServiceInfo(currentInfo);
+        mainHandler.removeCallbacks(applyEventMode);
+        mainHandler.removeCallbacks(goIdle);
+        scheduleEventMode();
 
         try {
             ApiServer api = new ApiServer(this, new TokenStore(this).get(), ring);
@@ -223,6 +288,12 @@ public final class AxService extends AccessibilityService {
         if (!cls.isEmpty()) {
             lastClass = cls;
             lastClassPkg = pkg.isEmpty() ? lastPkg : pkg;
+        }
+
+        // Idle: the foreground pkg/activity above is all the bridge needs.
+        // Ring, ui hash and input parsing wait until a client/HUD/lock is back.
+        if (idleEvents) {
+            return;
         }
 
         Events ring = events;
@@ -376,6 +447,7 @@ public final class AxService extends AccessibilityService {
         unregisterDisplayListener();
         removeOverlay();
         removeHud();
+        stopEventMode();
         stopServer();
         if (instance == this) {
             instance = null;
@@ -390,6 +462,7 @@ public final class AxService extends AccessibilityService {
         unregisterDisplayListener();
         removeOverlay();
         removeHud();
+        stopEventMode();
         stopServer();
         exitForeground();
         if (instance == this) {
@@ -545,6 +618,7 @@ public final class AxService extends AccessibilityService {
         aborted = false;
         removeOverlay();
         removeHud();
+        stopEventMode();
         stopServer();
         exitForeground();
         try {
@@ -593,6 +667,106 @@ public final class AxService extends AccessibilityService {
     /** True while the accessibility service holds its foreground notification. */
     boolean inForeground() {
         return foreground;
+    }
+
+    /** One HTTP request entered a handler (streams stay counted until they close). */
+    void clientRequestStarted() {
+        clientRequests.incrementAndGet();
+        lastActivityAt = System.currentTimeMillis();
+        updateEventMode();
+    }
+
+    void clientRequestFinished() {
+        clientRequests.decrementAndGet();
+        lastActivityAt = System.currentTimeMillis();
+        updateEventMode();
+    }
+
+    /** An SSE stream opened/closed; it keeps the service active independently. */
+    void streamStarted() {
+        openStreams.incrementAndGet();
+        lastActivityAt = System.currentTimeMillis();
+        updateEventMode();
+    }
+
+    void streamFinished() {
+        openStreams.decrementAndGet();
+        lastActivityAt = System.currentTimeMillis();
+        updateEventMode();
+    }
+
+    /** Called on every HUD visibility transition. */
+    void onHudChanged(boolean shown) {
+        hudShown = shown;
+        lastActivityAt = System.currentTimeMillis();
+        updateEventMode();
+    }
+
+    /** HUD, input lock and any client request all need the full event mask. */
+    private boolean eventBusy() {
+        return clientRequests.get() > 0 || openStreams.get() > 0 || hudShown || lockShown;
+    }
+
+    private void updateEventMode() {
+        if (eventInfo == null) {
+            return;
+        }
+        mainHandler.removeCallbacks(applyEventMode);
+        mainHandler.post(applyEventMode);
+    }
+
+    /** Main thread: restore full events now, or arm the idle linger. */
+    private void scheduleEventMode() {
+        mainHandler.removeCallbacks(goIdle);
+        boolean busy = eventBusy();
+        long remaining = IDLE_LINGER_MS
+                - (System.currentTimeMillis() - lastActivityAt);
+        if (busy || remaining > 0L) {
+            setIdleEvents(false);
+            if (!busy) {
+                mainHandler.postDelayed(goIdle, remaining);
+            }
+        } else {
+            setIdleEvents(true);
+        }
+    }
+
+    /** AccessibilityServiceInfo has no copy constructor; keep its policy fields. */
+    private static AccessibilityServiceInfo copyServiceInfo(AccessibilityServiceInfo base) {
+        AccessibilityServiceInfo info = new AccessibilityServiceInfo();
+        info.eventTypes = base.eventTypes;
+        info.feedbackType = base.feedbackType;
+        info.flags = base.flags;
+        info.notificationTimeout = base.notificationTimeout;
+        info.packageNames = base.packageNames;
+        return info;
+    }
+
+    /** Main thread: switch the service info without mutating the live object. */
+    private void setIdleEvents(boolean idle) {
+        AccessibilityServiceInfo current = eventInfo;
+        if (!accepting || current == null) {
+            return;
+        }
+        int mask = idle ? EVENT_MASK_IDLE : activeEventTypes;
+        if (idleEvents == idle && current.eventTypes == mask) {
+            return;
+        }
+        AccessibilityServiceInfo next = copyServiceInfo(current);
+        next.eventTypes = mask;
+        try {
+            setServiceInfo(next);
+            eventInfo = next;
+            idleEvents = idle;
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot update the accessibility event mask", e);
+        }
+    }
+
+    private void stopEventMode() {
+        eventInfo = null;
+        mainHandler.removeCallbacks(applyEventMode);
+        mainHandler.removeCallbacks(goIdle);
     }
 
     /**
@@ -683,8 +857,11 @@ public final class AxService extends AccessibilityService {
         return accepting;
     }
 
-    /** Keeps the ongoing notification in sync with the overlay state. */
+    /** Keeps the ongoing notification and the event mask in sync with the lock. */
     void onLockChanged(boolean locked) {
+        lockShown = locked;
+        lastActivityAt = System.currentTimeMillis();
+        updateEventMode();
         if (!foreground) {
             return;
         }

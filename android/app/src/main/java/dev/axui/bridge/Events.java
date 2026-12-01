@@ -84,8 +84,17 @@ final class Events {
      * (25000 ms cap).
      */
     synchronized JSONObject page(long since, long waitMs) {
+        return page(since, waitMs, MAX_WAIT_MS);
+    }
+
+    /**
+     * Same as {@link #page(long, long)} but with an explicit wait cap, so the
+     * SSE stream can use its heartbeat interval without raising the long-poll
+     * endpoint's documented 25000 ms limit.
+     */
+    synchronized JSONObject page(long since, long waitMs, long maxWaitMs) {
         long effectiveSince = Math.max(0L, since);
-        long limit = Math.max(0L, Math.min(waitMs, MAX_WAIT_MS));
+        long limit = Math.max(0L, Math.min(waitMs, maxWaitMs));
         long deadline = System.currentTimeMillis() + limit;
         while (true) {
             JSONArray found = new JSONArray();

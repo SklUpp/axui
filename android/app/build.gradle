@@ -31,7 +31,8 @@ android {
             signingConfig signingConfigs.stable
         }
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
             signingConfig signingConfigs.stable
         }
     }

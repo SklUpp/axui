@@ -59,6 +59,8 @@ jobs:
           gradle-version: "8.9"
       - name: assembleDebug
         run: gradle -p android assembleDebug --no-daemon --stacktrace
+      - name: assembleRelease (minify + shrinkResources)
+        run: gradle -p android :app:assembleRelease --no-daemon --stacktrace
       - uses: actions/upload-artifact@v4
         with:
           name: axbridge-debug-apk

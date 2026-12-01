@@ -956,55 +956,73 @@ final class Actions {
             int rawWidth = bitmap.getWidth();
             int rawHeight = bitmap.getHeight();
             Bitmap cropped = bitmap;
-            if (crop != null) {
-                long right = (long) cropX + (long) cropWidth;
-                long bottom = (long) cropY + (long) cropHeight;
-                if (right > rawWidth || bottom > rawHeight) {
-                    return Result.fail(
-                            "bad_request",
-                            "crop [" + cropX + "," + cropY + " " + cropWidth + "x" + cropHeight
-                                    + "] exceeds the " + rawWidth + "x" + rawHeight + " screenshot",
-                            400);
+            Bitmap output = bitmap;
+            try {
+                if (crop != null) {
+                    long right = (long) cropX + (long) cropWidth;
+                    long bottom = (long) cropY + (long) cropHeight;
+                    if (right > rawWidth || bottom > rawHeight) {
+                        return Result.fail(
+                                "bad_request",
+                                "crop [" + cropX + "," + cropY + " " + cropWidth + "x" + cropHeight
+                                        + "] exceeds the " + rawWidth + "x" + rawHeight + " screenshot",
+                                400);
+                    }
+                    cropped = Bitmap.createBitmap(bitmap, cropX, cropY, cropWidth, cropHeight);
+                    if (cropped == null) {
+                        return Result.fail("device_error", "cannot crop screenshot");
+                    }
                 }
-                cropped = Bitmap.createBitmap(bitmap, cropX, cropY, cropWidth, cropHeight);
-                if (cropped == null) {
-                    return Result.fail("device_error", "cannot crop screenshot");
+                int width = cropped.getWidth();
+                int height = cropped.getHeight();
+                if (scale < 1.0) {
+                    width = Math.max(1, (int) Math.round(width * scale));
+                    height = Math.max(1, (int) Math.round(height * scale));
+                }
+                output = (width == cropped.getWidth() && height == cropped.getHeight())
+                        ? cropped
+                        : Bitmap.createScaledBitmap(cropped, width, height, true);
+                ByteArrayOutputStream stream = new ByteArrayOutputStream();
+                if (!output.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
+                    return Result.fail("device_error", "png encoding failed");
+                }
+                String png = Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP);
+                JSONObject value = Json.obj();
+                Json.put(value, "png", png);
+                Json.put(value, "width", output.getWidth());
+                Json.put(value, "height", output.getHeight());
+                // The bitmap's own geometry, before cropping/scaling; tree.screen
+                // describes the accessibility window and can differ (insets,
+                // rotation timing).
+                JSONObject screen = Json.obj();
+                Json.put(screen, "width", rawWidth);
+                Json.put(screen, "height", rawHeight);
+                Json.put(value, "screen", screen);
+                if (crop != null) {
+                    JSONObject applied = Json.obj();
+                    Json.put(applied, "x", cropX);
+                    Json.put(applied, "y", cropY);
+                    Json.put(applied, "width", cropWidth);
+                    Json.put(applied, "height", cropHeight);
+                    Json.put(value, "crop", applied);
+                }
+                return Result.ok(value);
+            } finally {
+                // PNG bytes are complete; drop crop/scale copies, then the
+                // full-screen source. createBitmap/createScaledBitmap may
+                // return their input bitmap unchanged, so guard identities and
+                // recycle only once.
+                if (output != bitmap && output != null && !output.isRecycled()) {
+                    output.recycle();
+                }
+                if (cropped != bitmap && cropped != output && cropped != null
+                        && !cropped.isRecycled()) {
+                    cropped.recycle();
+                }
+                if (!bitmap.isRecycled()) {
+                    bitmap.recycle();
                 }
             }
-            int width = cropped.getWidth();
-            int height = cropped.getHeight();
-            if (scale < 1.0) {
-                width = Math.max(1, (int) Math.round(width * scale));
-                height = Math.max(1, (int) Math.round(height * scale));
-            }
-            Bitmap output = (width == cropped.getWidth() && height == cropped.getHeight())
-                    ? cropped
-                    : Bitmap.createScaledBitmap(cropped, width, height, true);
-            ByteArrayOutputStream stream = new ByteArrayOutputStream();
-            if (!output.compress(Bitmap.CompressFormat.PNG, 100, stream)) {
-                return Result.fail("device_error", "png encoding failed");
-            }
-            String png = Base64.encodeToString(stream.toByteArray(), Base64.NO_WRAP);
-            JSONObject value = Json.obj();
-            Json.put(value, "png", png);
-            Json.put(value, "width", output.getWidth());
-            Json.put(value, "height", output.getHeight());
-            // The bitmap's own geometry, before cropping/scaling; tree.screen
-            // describes the accessibility window and can differ (insets,
-            // rotation timing).
-            JSONObject screen = Json.obj();
-            Json.put(screen, "width", rawWidth);
-            Json.put(screen, "height", rawHeight);
-            Json.put(value, "screen", screen);
-            if (crop != null) {
-                JSONObject applied = Json.obj();
-                Json.put(applied, "x", cropX);
-                Json.put(applied, "y", cropY);
-                Json.put(applied, "width", cropWidth);
-                Json.put(applied, "height", cropHeight);
-                Json.put(value, "crop", applied);
-            }
-            return Result.ok(value);
         } catch (RuntimeException e) {
             return Result.fail("device_error", message(e));
         }

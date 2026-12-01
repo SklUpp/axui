@@ -124,6 +124,29 @@ exits 1 (`code:"aborted"`), removes the HUD, and clears the flag. Unlocking thro
 the HUD is showing also aborts the run and removes the HUD. The bar auto-hides after
 10 minutes (refreshed per step), so a crashed client leaves at most a 10-minute orphan overlay.
 
+### Idle event mode (CPU and memory)
+
+The accessibility service only needs continuous UI events while someone is watching.
+It runs with the configured `typeAllMask` event mask while any HTTP request is in flight,
+an `/events/stream` is open, the HUD is shown, or the input lock is active. After the last
+client activity it keeps that mask for 5 s (so a polling recorder that just finished one
+request still sees the next event), then switches to `TYPE_WINDOW_STATE_CHANGED` only.
+
+In idle mode a window-state change still updates the foreground package/activity used by
+`/health` and `ax status`, but the bridge does not inspect the node tree, compute the UI
+hash, or append `ui`/`app`/input events to the ring; `configuration` events still append.
+That removes the per-event tree walk and the continuous 250 ms coalescing work while
+Termux is not talking to the phone. A new request, stream, HUD or lock restores the full
+mask immediately.
+
+Foreground tracking in idle therefore depends on `TYPE_WINDOW_STATE_CHANGED`. Apps that
+render through a `SurfaceView` or game loop without window-state changes keep the last
+observed package/activity in `/health` until the next state change.
+
+The HTTP worker pool also starts with two workers, grows on demand up to 32, and lets
+idle workers time out after 60 s, so an idle bridge keeps fewer live threads and stacks.
+SSE heartbeats are sent every 30 s while the event ring is quiet.
+
 ## 3. Pair and verify
 
 ```sh
@@ -189,10 +212,13 @@ ax script login.js
   executor.
 - **`expect` guard is strict.** A keyed click re-checks `text`/`id`/`cls`/`bounds`; if the
   layout moved, the CLI re-dumps and retries (exit 1 after `--timeout`).
-- **Bounded HTTP pools.** Up to 32 connections are served; `/events` long-polls and
-  `/events/stream` streams have independent caps of 8 each. Overflow answers
-  `503 {"code":"busy"}` and never takes the port down. One watcher is fine. Connections are
-  keep-alive (idle 15 s, at most 100 requests each), so a normal CLI run reuses one socket.
+- **Bounded HTTP pools.** Up to 32 connections are served. Workers start at two, grow on
+  demand, and idle workers time out after 60 s; when all 32 are busy the new connection
+  gets `503 {"ok":false,"code":"busy","error":"too many connections"}` and is closed.
+  `/events` long-polls and `/events/stream` streams have independent caps of 8 each;
+  overflow answers `503 {"code":"busy"}` and never takes the port down. One watcher is
+  fine. Connections are keep-alive (idle 15 s, at most 100 requests each), so a normal
+  CLI run reuses one socket.
 - **Screenshot crop.** `ax screenshot --crop x,y,w,h` crops the raw display bitmap before
   `--scale`; the output is a real PNG of that crop, `screen` keeps the full display size, and
   `--json` adds the applied `crop`. Bounds are device pixels and must fit the capture; an

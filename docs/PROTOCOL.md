@@ -67,7 +67,11 @@ Malformed or oversized requests answer `400` and close. `/events/stream` respons
 chunked and always close. `/cmd`, `/tree`, `/health` and `/events` keep the connection alive
 when the request allows it (`connection: close` is honoured).
 
-`/events`: ring buffer of the last 200 events. `since` is exclusive (default 0 = everything retained).
+`/events`: ring buffer of the last 200 events. While a client request/stream, the HUD or
+the input lock is active, `ui`/`app`/input events are recorded; `configuration` events are
+always recorded. While idle (no active client/HUD/lock), window events are skipped and do
+not consume event ids, so the ring stays contiguous and no gap is reported. `since` is
+exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.
 Event: `{"id":1,"kind":"ui|app|log|hello|click|longClick|text|configuration","ts":1700000000000,"data":{...}}`.
 The bridge emits at most one `ui` event per 250 ms (coalesced) with
@@ -79,7 +83,7 @@ activity configuration changes:
 
 `/events/stream?since=N` is the push form of `/events`:
 - `200 text/event-stream`, chunked. Every event is one SSE frame: `data: {"id":...}\n\n`.
-  A comment `: heartbeat\n\n` is written when the ring has been quiet for 15 s.
+  A comment `: heartbeat\n\n` is written when the ring has been quiet for 30 s.
 - If `since` predates the retained ring (or comes from a previous service life, where ids reset
   to 1 and the cursor is ahead of the ring), the next frame is
   `data: {"gap":true,"oldest":<id>,"next":<id>}`; `next` is the cursor to resume from

@@ -39,6 +39,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 final class ApiServer {
     private static final long DEFAULT_TIMEOUT_MS = 10000L;
     private static final long MAX_TIMEOUT_MS = 60000L;
+    /** Workers start small and grow immediately on demand; idle ones time out. */
+    private static final int CORE_THREADS = 2;
     private static final int MAX_CONNECTIONS = 32;
     private static final int HANDLER_SO_TIMEOUT_MS = 35000;
     /** A connection with no request bytes for this long is closed. */
@@ -47,14 +49,14 @@ final class ApiServer {
     /** Long-lived responses get their own cap so they cannot exhaust the workers. */
     private static final int STREAM_SLOTS = 8;
     private static final int LONG_POLL_SLOTS = 8;
-    private static final long STREAM_HEARTBEAT_MS = 15000L;
+    private static final long STREAM_HEARTBEAT_MS = 30000L;
 
     private final AxService service;
     private final String token;
     private final Events events;
     private final Actions actions;
     private final ThreadPoolExecutor io = new ThreadPoolExecutor(
-            4, MAX_CONNECTIONS, 60L, TimeUnit.SECONDS,
+            CORE_THREADS, MAX_CONNECTIONS, 60L, TimeUnit.SECONDS,
             new SynchronousQueue<Runnable>(),
             Executors.defaultThreadFactory(),
             new ThreadPoolExecutor.AbortPolicy());
@@ -64,12 +66,14 @@ final class ApiServer {
     private final ExecutorService idleOps = Executors.newSingleThreadExecutor();
     private final Semaphore streamSlots = new Semaphore(STREAM_SLOTS);
     private final Semaphore longPollSlots = new Semaphore(LONG_POLL_SLOTS);
-    private final Set<Socket> streamSockets =
+    /** Every accepted connection, so stop() can unblock handlers and rejections clean up. */
+    private final Set<Socket> sockets =
             Collections.newSetFromMap(new ConcurrentHashMap<Socket, Boolean>());
     private final AtomicInteger clients = new AtomicInteger();
     private volatile long lastClientAt;
 
     private volatile ServerSocket socket;
+    private volatile Thread acceptThread;
     private volatile boolean running;
 
     ApiServer(AxService service, String token, Events events) {
@@ -77,6 +81,7 @@ final class ApiServer {
         this.token = token;
         this.events = events;
         this.actions = new Actions(service);
+        io.allowCoreThreadTimeOut(true);
     }
 
     void start() throws IOException {
@@ -88,12 +93,14 @@ final class ApiServer {
         server.bind(new InetSocketAddress(InetAddress.getByName(AxService.HOST), AxService.PORT), 8);
         socket = server;
         running = true;
-        io.execute(new Runnable() {
+        Thread thread = new Thread(new Runnable() {
             @Override
             public void run() {
                 acceptLoop();
             }
-        });
+        }, "ax-accept");
+        acceptThread = thread;
+        thread.start();
     }
 
     void stop() {
@@ -107,9 +114,16 @@ final class ApiServer {
                 // Already closed.
             }
         }
+        Thread thread = acceptThread;
+        acceptThread = null;
+        if (thread != null) {
+            thread.interrupt();
+        }
         events.wakeAll();
-        for (Socket stream : streamSockets) {
-            closeQuietly(stream);
+        // Closing every accepted socket unblocks handlers parked on reads or
+        // SSE waits; their finally blocks then close and decrement the count.
+        for (Socket client : sockets) {
+            closeQuietly(client);
         }
         io.shutdownNow();
         ops.shutdownNow();
@@ -135,6 +149,7 @@ final class ApiServer {
             }
             clients.incrementAndGet();
             lastClientAt = System.currentTimeMillis();
+            sockets.add(client);
             try {
                 client.setSoTimeout((int) HttpExchange.REQUEST_DEADLINE_MS);
                 io.execute(new Runnable() {
@@ -145,12 +160,37 @@ final class ApiServer {
                 });
             } catch (RejectedExecutionException e) {
                 clients.decrementAndGet();
-                closeQuietly(client);
+                sockets.remove(client);
+                if (running) {
+                    rejectBusy(client);
+                } else {
+                    closeQuietly(client);
+                }
             } catch (IOException e) {
                 clients.decrementAndGet();
+                sockets.remove(client);
                 closeQuietly(client);
             }
         }
+    }
+
+    /** Answers 503 before closing an overflow connection instead of a bare reset. */
+    private static void rejectBusy(Socket client) {
+        try {
+            byte[] body = "{\"ok\":false,\"code\":\"busy\",\"error\":\"too many connections\"}"
+                    .getBytes(StandardCharsets.UTF_8);
+            String head = "HTTP/1.1 503 Service Unavailable\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + "Content-Length: " + body.length + "\r\n"
+                    + "Connection: close\r\n\r\n";
+            OutputStream out = client.getOutputStream();
+            out.write(head.getBytes(StandardCharsets.US_ASCII));
+            out.write(body);
+            out.flush();
+        } catch (IOException ignored) {
+            // Peer already gone.
+        }
+        closeQuietly(client);
     }
 
     private static void closeQuietly(Socket socket) {
@@ -191,6 +231,7 @@ final class ApiServer {
                 // Reads are done; restore the normal socket timeout for the handler.
                 client.setSoTimeout(HANDLER_SO_TIMEOUT_MS);
                 boolean reusable;
+                service.clientRequestStarted();
                 try {
                     reusable = route(exchange);
                 } catch (RuntimeException e) {
@@ -200,6 +241,8 @@ final class ApiServer {
                     } catch (IOException ignored) {
                         // Peer disconnected.
                     }
+                } finally {
+                    service.clientRequestFinished();
                 }
                 if (!reusable || !exchange.keepAlive()) {
                     break;
@@ -209,6 +252,7 @@ final class ApiServer {
             // Peer disconnected or the exchange failed.
         } finally {
             clients.decrementAndGet();
+            sockets.remove(client);
             try {
                 if (out != null) {
                     out.flush();
@@ -367,9 +411,8 @@ final class ApiServer {
             exchange.sendJson(503, error("busy", "too many event streams"));
             return;
         }
-        Socket streamSocket = exchange.socket();
-        streamSockets.add(streamSocket);
         boolean started = false;
+        service.streamStarted();
         try {
             exchange.startEventStream();
             started = true;
@@ -380,7 +423,7 @@ final class ApiServer {
                     exchange.writeEventChunk("data: " + gap.toString() + "\n\n");
                     since = gap.optLong("next", since);
                 }
-                JSONObject page = events.page(since, STREAM_HEARTBEAT_MS);
+                JSONObject page = events.page(since, STREAM_HEARTBEAT_MS, STREAM_HEARTBEAT_MS);
                 // The ring can wrap while page() waits; re-check before writing
                 // the batch so dropped ids are reported, not silently skipped.
                 JSONObject lateGap = events.gap(since);
@@ -405,7 +448,7 @@ final class ApiServer {
                 }
             }
         } finally {
-            streamSockets.remove(streamSocket);
+            service.streamFinished();
             streamSlots.release();
             if (started) {
                 exchange.endEventStream();

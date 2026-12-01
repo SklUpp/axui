@@ -145,6 +145,7 @@ final class Hud {
             if (!service.accepting()) {
                 throw new IllegalStateException("accessibility service is stopping");
             }
+            boolean wasShown = shown;
             if (next != null) {
                 text = next;
             }
@@ -158,6 +159,9 @@ final class Hud {
             shown = true;
             main.removeCallbacks(expire);
             main.postDelayed(expire, timeout);
+            if (!wasShown) {
+                service.onHudChanged(true);
+            }
         } else {
             removeShown();
         }
@@ -282,6 +286,7 @@ final class Hud {
     }
 
     private void removeShown() {
+        boolean wasShown = shown;
         shown = false;
         text = "";
         main.removeCallbacks(expire);
@@ -297,6 +302,9 @@ final class Hud {
             }
         }
         manager = null;
+        if (wasShown) {
+            service.onHudChanged(false);
+        }
     }
 
     private int dp(int value) {
