@@ -156,7 +156,7 @@ stdout, diagnostics on stderr, EOF exits 0. It reads `AX_URL`/`AX_TOKEN` like th
 2. `notifications/initialized` → no response.
 3. `tools/list` → the main tools are `ax_analyze` and `ax_do`; escape hatches include
    `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`, `ax_key`, `ax_launch`,
-   `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_act`, `ax_windows`, `ax_idle`.
+   `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_off`, `ax_act`, `ax_windows`, `ax_idle`.
 4. `tools/call` with `{name, arguments}`; the result content text is JSON except `ax_do`, whose
    text is a human summary and whose `structuredContent` carries `{ok, steps, warnings, errors?}`.
    Tool failures set `isError: true` and carry `{ok:false, code, error}`.
@@ -174,6 +174,9 @@ low-level tools only when `ax_do` cannot express the intent.
 - Screenshots may contain secrets (tokens, messages, personal data). Keep them out of
   logs and reports unless asked.
 - Don't retry a failed tap blindly: re-map the screen and decide again.
+- Stop automation with `ax off` (or the `ax_off` MCP tool), the **Stop** action on the
+  `axbridge` notification, or Accessibility settings. `ax off` exits 0 once the bridge
+  stops answering, including when it was already off.
 
 ## 9. Verify your work
 

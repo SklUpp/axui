@@ -27,6 +27,8 @@ public final class AxService extends AccessibilityService {
     private static final long INPUT_DEDUPE_MS = 150L;
     private static final String CHANNEL_ID = "axbridge";
     private static final int NOTIFICATION_ID = 1;
+    /** Notification action: same shutdown as the `disable` op. */
+    static final String ACTION_STOP = "dev.axui.bridge.STOP";
 
     private static volatile AxService instance;
 
@@ -241,6 +243,14 @@ public final class AxService extends AccessibilityService {
     }
 
     @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopBridge();
+        }
+        return START_NOT_STICKY;
+    }
+
+    @Override
     public boolean onUnbind(Intent intent) {
         stopServer();
         if (instance == this) {
@@ -294,11 +304,16 @@ public final class AxService extends AccessibilityService {
         Intent launch = new Intent(this, MainActivity.class);
         PendingIntent content = PendingIntent.getActivity(this, 0, launch,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Intent stop = new Intent(this, AxService.class).setAction(ACTION_STOP);
+        PendingIntent stopIntent = PendingIntent.getService(this, 1, stop,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         return new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("axbridge")
                 .setContentText("Accessibility bridge connected")
                 .setContentIntent(content)
+                .addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent).build())
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
@@ -312,6 +327,20 @@ public final class AxService extends AccessibilityService {
         server = null;
         if (api != null) {
             api.stop();
+        }
+    }
+
+    /**
+     * The remote off switch: close the loopback port, drop the foreground
+     * notification, and turn the accessibility service off. Idempotent.
+     */
+    void stopBridge() {
+        stopServer();
+        exitForeground();
+        try {
+            disableSelf();
+        } catch (RuntimeException e) {
+            Log.e(TAG, "cannot disable the accessibility service", e);
         }
     }
 

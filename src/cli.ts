@@ -29,6 +29,7 @@ import {
   clickXY,
   clipboard,
   currentApp,
+  disableBridge,
   dumpTree,
   findBySid,
   gesture,
@@ -75,6 +76,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax init                                  create empty config
   ax doctor                                check app server, token, service state
   ax status                                /health summary
+  ax off [--json]                          stop the bridge and disable the accessibility service
   ax apps [--json]                         launchable packages
   ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
   ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
@@ -207,6 +209,73 @@ async function cmdStatus(rest: string[]): Promise<number> {
   const foreground = typeof health.foreground === "boolean" ? (health.foreground ? "on" : "off") : "unknown";
   log(`overlay  ${overlay}  foreground ${foreground}`);
   return agent.connected && agent.ready ? 0 : 3;
+}
+
+async function cmdOff(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["json"]);
+  if (parsed.positionals.length > 0) throw new UsageError("off takes no arguments");
+  const json = hasFlag(parsed.flags, "json");
+  const client = clientFromEnv();
+  const started = Date.now();
+  let pkg = "";
+  try {
+    await disableBridge(client);
+  } catch (err) {
+    // Only a transport failure means the bridge was already off; a rejected
+    // token is a real error, not proof that automation stopped.
+    if (
+      err instanceof BridgeError &&
+      err.code === "unreachable" &&
+      !/timed? ?out|timeout|abort/i.test(err.message)
+    ) {
+      const ms = Date.now() - started;
+      if (json) out(JSON.stringify({ ok: true, off: true, ms }) + "\n");
+      else log("bridge already off");
+      return 0;
+    }
+    if (err instanceof BridgeError && err.code === "unauthorized") {
+      if (json) {
+        out(JSON.stringify({ ok: false, off: false, code: "unauthorized", error: err.message }) + "\n");
+      } else {
+        log("ax: unauthorized: the bridge rejected the token");
+        log("hint: copy the token shown in axbridge and run `ax pair <token>` (or set AX_TOKEN)");
+      }
+      return 3;
+    }
+    throw err;
+  }
+  // The response is flushed before the device closes the port; poll /health in
+  // short probes so one HTTP timeout cannot consume the whole 3 s budget.
+  const deadline = Date.now() + 3000;
+  for (;;) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    try {
+      const health = await client.health(Math.min(remaining, 750));
+      if (health.agent.pkg) pkg = health.agent.pkg;
+    } catch (err) {
+      if (
+        err instanceof BridgeError &&
+        err.code === "unreachable" &&
+        !/timed? ?out|timeout|abort/i.test(err.message)
+      ) {
+        const ms = Date.now() - started;
+        if (json) out(JSON.stringify({ ok: true, off: true, ...(pkg ? { pkg } : {}), ms }) + "\n");
+        else log(`bridge off${pkg ? ` (was ${pkg})` : ""} after ${ms}ms`);
+        return 0;
+      }
+      // Still answering (e.g. 401) or a timeout: not proof of shutdown.
+      if (err instanceof BridgeError) break;
+      throw err;
+    }
+    const pause = Math.min(100, Math.max(0, deadline - Date.now()));
+    if (pause > 0) await sleep(pause);
+  }
+  const ms = Date.now() - started;
+  if (json) out(JSON.stringify({ ok: false, off: false, ...(pkg ? { pkg } : {}), ms }) + "\n");
+  else log("bridge still reachable after 3s");
+  return 1;
 }
 
 async function cmdApps(rest: string[]): Promise<number> {
@@ -1291,6 +1360,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdDoctor(rest);
     case "status":
       return cmdStatus(rest);
+    case "off":
+      return cmdOff(rest);
     case "apps":
       return cmdApps(rest);
     case "launch":

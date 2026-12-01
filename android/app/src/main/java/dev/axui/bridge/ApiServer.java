@@ -1,6 +1,8 @@
 package dev.axui.bridge;
 
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -305,6 +307,23 @@ final class ApiServer {
             JSONObject out = error("bad_request", "unknown op " + op);
             Json.put(out, "ms", 0L);
             exchange.sendJson(400, out);
+            return;
+        }
+        if ("disable".equals(op)) {
+            // Answered here, never queued: a wedged long op must not block the
+            // shutdown. The response is flushed before the server socket closes.
+            JSONObject out = Json.obj();
+            Json.put(out, "ok", true);
+            Json.put(out, "action", "disable");
+            Json.put(out, "disabling", true);
+            Json.put(out, "ms", 0L);
+            exchange.sendJson(200, out);
+            new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+                @Override
+                public void run() {
+                    service.stopBridge();
+                }
+            }, 100L);
             return;
         }
         JSONObject args = Json.optObj(body, "args");

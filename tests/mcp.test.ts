@@ -252,7 +252,7 @@ describe("ax mcp server", () => {
     const tools = await request(3, "tools/list");
     const toolDefs = list(obj(tools.result).tools).map(obj);
     const names = toolDefs.map((tool) => String(tool.name));
-    expect(names).toHaveLength(17);
+    expect(names).toHaveLength(18);
     for (const name of [
       "ax_screen",
       "ax_analyze",
@@ -266,6 +266,7 @@ describe("ax mcp server", () => {
       "ax_idle",
       "ax_act",
       "ax_windows",
+      "ax_off",
     ]) {
       expect(names).toContain(name);
     }
@@ -288,6 +289,12 @@ describe("ax mcp server", () => {
     expect(obj(byName.get("ax_launch")?.annotations).idempotentHint).toBe(false);
     expect(obj(byName.get("ax_screenshot")?.annotations).readOnlyHint).toBe(false);
     expect(obj(byName.get("ax_screenshot")?.annotations).destructiveHint).toBe(true);
+    expect(obj(byName.get("ax_off")?.annotations)).toMatchObject({
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
     for (const name of ["ax_status", "ax_windows", "ax_idle"]) {
       expect(obj(byName.get(name)?.annotations).openWorldHint).toBe(false);
     }
@@ -587,4 +594,36 @@ describe("ax mcp server", () => {
     }
     expect(trailing).toBe("");
   }, 30000);
+
+  test("ax_off stops the bridge and reports {off:true}", async () => {
+    const fake = await bridge();
+    const proc = Bun.spawn([process.execPath, CLI, "mcp"], {
+      env: envFor(fake),
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    procs.push(proc);
+    const nextLine = lineReader(proc.stdout);
+    const send = async (message: unknown): Promise<void> => {
+      proc.stdin.write(JSON.stringify(message) + "\n");
+      await proc.stdin.flush();
+    };
+    await send({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } },
+    });
+    expect(obj(JSON.parse(await nextLine())).result).toBeDefined();
+    await send({ jsonrpc: "2.0", method: "notifications/initialized" });
+    await send({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "ax_off", arguments: {} } });
+    const response = obj(JSON.parse(await nextLine()));
+    const result = obj(response.result);
+    expect(result.isError).toBe(false);
+    expect(obj(result.structuredContent)).toEqual({ off: true });
+    expect(fake.state.off).toBe(true);
+    proc.stdin.end();
+    expect(await proc.exited).toBe(0);
+  }, 15000);
 });

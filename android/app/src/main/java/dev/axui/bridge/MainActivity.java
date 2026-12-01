@@ -192,6 +192,13 @@ public final class MainActivity extends Activity {
         });
         add(overlay, 10);
 
+        TextView stopNote = new TextView(this);
+        stopNote.setText("Stop automation: tap Stop on the axbridge notification, or turn axbridge off in Accessibility settings.");
+        stopNote.setTextSize(15f);
+        stopNote.setTextColor(MUTED);
+        stopNote.setLineSpacing(dp(4), 1f);
+        add(stopNote, 24);
+
         TextView setup = new TextView(this);
         setup.setText(R.string.setup_text);
         setup.setTextSize(15f);

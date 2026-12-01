@@ -31,6 +31,20 @@ pm list packages | grep dev.axui.bridge
 While the service is enabled the bridge listens on `127.0.0.1:9318`. Disabling the
 service (or force-stopping the app) closes the port.
 
+### Stopping automation
+
+There are three equivalent off switches:
+
+1. `ax off` from Termux (or the `ax_off` MCP tool) — the remote switch. It answers
+   immediately, then closes the port and disables the service. It exits 0 once
+   `/health` stops answering (already off is also 0), 1 if still reachable after 3 s,
+   and 3 if the token is rejected.
+2. **Stop** on the ongoing `axbridge` notification.
+3. Settings → Accessibility → axbridge → Off.
+
+All three remove the foreground notification and close the port; re-enable from
+Settings (or set `enabled_accessibility_services` again over adb) to start the bridge.
+
 ### Foreground service and overlay
 
 The accessibility service enters the foreground on connect and keeps a low-importance

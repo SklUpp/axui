@@ -103,6 +103,14 @@ export const SCHEMA: SchemaDoc = {
       output: "stderr-human",
     },
     {
+      name: "off",
+      summary: "Shut down the bridge and turn the accessibility service off.",
+      usage: "ax off [--json]",
+      mutates: true,
+      flags: [JSON_FLAG],
+      output: "both",
+    },
+    {
       name: "apps",
       summary: "List launchable packages.",
       usage: "ax apps [--json]",

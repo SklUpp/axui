@@ -155,7 +155,7 @@ check("wait json", waited.code === 0 && waitDoc?.found === true, `code=${waited.
 
 const schema = await cli(["schema"]);
 const schemaDoc = json<{ commands: unknown[] }>(schema.out);
-check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 32, `code=${schema.code}`);
+check("schema catalog", schema.code === 0 && (schemaDoc?.commands.length ?? 0) === 33, `code=${schema.code}`);
 
 const current = await cli(["current", "--json"]);
 const currentDoc = json<{ pkg: string; activity: string }>(current.out);

@@ -40,7 +40,7 @@ final class Actions {
     static final String[] OPS = {
             "ping", "tree", "click", "setText", "swipe", "gesture", "key",
             "launch", "currentApp", "screenshot", "clipboard", "apps",
-            "idle", "act", "windows", "batch"
+            "idle", "act", "windows", "batch", "disable"
     };
 
     private static final long DEFAULT_CMD_TIMEOUT_MS = 10000L;

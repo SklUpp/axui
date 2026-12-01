@@ -42,7 +42,10 @@ The server runs only while the service is enabled: it is started in `onServiceCo
 `onUnbind`/`onDestroy`, so a listening port implies a live accessibility bridge.
 
 `/cmd` executes on a dedicated single-thread executor (so ops are serialized); `idle` runs on its own
-executor so a settling wait cannot block mutating ops. `ms` is server-side duration. `timeoutMs` (default
+executor so a settling wait cannot block mutating ops. `disable` is answered before the queue (so a
+wedged long op cannot block shutdown), then ~100 ms later the server socket closes, the foreground
+notification is removed, and the accessibility service turns itself off (`disableSelf()`); the port is
+gone afterwards, so a repeated call fails as unreachable. `ms` is server-side duration. `timeoutMs` (default
 10000, max 60000) bounds the wait; on expiry `504 {"ok":false,"code":"timeout"}`. Versions below 0.2.0
 do not know the `idle`/`act`/`windows` ops and answer `bad_request` `unknown op`.
 
@@ -135,6 +138,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `act` | see §4.1 | `{acted, verified, deduped?, observed, ms}` |
 | `windows` | `{}` | `{activeId, windows:[WindowInfo]}` |
 | `batch` | `{steps:[{op,args?}], continueOnError?, timeoutMs?}` | `{results:[{op,ok,result?,code?,error?,ms}], ok, ms, timedOut?}` |
+| `disable` | `{}` | `{ok:true, action:"disable", disabling:true, ms}` — then the port closes |
 
 `key` names: `back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown`.
 
@@ -228,6 +232,7 @@ ax pair <token>                          store token (also: AX_TOKEN / AX_URL en
 ax init                                  create empty config
 ax doctor                                check app server, token, service state, termux deps
 ax status                                /health summary
+ax off [--json]                          shut the bridge down (stop switch) and exit 0 once `/health` fails
 ax apps                                  launchable packages
 ax launch <pkg|label> [--timeout 10000]  start app and wait until its window is active
 ax tree [--json|--tree|--flat|--brief] [--depth N] [--all] [--interactive] [--since HASH]
@@ -253,6 +258,10 @@ ax flow run <flow.json> [--json] [--var k=v ...]
 ax scaffold [-o flow.json] [--force] [--json]
 ax shell
 ```
+
+`ax off` exits 0 once `/health` stops answering; a bridge that was already off also exits 0 (it prints
+`bridge already off`). It exits 1 if `/health` still answers after 3 s, 3 when the token is rejected,
+and 1 on a pre-v3 bridge that answers `unknown op` (the error says which APK version is needed).
 
 Selector flags build one AND-group: `--text S --text-contains S --text-regex S --id S --id-contains S
 --desc S --desc-contains S --cls S --pkg S --clickable --scrollable --editable --checked --enabled

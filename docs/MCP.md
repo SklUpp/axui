@@ -45,6 +45,7 @@ version: "0.1.0"}`, and `instructions`. `notifications/initialized` is silent an
 | `ax_windows`    | List accessibility windows and the active one        | read-only, idempotent                  | — |
 | `ax_apps`       | List launchable packages                             | read-only, idempotent                  | — |
 | `ax_status`     | Bridge/service health                               | read-only, idempotent                  | — |
+| `ax_off`        | Stop the bridge, close the port, disable the service | destructive, idempotent, not open-world | — |
 | `ax_screenshot` | PNG as MCP image content; optional file save         | not read-only, destructive (overwrites `path`), idempotent | `path`, `scale` |
 | `ax_click`      | Click a key, coordinates, or first selector match    | destructive, not idempotent            | `key` \| `xy` \| selector |
 | `ax_type`       | Type into a key, selector match, or focused editor   | destructive, not idempotent            | `text` (payload), `key` \| selector |
@@ -58,7 +59,7 @@ Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `type: "object"` with `$defs` merged at that root, so SDK validators accept
 `tools/list`; additional root keywords are allowed (`ax_tree` uses a root-level
 `anyOf` to require either a full tree or a brief `items` list). `openWorldHint` is `false` for the local-only reads
-`ax_status`, `ax_windows`, and `ax_idle`, and `true` for tools that drive or read the
+`ax_status`, `ax_windows`, `ax_idle`, and `ax_off`, and `true` for tools that drive or read the
 device. Tree nodes are strict (`key`, `sid`, `cls`, `text`, `desc`, `bounds`,
 `children` required); `ax_tree` accepts the bridge's `root: {}` through an explicit
 empty-object branch, which clients should treat as an empty tree.

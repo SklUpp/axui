@@ -122,6 +122,7 @@ export interface OpArgs {
   act: ActArgs;
   windows: Record<string, never>;
   batch: BatchArgs;
+  disable: Record<string, never>;
 }
 
 export type BatchOp =

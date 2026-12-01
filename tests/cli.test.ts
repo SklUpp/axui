@@ -76,8 +76,8 @@ const bridges: FakeBridge[] = [];
 
 // Integration tests use a real loopback server; wait for it to accept
 // connections instead of guessing a startup delay.
-async function bridge(token?: string): Promise<FakeBridge> {
-  const fake = startFakeBridge(token === undefined ? {} : { token });
+async function bridge(token?: string, opts: { legacyOps?: boolean } = {}): Promise<FakeBridge> {
+  const fake = startFakeBridge({ ...opts, ...(token === undefined ? {} : { token }) });
   bridges.push(fake);
   const deadline = Date.now() + 2000;
   for (;;) {
@@ -529,6 +529,68 @@ describe("ax CLI", () => {
     expect(result.stdout).toBe("");
     expect(result.stderr.toLowerCase()).toContain("unauthorized");
     expect(result.stderr).toContain("ax pair");
+  });
+
+  test("off shuts the bridge down and emits one JSON document", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const result = await runCli(["off", "--json"], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    const lines = result.stdout.trim().split("\n");
+    expect(lines).toHaveLength(1);
+    const doc = obj(JSON.parse(lines[0] ?? ""));
+    expect(doc.ok).toBe(true);
+    expect(doc.off).toBe(true);
+    expect(typeof doc.ms).toBe("number");
+    expect(fake.state.off).toBe(true);
+
+    const status = await runCli(["status"], env);
+    expect(status.code).toBe(3);
+  });
+
+  test("off against an unreachable bridge exits 0", async () => {
+    const fake = await bridge();
+    const env = { ...envFor(fake), AX_URL: "http://127.0.0.1:1" };
+    const json = await runCli(["off", "--json"], env);
+    expect(json.code).toBe(0);
+    expect(json.stderr).toBe("");
+    const doc = obj(JSON.parse(json.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.off).toBe(true);
+    expect(typeof doc.ms).toBe("number");
+
+    const human = await runCli(["off"], env);
+    expect(human.code).toBe(0);
+    expect(human.stdout).toBe("");
+    expect(human.stderr).toContain("already off");
+  });
+
+  test("off with a wrong token exits 3 and leaves the bridge running", async () => {
+    const fake = await bridge();
+    const result = await runCli(["off", "--json"], envFor(fake, "ffffffffffffffff"));
+    expect(result.code).toBe(3);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(false);
+    expect(doc.off).toBe(false);
+    expect(doc.code).toBe("unauthorized");
+    expect(fake.state.off).toBe(false);
+  });
+
+  test("off on an old bridge reports the unsupported op", async () => {
+    const fake = await bridge(undefined, { legacyOps: true });
+    const result = await runCli(["off", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(false);
+    expect(doc.code).toBe("unsupported");
+    expect(fake.state.off).toBe(false);
+  });
+
+  test("off rejects extra arguments as usage", async () => {
+    const fake = await bridge();
+    const result = await runCli(["off", "extra"], envFor(fake));
+    expect(result.code).toBe(2);
   });
 
   test("unknown flag exits 2 with usage", async () => {

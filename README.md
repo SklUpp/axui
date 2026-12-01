@@ -78,6 +78,7 @@ warn on stderr and never fail the command.
 | `ax init` | Create an empty config file. |
 | `ax doctor` | Check the bridge server, token, service state and Termux prerequisites. |
 | `ax status` | Print a `/health` summary. |
+| `ax off [--json]` | Stop the bridge and turn the accessibility service off; exits 0 once `/health` fails (already off is also 0) and 1 if still reachable after 3 s. |
 | `ax apps` | List launchable packages. |
 | `ax launch <pkg\|label> [--timeout 10000]` | Start an app and wait until its window is active. |
 | `ax tree [--json\|--tree\|--flat\|--brief] [--depth N] [--all] [--interactive] [--since HASH]` | Dump the accessibility tree; `--interactive` prunes to actionable nodes, `--since` adds a sid delta or `unchanged:true`. |
@@ -164,7 +165,7 @@ ax find --text Login --all --json | jq 'length'
 - `ax mcp` — an MCP stdio server (`initialize`, `tools/list`, `tools/call`). The main
   tools are `ax_analyze` and `ax_do` (structured `steps` array); low-level tools such as
   `ax_screen`, `ax_tree`, `ax_find`, `ax_click`, `ax_type`, `ax_swipe`, `ax_key`,
-  `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_act`,
+  `ax_launch`, `ax_wait`, `ax_screenshot`, `ax_apps`, `ax_status`, `ax_off`, `ax_act`,
   `ax_windows`, and `ax_idle` remain available as escape hatches.
 
 Mutating commands `click`, `type`, `swipe`, `key`, `launch`, and `shot` accept

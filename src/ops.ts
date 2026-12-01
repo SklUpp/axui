@@ -44,6 +44,12 @@ export function checkResult(res: { ok: boolean; code?: string; error?: string })
   if (!res.ok) throw new OpError(res.code ?? "device_error", res.error ?? "operation failed");
 }
 
+/** Sends the `disable` op (protocol v3.1); maps an old bridge's "unknown op". */
+export async function disableBridge(client: BridgeClient): Promise<void> {
+  const res = await client.call("disable", {}, 5000);
+  checkV3Result(res, "disable");
+}
+
 /** Maps an old bridge's "unknown op" reply to an actionable unsupported error. */
 function checkV3Result(res: { ok: boolean; code?: string; error?: string }, op: string): void {
   if (!res.ok && res.code === "bad_request" && (res.error ?? "").toLowerCase().includes("unknown op")) {

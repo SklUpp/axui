@@ -86,8 +86,8 @@ export class BridgeClient {
     }
   }
 
-  async health(): Promise<Health> {
-    const res = await this.request("/health", { method: "GET" }, 5000);
+  async health(timeoutMs = 5000): Promise<Health> {
+    const res = await this.request("/health", { method: "GET" }, timeoutMs);
     if (res.status === 401) throw new BridgeError("bridge rejected the token", "unauthorized", 401);
     const body = await this.readJson(res);
     if (!body || typeof body !== "object") {

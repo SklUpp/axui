@@ -13,6 +13,7 @@ import {
   clickKey,
   clickSelector,
   clickXY,
+  disableBridge,
   dumpTree,
   launchApp,
   pressKey,
@@ -51,7 +52,8 @@ const INSTRUCTIONS =
   "bounded, prefers unique selectors, retries one alternate, and verifies every action. Use the " +
   "low-level tools (ax_tree, ax_find, ax_click, ax_type, ax_act, ...) only when ax_do cannot " +
   "express the intent. Actions change real device state; ask the user before destructive or " +
-  "irreversible steps (purchases, deletion, sending messages).";
+  "irreversible steps (purchases, deletion, sending messages). ax_off is the stop switch: it " +
+  "closes the bridge and turns the accessibility service off.";
 
 const KEY_NAMES: KeyName[] = [
   "back",
@@ -677,6 +679,20 @@ const TOOLS: ToolDef[] = [
     annotations: annotations(true, false, true, false),
   },
   {
+    name: "ax_off",
+    title: "Stop bridge",
+    description:
+      "The stop switch: shut the bridge down, close the loopback port, and turn the accessibility service off. Idempotent; use it whenever automation must end.",
+    inputSchema: objectSchema({}),
+    outputSchema: {
+      type: "object",
+      properties: { off: BOOLEAN },
+      required: ["off"],
+      additionalProperties: false,
+    },
+    annotations: annotations(false, true, true, false),
+  },
+  {
     name: "ax_idle",
     title: "Wait for idle",
     description:
@@ -1036,6 +1052,21 @@ async function callTool(
         package: health.agent.pkg,
         device: { sdk: health.agent.sdk, model: health.agent.model },
       });
+    }
+    case "ax_off": {
+      try {
+        await disableBridge(client);
+      } catch (err) {
+        // Already unreachable means already off; a timeout proves nothing.
+        if (
+          !(err instanceof BridgeError) ||
+          err.code !== "unreachable" ||
+          /timed? ?out|timeout|abort/i.test(err.message)
+        ) {
+          throw err;
+        }
+      }
+      return outcome({ off: true });
     }
     case "ax_idle": {
       const timeoutMs = timeoutArg(args, "timeoutMs") ?? 2000;

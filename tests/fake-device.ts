@@ -36,6 +36,7 @@ export interface FakeState {
   emptyHash: boolean;
   renamed: boolean;
   featureOn: boolean;
+  off: boolean;
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -58,6 +59,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     emptyHash: false,
     renamed: false,
     featureOn: false,
+    off: false,
     ...overrides,
   };
 }
@@ -509,6 +511,9 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
   switch (op) {
     case "ping":
       return { ok: true, value: { ready: true, sdk: 31, model: "fake-2109119DG", version: "0.2.0" } };
+    case "disable":
+      state.off = true;
+      return { ok: true, value: { action: "disable", disabling: true } };
     case "tree": {
       const visibleOnly = boolOf(args, "visibleOnly") !== false;
       const interactiveOnly = boolOf(args, "interactiveOnly") === true;
@@ -952,6 +957,16 @@ export function startFakeBridge(
   const json = (body: unknown, status = 200): Response =>
     new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+  let stopped = false;
+  // The device closes the port shortly after answering `disable`.
+  const shutdown = (delayMs: number): void => {
+    setTimeout(() => {
+      if (stopped) return;
+      stopped = true;
+      void server.stop(true);
+    }, delayMs);
+  };
+
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -1006,7 +1021,10 @@ export function startFakeBridge(
         if (!op || !(op in OP_NAMES)) {
           return json({ ok: false, code: "bad_request", error: "unknown op" }, 400);
         }
-        if (legacyOps && (op === "idle" || op === "act" || op === "windows" || op === "batch")) {
+        if (
+          legacyOps &&
+          (op === "idle" || op === "act" || op === "windows" || op === "batch" || op === "disable")
+        ) {
           return json({ ok: false, code: "bad_request", error: `unknown op ${op}` }, 400);
         }
         const args =
@@ -1018,6 +1036,13 @@ export function startFakeBridge(
         const result = handleOp(state, op, args);
         emitInputFor(op, args, result, beforeRoot);
         noticeUi();
+        if (op === "disable" && result.ok) {
+          shutdown(50);
+          return json(
+            { ok: true, action: "disable", disabling: true, ms: Date.now() - started },
+            200,
+          );
+        }
         if (op === "click" && malformedClick && result.ok) {
           return json({ ...result, value: {}, ms: Date.now() - started });
         }
@@ -1033,7 +1058,9 @@ export function startFakeBridge(
     state,
     events,
     stop() {
-      server.stop(true);
+      if (stopped) return;
+      stopped = true;
+      void server.stop(true);
     },
   };
 }
@@ -1077,4 +1104,5 @@ const OP_NAMES: Record<OpName, true> = {
   act: true,
   windows: true,
   batch: true,
+  disable: true,
 };

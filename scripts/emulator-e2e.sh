@@ -15,6 +15,27 @@ ok() { echo "PASS: $*"; }
 
 ax() { bun src/cli.ts "$@"; }
 
+# Same two settings `ax off` later has to undo; reused for the re-enable check.
+enable_service() {
+  adb shell settings put secure enabled_accessibility_services "$SERVICE"
+  adb shell settings put secure accessibility_enabled 1
+}
+
+# The bridge answers 401 without a token once the socket is bound.
+wait_for_bridge() {
+  local code=000
+  for _ in $(seq 1 90); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health" || true)
+    [ "$code" = "401" ] && return 0
+    sleep 1
+  done
+  echo "--- accessibility state" >&2
+  adb shell dumpsys accessibility 2>/dev/null | grep -iE "axbridge|enabled services" | head -10 >&2 || true
+  echo "--- recent logcat" >&2
+  adb logcat -d -t 400 2>/dev/null | grep -iE "axui|axbridge|AndroidRuntime" | tail -30 >&2 || true
+  fail "bridge is not listening (last HTTP $code)"
+}
+
 echo "== install $APK"
 adb install -r "$APK" >/dev/null
 adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
@@ -24,8 +45,7 @@ adb shell settings put global transition_animation_scale 0
 adb shell settings put global animator_duration_scale 0
 
 echo "== enable accessibility service"
-adb shell settings put secure enabled_accessibility_services "$SERVICE"
-adb shell settings put secure accessibility_enabled 1
+enable_service
 # SYSTEM_ALERT_WINDOW is an explicit background-activity-launch exemption on
 # API 29+; without it launches from Settings' Accessibility page can be blocked.
 adb shell appops set "$PKG" SYSTEM_ALERT_WINDOW allow || true
@@ -33,19 +53,7 @@ adb shell am start -n "$PKG/.MainActivity" >/dev/null
 
 echo "== forward the loopback port and wait for the bridge"
 adb forward tcp:9318 tcp:9318 >/dev/null
-code=000
-for _ in $(seq 1 90); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/health" || true)
-  [ "$code" = "401" ] && break
-  sleep 1
-done
-if [ "$code" != "401" ]; then
-  echo "--- accessibility state" >&2
-  adb shell dumpsys accessibility 2>/dev/null | grep -iE "axbridge|enabled services" | head -10 >&2 || true
-  echo "--- recent logcat" >&2
-  adb logcat -d -t 400 2>/dev/null | grep -iE "axui|axbridge|AndroidRuntime" | tail -30 >&2 || true
-  fail "bridge is not listening (last HTTP $code)"
-fi
+wait_for_bridge
 
 TOKEN=$(adb shell run-as "$PKG" cat shared_prefs/axbridge.xml | tr -d '\r' \
   | sed -n 's/.*name="token">\([0-9a-f]\{16\}\)<.*/\1/p')
@@ -99,6 +107,12 @@ ax batch --json "$BATCH_JSON" >"$WORK/batch.out" || fail "batch failed: $(cat "$
 jq -e '.ok == true and (.results | length == 3) and ([.results[].ok] | all)' "$WORK/batch.out" >/dev/null \
   || fail "batch json: $(cat "$WORK/batch.out")"
 
+# `key back` leaves a transitional screen; wait for the bridge window and its
+# self-test input again before reading keys from that tree.
+ax launch "$PKG" >/dev/null || fail "relaunch after batch failed"
+ax wait --json --desc selftest-input --timeout 10000 | jq -e '.found == true' >/dev/null \
+  || fail "selftest input did not return after batch"
+
 ALIAS_INPUT_KEY=$(ax tree --json | jq -r '[.root | recurse(.children[]?) | select(.desc == "selftest-input")][0].key')
 [ -n "$ALIAS_INPUT_KEY" ] && [ "$ALIAS_INPUT_KEY" != "null" ] || fail "selftest input key missing"
 ALIAS_JSON=$(jq -nc --arg c "$CLICK_KEY" --arg i "$ALIAS_INPUT_KEY" \
@@ -107,7 +121,9 @@ ax batch --json "$ALIAS_JSON" >"$WORK/batch-alias.out" || fail "alias batch fail
 jq -e '.ok == true and ([.results[].ok] | all) and ([.results[].op] == ["setText","click"])' \
   "$WORK/batch-alias.out" >/dev/null || fail "alias batch json: $(cat "$WORK/batch-alias.out")"
 sleep 1
-ax launch "$PKG" >/dev/null || fail "relaunch after batch failed"
+ax launch "$PKG" >/dev/null || fail "relaunch after alias batch failed"
+ax wait --json --desc selftest-input --timeout 10000 | jq -e '.found == true' >/dev/null \
+  || fail "selftest input did not return after alias batch"
 ok "batch"
 
 echo "== setText on the self-test input"
@@ -195,7 +211,7 @@ ax do "open Settings; click Open accessibility settings" --dry-run --json | jq -
 ok "analyze/do"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 32' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 33' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
@@ -261,5 +277,20 @@ ok "scaffold"
 echo "== unauthorized token is rejected"
 if AX_TOKEN=bad ax status >/dev/null 2>&1; then fail "bad token was accepted"; fi
 ok "unauthorized"
+
+echo "== off switch (runs last: the bench in the same CI job needs the bridge back)"
+ax off --json >"$WORK/off.json" 2>"$WORK/off.err" || fail "ax off failed: $(cat "$WORK/off.err")"
+jq -e '.ok == true and .off == true' "$WORK/off.json" >/dev/null || fail "off json: $(cat "$WORK/off.json")"
+if ax status >/dev/null 2>&1; then fail "bridge still answered after ax off"; fi
+if curl -s -o /dev/null --max-time 2 "$BASE/health"; then fail "/health still reachable after ax off"; fi
+ok "off"
+
+echo "== re-enable the service after the off switch"
+enable_service
+adb shell am start -n "$PKG/.MainActivity" >/dev/null
+adb forward tcp:9318 tcp:9318 >/dev/null
+wait_for_bridge
+ax status >/dev/null || fail "status after re-enable failed"
+ok "re-enable"
 
 echo "EMULATOR E2E PASS"
