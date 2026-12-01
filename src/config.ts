@@ -2,6 +2,8 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { UsageError } from "./args.ts";
+
 export interface Config {
   url: string;
   token: string;
@@ -31,7 +33,7 @@ function parse(raw: string): Partial<Config> {
   }
 }
 
-export function loadConfig(): Config {
+function readConfig(): Config {
   let file: Partial<Config> = {};
   try {
     file = parse(readFileSync(configPath(), "utf8"));
@@ -44,9 +46,44 @@ export function loadConfig(): Config {
   };
 }
 
+/** Loopback hosts only: 127.0.0.0/8, ::1, localhost. */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (host === "localhost" || host === "::1" || host === "[::1]") return true;
+  const octets = host.split(".");
+  if (octets.length !== 4) return false;
+  const parts = octets.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : Number.NaN));
+  return parts[0] === 127 && parts.every((part) => Number.isInteger(part) && part >= 0 && part <= 255);
+}
+
+/**
+ * The token is a bearer secret, so refuse to hand it to a non-loopback URL
+ * unless the operator explicitly opted in.
+ */
+function assertLoopbackUrl(url: string): void {
+  if (process.env.AX_ALLOW_REMOTE === "1") return;
+  let hostname: string;
+  try {
+    hostname = new URL(url).hostname;
+  } catch {
+    return;
+  }
+  if (isLoopbackHost(hostname)) return;
+  throw new UsageError(
+    `refusing to send the bridge token to ${url}: AX_URL must be loopback (127.0.0.1, ::1, localhost); set AX_ALLOW_REMOTE=1 to override`,
+  );
+}
+
+export function loadConfig(): Config {
+  const cfg = readConfig();
+  assertLoopbackUrl(cfg.url);
+  return cfg;
+}
+
 /** Writes only the given fields; keeps the file mode at 0600. */
 export function saveConfig(patch: Partial<Config>): Config {
-  const current = loadConfig();
+  // Recovery path: do not reject an existing remote AX_URL when re-pairing.
+  const current = readConfig();
   const next: Config = { url: patch.url ?? current.url, token: patch.token ?? current.token };
   mkdirSync(configDir(), { recursive: true });
   const path = configPath();

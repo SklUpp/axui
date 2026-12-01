@@ -74,7 +74,11 @@ ax pair 0123456789abcdef
 ```
 
 - Writes `~/.config/axui/config.json` with mode `0600` (directory created if needed).
+- `ax pair` keeps the existing URL, including a remote one; run `ax init` or set a loopback
+  `AX_URL` to recover if a remote URL was saved.
 - Environment overrides: `AX_TOKEN`, `AX_URL` (default `http://127.0.0.1:9318`).
+  `AX_URL` must be loopback (127.0.0.0/8, `::1`, `localhost`); non-loopback hosts are
+  rejected with a usage error unless `AX_ALLOW_REMOTE=1`.
 - `AX_CONFIG_DIR` relocates the config directory.
 - Every request sends `x-ax-token`; a missing/wrong token returns
   `401 {"ok":false,"code":"unauthorized"}` and the CLI reports it.

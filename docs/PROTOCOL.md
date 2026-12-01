@@ -10,9 +10,12 @@ ax CLI (Bun, Termux) ──HTTP 127.0.0.1:9318──▶ axbridge APK
 
 Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes; keep them in sync.
 
-- Base URL: `http://127.0.0.1:9318` (configurable `AX_URL`).
+- Base URL: `http://127.0.0.1:9318` (configurable `AX_URL`; loopback only — non-loopback
+  hosts are rejected with a usage error unless `AX_ALLOW_REMOTE=1`).
 - Auth: every request carries `x-ax-token: <token>`. 16 hex chars, generated on first app start,
-  shown in the app. `ax pair <token>` stores it in `~/.config/axui/config.json` (mode 0600).
+  shown in the app. `ax pair <token>` stores it in `~/.config/axui/config.json` (mode 0600)
+  and preserves the existing URL, even a remote one; run `ax init` (or set a loopback
+  `AX_URL`) to recover from that state.
   Missing/wrong token → `401 {"ok":false,"code":"unauthorized"}`.
 - JSON UTF-8, `content-type: application/json`. All responses carry `ok`; failures also carry
   `code` and `error`.
@@ -48,8 +51,9 @@ meant to cover). `disable` answers immediately; ~100 ms later the server socket 
 foreground notification is removed, and the accessibility service turns itself off
 (`disableSelf()`); the port is gone afterwards, so a repeated call fails as unreachable. `ms` is
 server-side duration. `timeoutMs` (default 10000, max 60000) bounds the wait; on expiry
-`504 {"ok":false,"code":"timeout"}`. Versions below 0.2.0 do not know the `idle`/`act`/`windows`
-ops and answer `bad_request` `unknown op`.
+`504 {"ok":false,"code":"timeout"}`; a command still queued behind another is discarded and
+will not run later, while an op that is already running may still finish. Versions below
+0.2.0 do not know the `idle`/`act`/`windows` ops and answer `bad_request` `unknown op`.
 
 `/events`: ring buffer of the last 200 events. `since` is exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.

@@ -116,47 +116,48 @@ final class UiTree {
     }
 
     static AccessibilityNodeInfo activeRoot(AccessibilityService service) {
+        String ownPkg = ownPackage(service);
+        List<AccessibilityWindowInfo> windows = null;
+        try {
+            windows = service.getWindows();
+        } catch (RuntimeException ignored) {
+            windows = null;
+        }
         AccessibilityNodeInfo root = null;
         try {
             root = service.getRootInActiveWindow();
         } catch (RuntimeException ignored) {
             root = null;
         }
-        if (root != null) {
+        if (isForeignRoot(root, ownPkg) && !isOverlayRoot(root, windows)) {
             return root;
         }
         try {
-            List<AccessibilityWindowInfo> windows = service.getWindows();
             if (windows != null) {
-                AccessibilityWindowInfo best = null;
+                AccessibilityNodeInfo best = null;
+                int bestRank = 0;
                 for (int i = 0; i < windows.size(); i++) {
                     AccessibilityWindowInfo window = windows.get(i);
-                    if (window == null) {
-                        continue;
-                    }
-                    if (window.isActive()) {
-                        best = window;
-                        break;
-                    }
-                    if (best == null && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
-                        best = window;
-                    }
-                }
-                if (best != null) {
-                    AccessibilityNodeInfo candidate = best.getRoot();
-                    if (candidate != null) {
-                        return candidate;
-                    }
-                }
-                for (int i = 0; i < windows.size(); i++) {
-                    AccessibilityWindowInfo window = windows.get(i);
-                    if (window == null) {
+                    if (window == null || isAccessibilityOverlay(window)) {
                         continue;
                     }
                     AccessibilityNodeInfo candidate = window.getRoot();
-                    if (candidate != null) {
-                        return candidate;
+                    if (!isForeignRoot(candidate, ownPkg)) {
+                        continue;
                     }
+                    int rank;
+                    if (window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION) {
+                        rank = window.isActive() ? 5 : window.isFocused() ? 4 : 3;
+                    } else {
+                        rank = window.isActive() ? 2 : 1;
+                    }
+                    if (rank > bestRank) {
+                        best = candidate;
+                        bestRank = rank;
+                    }
+                }
+                if (best != null) {
+                    return best;
                 }
             }
         } catch (RuntimeException ignored) {
@@ -165,12 +166,47 @@ final class UiTree {
         return null;
     }
 
+    /** The bridge package owns lock/HUD windows that must never become the dump. */
+    private static String ownPackage(AccessibilityService service) {
+        String pkg = service.getPackageName();
+        return pkg == null ? "" : pkg;
+    }
+
+    private static boolean isForeignRoot(AccessibilityNodeInfo root, String ownPkg) {
+        return root != null && (ownPkg.isEmpty() || !ownPkg.equals(text(root.getPackageName())));
+    }
+
+    /** Third-party accessibility overlays must not become the dump root either. */
+    private static boolean isOverlayRoot(AccessibilityNodeInfo root, List<AccessibilityWindowInfo> windows) {
+        if (windows == null) {
+            return false;
+        }
+        int id;
+        try {
+            id = root.getWindowId();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+        for (int i = 0; i < windows.size(); i++) {
+            AccessibilityWindowInfo window = windows.get(i);
+            if (window != null && window.getId() == id) {
+                return isAccessibilityOverlay(window);
+            }
+        }
+        return false;
+    }
+
+    private static boolean isAccessibilityOverlay(AccessibilityWindowInfo window) {
+        return window.getType() == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY;
+    }
+
     /**
      * Root of an application window, preferring the active one. System windows
      * (notification shade, IME, permission dialogs) can own the active root; the
      * "current app" must not become com.android.systemui because of them.
      */
     static AccessibilityNodeInfo applicationRoot(AccessibilityService service) {
+        String ownPkg = ownPackage(service);
         try {
             List<AccessibilityWindowInfo> windows = service.getWindows();
             if (windows != null) {
@@ -182,7 +218,7 @@ final class UiTree {
                         continue;
                     }
                     AccessibilityNodeInfo root = window.getRoot();
-                    if (root == null) {
+                    if (!isForeignRoot(root, ownPkg)) {
                         continue;
                     }
                     if (window.isActive()) {

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { PKG, SERVICE_PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -669,6 +669,25 @@ describe("ax CLI", () => {
     const again = await runCli(["lock", "off", "--json"], env);
     expect(again.code).toBe(0);
     expect(JSON.parse(again.stdout)).toEqual({ locked: false, overlay: null });
+  });
+
+  test("inspect keeps the app tree while the lock overlay window is active", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const on = await runCli(["lock", "on", "--json"], env);
+    expect(on.code).toBe(0);
+
+    const windows = await runCli(["inspect", "--windows", "--json"], env);
+    expect(windows.code).toBe(0);
+    const listed = list(obj(JSON.parse(windows.stdout)).windows).map(obj);
+    const overlay = listed.find((w) => w.pkg === SERVICE_PKG);
+    expect(overlay?.typeName).toBe("accessibilityOverlay");
+    expect(overlay?.active).toBe(false);
+    expect(listed.find((w) => w.pkg === PKG)?.active).toBe(true);
+
+    const tree = await runCli(["inspect", "--json"], env);
+    expect(tree.code).toBe(0);
+    expect(obj(JSON.parse(tree.stdout)).pkg).toBe(PKG);
   });
 
   test("lock without a usable overlay exits 1", async () => {

@@ -388,7 +388,7 @@ final class Actions {
         if (key == null || key.isEmpty()) {
             return Result.fail("bad_request", "click needs key or x,y", 400);
         }
-        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        AccessibilityNodeInfo root = activeRoot();
         if (root == null) {
             return Result.fail("device_error", "no active window");
         }
@@ -445,7 +445,7 @@ final class Actions {
         boolean clear = Boolean.TRUE.equals(Json.optBool(a, "clear"));
         String key = Json.optString(a, "key");
 
-        AccessibilityNodeInfo root = service.getRootInActiveWindow();
+        AccessibilityNodeInfo root = activeRoot();
         if (root == null) {
             return Result.fail("device_error", "no active window");
         }
@@ -784,7 +784,7 @@ final class Actions {
         }
         if (root != null) {
             CharSequence pkg = root.getPackageName();
-            if (pkg != null && pkg.length() > 0) {
+            if (pkg != null && pkg.length() > 0 && !pkg.toString().equals(service.getPackageName())) {
                 return pkg.toString();
             }
         }

@@ -67,7 +67,7 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 | `ax lock on\|off`, `ax disable` | Block input; stop the bridge remotely |
 | `ax status`, `ax doctor` | Health and diagnostics (`--json`) |
 
-Output: human text on stderr, `--json` on stdout. Exit codes: `0` ok, `1` device/operation, `2` usage, `3` unreachable/unauthorized, `4` timeout, `5` failed verification. Set `AX_URL` / `AX_TOKEN` to override the config; `AX_TRACE=/path.jsonl` logs every device call.
+Output: human text on stderr, `--json` on stdout. Exit codes: `0` ok, `1` device/operation, `2` usage, `3` unreachable/unauthorized, `4` timeout, `5` failed verification. Set `AX_URL` / `AX_TOKEN` to override the config; `AX_URL` must be loopback (127.0.0.0/8, `::1`, `localhost`) unless `AX_ALLOW_REMOTE=1`; `AX_TRACE=/path.jsonl` logs every device call.
 
 ## Requirements
 

@@ -161,8 +161,10 @@ ax script login.js
   OEM builds still refuse. `ax screenshot` returns `unsupported`/`permission` otherwise.
 - **Clipboard**: reading on API 29+ without window focus may return an empty string.
 - **One command in flight.** Device ops run on a single executor; a long `launch` blocks
-  other commands until it finishes or times out. `lock` (like `disable`) is answered off
-  that queue, and `idle` has its own executor.
+  other commands until it finishes or times out. On timeout a command still queued behind
+  it is discarded and will not run, but an op already running may finish after the caller
+  gets `504`. `lock` (like `disable`) is answered off that queue, and `idle` has its own
+  executor.
 - **`expect` guard is strict.** A keyed click re-checks `text`/`id`/`cls`/`bounds`; if the
   layout moved, the CLI re-dumps and retries (exit 1 after `--timeout`).
 - **Bounded HTTP pool (32 connections).** Many simultaneous `/events` long-polls can

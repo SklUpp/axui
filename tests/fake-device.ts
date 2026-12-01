@@ -15,6 +15,7 @@ import type {
 
 export const PKG = "com.example.app";
 export const SETTINGS = "com.android.settings";
+export const SERVICE_PKG = "dev.axui.bridge";
 export const TOKEN = "0123456789abcdef";
 
 export interface FakeState {
@@ -731,12 +732,31 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       const waitedMs = state.idleStable ? quietMs : timeoutMs;
       return { ok: true, value: { stable: state.idleStable, hash, waitedMs } };
     }
-    case "windows":
+    case "windows": {
+      // The lock overlay is a real accessibility window; like the device it is
+      // not focusable, so the application window underneath stays active and
+      // tree dumps can keep targeting the app.
+      if (state.lock !== null && state.lock.expiresAt <= Date.now()) state.lock = null;
+      const overlayActive = state.lock !== null;
       return {
         ok: true,
         value: {
           activeId: 1,
           windows: [
+            ...(overlayActive
+              ? [
+                  {
+                    id: 2,
+                    type: 4,
+                    typeName: "accessibilityOverlay",
+                    active: false,
+                    focused: false,
+                    pkg: SERVICE_PKG,
+                    title: "",
+                    bounds: [0, 0, SCREEN.width, SCREEN.height],
+                  },
+                ]
+              : []),
             {
               id: 1,
               type: 1,
@@ -750,6 +770,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
           ],
         },
       };
+    }
     case "act": {
       const action = textOf(args, "action");
       if (!action) return { ok: false, code: "bad_request", error: "action required" };

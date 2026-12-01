@@ -12,6 +12,8 @@ ax status        # health summary; exits 3 when the service is not ready
 ```
 
 A token comes from the app or `ax pair <token>`; `AX_URL`/`AX_TOKEN` override config.
+`AX_URL` must be loopback (127.0.0.0/8, `::1`, `localhost`); the CLI refuses to send the
+token to any other host unless `AX_ALLOW_REMOTE=1` is set.
 `AX_TRACE=/path/calls.jsonl` appends one JSON line per device call (`ts, op, ms, ok,
 code, bytes`); trace I/O errors are stderr warnings only.
 
