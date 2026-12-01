@@ -73,6 +73,69 @@ afterEach(() => {
   for (const fake of bridges.splice(0)) fake.stop();
 });
 
+interface McpSession {
+  send(message: unknown): Promise<void>;
+  request(id: number, method: string, params?: unknown): Promise<Record<string, unknown>>;
+  callTool(id: number, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>>;
+  end(): Promise<number>;
+}
+
+/** Minimal JSON-RPC driver for focused tests; responses arrive in request order. */
+function startMcp(fake: FakeBridge): McpSession {
+  const proc = Bun.spawn([process.execPath, CLI, "mcp"], {
+    env: envFor(fake),
+    stdin: "pipe",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  procs.push(proc);
+  const nextLine = lineReader(proc.stdout);
+  const send = async (message: unknown): Promise<void> => {
+    proc.stdin.write(JSON.stringify(message) + "\n");
+    await proc.stdin.flush();
+  };
+  const request = async (
+    id: number,
+    method: string,
+    params?: unknown,
+  ): Promise<Record<string, unknown>> => {
+    await send({ jsonrpc: "2.0", id, method, params });
+    return obj(JSON.parse(await nextLine()));
+  };
+  const callTool = async (
+    id: number,
+    name: string,
+    args: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> => {
+    const response = await request(id, "tools/call", { name, arguments: args });
+    return obj(response.result);
+  };
+  return {
+    send,
+    request,
+    callTool,
+    async end(): Promise<number> {
+      proc.stdin.end();
+      return proc.exited;
+    },
+  };
+}
+
+async function initialized(fake: FakeBridge): Promise<McpSession> {
+  const session = startMcp(fake);
+  await session.request(1, "initialize", {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    clientInfo: { name: "test", version: "0" },
+  });
+  await session.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+  return session;
+}
+
+function errorBody(result: Record<string, unknown>): Record<string, unknown> {
+  return obj(JSON.parse(String(obj(list(result.content)[0]).text)));
+}
+
 function jsonTypeOf(value: unknown): string {
   if (value === null) return "null";
   if (Array.isArray(value)) return "array";
@@ -281,6 +344,10 @@ describe("ax mcp server", () => {
       schemas.set(String(tool.name), obj(tool.outputSchema));
     }
     const byName = new Map(toolDefs.map((tool) => [String(tool.name), tool]));
+    const actInput = obj(obj(byName.get("ax_act")?.inputSchema).properties);
+    expect(actInput.xy).toBeUndefined();
+    expect(actInput.confirm).toBeDefined();
+    expect(obj(obj(byName.get("ax_inspect")?.inputSchema).properties).since).toBeDefined();
     expect(obj(byName.get("ax_inspect")?.annotations).readOnlyHint).toBe(true);
     expect(obj(byName.get("ax_screenshot")?.annotations).readOnlyHint).toBe(true);
     expect(obj(byName.get("ax_screenshot")?.annotations).destructiveHint).toBe(false);
@@ -521,7 +588,9 @@ describe("ax mcp server", () => {
       (await callToolResult(34, "ax_service", { op: "lock", message: "mcp", timeoutMs: 60000 })).structuredContent,
     );
     expect(lockOn).toMatchObject({ locked: true, overlay: "accessibility" });
-    const lockOff = obj((await callToolResult(35, "ax_service", { op: "unlock" })).structuredContent);
+    const lockOff = obj(
+      (await callToolResult(35, "ax_service", { op: "unlock", confirm: true })).structuredContent,
+    );
     expect(lockOff).toEqual({ op: "unlock", locked: false, overlay: null });
     const controlBad = await toolError(36, "ax_service", { op: "explode" });
     expect(controlBad.code).toBe("bad_request");
@@ -648,7 +717,7 @@ describe("ax mcp server", () => {
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
-      params: { name: "ax_service", arguments: { op: "disable" } },
+      params: { name: "ax_service", arguments: { op: "disable", confirm: true } },
     });
     const response = obj(JSON.parse(await nextLine()));
     const result = obj(response.result);
@@ -658,4 +727,143 @@ describe("ax mcp server", () => {
     proc.stdin.end();
     expect(await proc.exited).toBe(0);
   }, 15000);
+
+  test("ax_inspect since returns unchanged or a changes delta", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const first = obj((await session.callTool(2, "ax_inspect", {})).structuredContent);
+    const hash = String(first.hash);
+    expect(hash).not.toBe("");
+
+    const unchangedResult = await session.callTool(3, "ax_inspect", { since: hash });
+    expect(unchangedResult.isError).toBe(false);
+    const unchanged = obj(unchangedResult.structuredContent);
+    expect(unchanged).toEqual({ unchanged: true, hash });
+    expect(unchanged.nodes).toBeUndefined();
+
+    // Arguments are validated before the unchanged shortcut; no image is returned.
+    const badCapture = await session.callTool(5, "ax_inspect", { since: hash, capture: { scale: 2 } });
+    expect(badCapture.isError).toBe(true);
+    expect(errorBody(badCapture).code).toBe("bad_request");
+
+    fake.state.screen = "welcome";
+    const changed = obj((await session.callTool(4, "ax_inspect", { since: hash })).structuredContent);
+    expect(changed.unchanged).toBeUndefined();
+    expect(changed.hash).not.toBe(hash);
+    const changes = obj(changed.changes);
+    expect(changes.prevHash).toBe(hash);
+    expect(list(changes.added).length).toBeGreaterThan(0);
+    expect(Array.isArray(changes.removed)).toBe(true);
+    expect(obj(changed.untrusted).provenance).toBe("device-ui");
+    expect(list(obj(changed.untrusted).fields)).toContain("nodes");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("device text is sanitized, bounded, and marked untrusted", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    // C0 control, ZWSP, bidi isolate, bidi override, and a Unicode tag character.
+    const dirty = "ok\u0007\u200b\u2066\u202eA\u{E0001}B" + "x".repeat(600);
+    const typed = await session.callTool(2, "ax_act", {
+      action: "type",
+      target: { id: "username" },
+      text: dirty,
+    });
+    expect(typed.isError).toBe(false);
+
+    const observed = obj((await session.callTool(3, "ax_inspect", {})).structuredContent);
+    const nodes = list(observed.nodes).map(obj);
+    const target = nodes.find(
+      (node) => typeof node.label === "string" && node.label.startsWith("ok"),
+    );
+    if (target === undefined) throw new Error("sanitized username node not found");
+    const label = String(target.label);
+    // Independent expectation: one space for the control char, A/B kept, tags and
+    // zero-width/bidi marks dropped, whitespace collapsed, then capped at 512.
+    expect(label).toBe("ok AB" + "x".repeat(507));
+    expect(label.length).toBe(512);
+    expect(obj(observed.untrusted)).toMatchObject({ provenance: "device-ui" });
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("destructive actions require confirm:true and expose a retry", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+
+    const unlock = await session.callTool(2, "ax_service", { op: "unlock" });
+    expect(unlock.isError).toBe(true);
+    const unlockBody = errorBody(unlock);
+    expect(unlockBody.code).toBe("confirmation_required");
+    expect(obj(unlockBody.retry)).toMatchObject({ op: "unlock", confirm: true });
+    const unlockOk = await session.callTool(3, "ax_service", { op: "unlock", confirm: true });
+    expect(unlockOk.isError).toBe(false);
+
+    const auto = await session.callTool(4, "ax_auto", { goal: "delete the account" });
+    expect(auto.isError).toBe(true);
+    const autoBody = errorBody(auto);
+    expect(autoBody.code).toBe("confirmation_required");
+    expect(obj(autoBody.retry)).toMatchObject({ goal: "delete the account", confirm: true });
+
+    await session.callTool(5, "ax_act", { action: "type", target: { id: "username" }, text: "Delete" });
+    const click = await session.callTool(6, "ax_act", { action: "click", target: { text: "Delete" } });
+    expect(click.isError).toBe(true);
+    const clickBody = errorBody(click);
+    expect(clickBody.code).toBe("confirmation_required");
+    expect(obj(clickBody.retry)).toMatchObject({ action: "click", confirm: true });
+    const allowed = await session.callTool(7, "ax_act", {
+      action: "click",
+      target: { text: "Delete" },
+      confirm: true,
+    });
+    expect(allowed.isError).toBe(false);
+
+    const xy = await session.callTool(8, "ax_act", { action: "click", xy: [1, 2] });
+    expect(xy.isError).toBe(true);
+    expect(errorBody(xy).code).toBe("bad_request");
+
+    const waitFlow = join(mkdtempSync(join(tmpdir(), "axui-mcp-flow-")), "wait.json");
+    writeFileSync(
+      waitFlow,
+      JSON.stringify({ name: "wait", steps: [{ waitFor: { sel: [{ text: "Login" }], timeoutMs: 1000 } }] }),
+    );
+    const flowWait = await session.callTool(9, "ax_flow", { file: waitFlow });
+    expect(flowWait.isError).toBe(false);
+
+    const riskyFlow = join(mkdtempSync(join(tmpdir(), "axui-mcp-flow-")), "risky.json");
+    writeFileSync(riskyFlow, JSON.stringify({ name: "risky", steps: [{ click: { sel: [{ text: "Delete" }] } }] }));
+    const flowRisky = await session.callTool(10, "ax_flow", { file: riskyFlow });
+    expect(flowRisky.isError).toBe(true);
+    const riskyBody = errorBody(flowRisky);
+    expect(riskyBody.code).toBe("confirmation_required");
+    expect(obj(riskyBody.retry)).toMatchObject({ file: riskyFlow, confirm: true });
+    const flowAllowed = await session.callTool(11, "ax_flow", { file: riskyFlow, confirm: true });
+    expect(flowAllowed.isError).toBe(false);
+
+    // dryRun plans without touching device state, so it skips the confirmation gate.
+    const dryDestructive = await session.callTool(12, "ax_auto", {
+      steps: [{ action: "click", target: "Delete" }],
+      dryRun: true,
+    });
+    expect(dryDestructive.structuredContent).toBeDefined();
+
+    // A pre-existing lock is not released by ax_auto lock:true.
+    const lockOn = await session.callTool(13, "ax_service", { op: "lock" });
+    expect(lockOn.isError).toBe(false);
+    expect(fake.state.lock).not.toBeNull();
+    const lockedAuto = await session.callTool(14, "ax_auto", {
+      steps: [{ action: "open", app: PKG }],
+      lock: true,
+      timeoutMs: 10000,
+    });
+    expect(lockedAuto.isError).toBe(false);
+    expect(fake.state.lock).not.toBeNull();
+    const unlockBlocked = await session.callTool(15, "ax_service", { op: "unlock" });
+    expect(unlockBlocked.isError).toBe(true);
+    expect(errorBody(unlockBlocked).code).toBe("confirmation_required");
+    const unlockConfirmed = await session.callTool(16, "ax_service", { op: "unlock", confirm: true });
+    expect(unlockConfirmed.isError).toBe(false);
+    expect(fake.state.lock).toBeNull();
+
+    expect(await session.end()).toBe(0);
+  }, 30000);
 });
