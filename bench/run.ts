@@ -913,7 +913,9 @@ const TASKS: Task[] = [
     async run(ctx) {
       await launchBridge(ctx, false);
       await ensureFixtures(ctx);
-      await revealFixture(ctx, "Nested result: idle");
+      // Keep the inner scroller fully on screen; targeting a label below it
+      // leaves the inner pane partly above the viewport and swipes do nothing.
+      await revealFixture(ctx, "Nested item 1");
       await revealNestedRow(ctx);
       await revealAndClickNestedTarget(ctx);
     },
