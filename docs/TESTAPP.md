@@ -19,7 +19,7 @@ adb shell am start -n dev.axui.testapp/.MainActivity
 ```
 
 Requirements: minSdk 26, target/compileSdk 34, JDK 17. The module uses Kotlin
-1.9.24 with Compose compiler 1.5.14 and Compose BOM `2024.06.00`
+2.0.21 with the Compose compiler plugin 2.0.21 and Compose BOM `2024.06.00`
 (`activity-compose`, `ui`, `foundation`, `material3`). `android.useAndroidX=true`
 in `android/gradle.properties` is required for those artifacts; the bridge app
 still has no dependencies.
