@@ -326,7 +326,7 @@ function benchSelector(args: string[]): BenchCondition[] {
 function nodeMatches(node: UiNode, selector: BenchCondition[]): boolean {
   return selector.every((condition) => {
     if (condition.text !== undefined && node.text !== condition.text) return false;
-    if (condition.textMatches !== undefined && !new RegExp(condition.textMatches).test(node.text)) return false;
+    if (condition.textMatches !== undefined && !new RegExp(condition.textMatches, "i").test(node.text)) return false;
     if (condition.desc !== undefined && node.desc !== condition.desc) return false;
     if (condition.pkg !== undefined && node.pkg !== condition.pkg) return false;
     return true;
@@ -360,7 +360,10 @@ async function waitFound(ctx: Ctx, selectorArgs: string[], timeoutMs: number): P
 
 async function clickText(ctx: Ctx, labelRegex: string): Promise<void> {
   const nodes = await findNodes(ctx, ["--text-regex", labelRegex]);
-  assert(nodes.length > 0, `no node matched ${labelRegex}`);
+  if (nodes.length === 0) {
+    const current = await tree(ctx);
+    fail(`no node matched ${labelRegex}; ${describeTree(current).slice(0, 600)}`);
+  }
   const node = nodes[0];
   if (!node) fail(`no node matched ${labelRegex}`);
   await ctx.ax(["act", "click", "--node", node.key, "--json"], { timeoutMs: 8000 });
@@ -655,7 +658,7 @@ async function revealNestedRow(ctx: Ctx): Promise<void> {
     assert(last, "nested fixture rows are not visible");
     await swipeWithin(ctx, last, "up");
   }
-  fail("inner vertical scroll did not reveal the horizontal list");
+  fail(`inner vertical scroll did not reveal the horizontal list; ${describeTree(await tree(ctx)).slice(0, 600)}`);
 }
 
 /** Inner horizontal scroll until the marker is visible, then click it. */

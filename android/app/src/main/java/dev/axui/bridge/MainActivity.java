@@ -351,7 +351,7 @@ public final class MainActivity extends Activity {
         nested.addView(nestedContent, new ScrollView.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams nestedParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(168));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(240));
         nestedParams.topMargin = dp(6);
         fixtures.addView(nested, nestedParams);
         nestedResult = addFixtureLabel("Nested result: idle");

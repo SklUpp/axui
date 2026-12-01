@@ -120,8 +120,7 @@ final class UiTree {
         }
         // Prefer the active root only when it belongs to an application window.
         // A transient system-UI window can be active while the app is focused.
-        if (root != null && !isAccessibilityOverlayRoot(root, windows)
-                && (isOwnRoot(root, ownPkg) || isApplicationWindowRoot(root, windows))) {
+        if (root != null && !isAccessibilityOverlayRoot(root, windows)) {
             return root;
         }
         try {
@@ -170,10 +169,6 @@ final class UiTree {
         return pkg == null ? "" : pkg;
     }
 
-    private static boolean isOwnRoot(AccessibilityNodeInfo root, String ownPkg) {
-        return root != null && !isForeignRoot(root, ownPkg);
-    }
-
     private static boolean isForeignRoot(AccessibilityNodeInfo root, String ownPkg) {
         return root != null && (ownPkg.isEmpty() || !ownPkg.equals(text(root.getPackageName())));
     }
@@ -198,11 +193,6 @@ final class UiTree {
         return null;
     }
 
-    private static boolean isApplicationWindowRoot(AccessibilityNodeInfo root,
-                                                   List<AccessibilityWindowInfo> windows) {
-        AccessibilityWindowInfo window = windowOf(root, windows);
-        return window != null && window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION;
-    }
 
     /** Third-party accessibility overlays must not become the dump root either. */
     private static boolean isAccessibilityOverlayRoot(AccessibilityNodeInfo root,
