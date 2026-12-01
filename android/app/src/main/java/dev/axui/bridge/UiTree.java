@@ -121,7 +121,7 @@ final class UiTree {
         // Prefer the active root only when it belongs to an application window.
         // A transient system-UI window can be active while the app is focused.
         if (root != null && !isAccessibilityOverlayRoot(root, windows)
-                && isApplicationWindowRoot(root, windows)) {
+                && (isOwnRoot(root, ownPkg) || isApplicationWindowRoot(root, windows))) {
             return root;
         }
         try {
@@ -168,6 +168,10 @@ final class UiTree {
     private static String ownPackage(AccessibilityService service) {
         String pkg = service.getPackageName();
         return pkg == null ? "" : pkg;
+    }
+
+    private static boolean isOwnRoot(AccessibilityNodeInfo root, String ownPkg) {
+        return root != null && !isForeignRoot(root, ownPkg);
     }
 
     private static boolean isForeignRoot(AccessibilityNodeInfo root, String ownPkg) {

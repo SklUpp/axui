@@ -72,7 +72,7 @@ ok "status"
 
 echo "== tree of the bridge app"
 TREE=$(ax inspect --full --json)
-echo "$TREE" | jq -e '.pkg == "dev.axui.bridge"' >/dev/null || fail "tree pkg: $(echo "$TREE" | jq -r '.pkg')"
+echo "$TREE" | jq -e '.pkg == "dev.axui.bridge"' >/dev/null || fail "tree pkg: $(echo "$TREE" | jq -r '.pkg') windows: $(ax inspect --windows --json 2>/dev/null | tr -d '\n' | cut -c1-800)"
 echo "$TREE" | jq -e '[.root | recurse(.children[]?)] | length > 5' >/dev/null || fail "tree too small"
 ok "tree"
 
