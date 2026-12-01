@@ -915,7 +915,7 @@ const TASKS: Task[] = [
       await ensureFixtures(ctx);
       // Keep the inner scroller fully on screen; targeting a label below it
       // leaves the inner pane partly above the viewport and swipes do nothing.
-      await revealFixture(ctx, "Nested item 1");
+      await revealFixture(ctx, "Nested row 1");
       await revealNestedRow(ctx);
       await revealAndClickNestedTarget(ctx);
     },

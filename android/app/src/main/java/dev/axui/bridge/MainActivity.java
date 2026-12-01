@@ -35,6 +35,8 @@ import android.widget.Toast;
 
 /** Plain programmatic UI: service status, token, endpoint, and setup steps. */
 public final class MainActivity extends Activity {
+    private ScrollView nestedScroll;
+    private HorizontalScrollView nestedHorizontal;
     private static final int CONNECTED = Color.rgb(27, 94, 32);
     private static final int DISCONNECTED = Color.rgb(183, 28, 28);
     private static final int LOCKED = Color.rgb(230, 81, 0);
@@ -314,6 +316,7 @@ public final class MainActivity extends Activity {
 
         addFixtureLabel("Fixture nested area");
         ScrollView nested = new ScrollView(this);
+        nestedScroll = nested;
         nested.setBackgroundColor(Color.rgb(238, 238, 238));
         nested.setPadding(dp(8), dp(8), dp(8), dp(8));
         LinearLayout nestedContent = new LinearLayout(this);
@@ -326,6 +329,7 @@ public final class MainActivity extends Activity {
             nestedContent.addView(label);
         }
         HorizontalScrollView horizontal = new HorizontalScrollView(this);
+        nestedHorizontal = horizontal;
         LinearLayout items = new LinearLayout(this);
         items.setOrientation(LinearLayout.HORIZONTAL);
         for (int item = 1; item <= 10; item++) {
@@ -476,6 +480,12 @@ public final class MainActivity extends Activity {
         if (guard != null) {
             guard.dismiss();
             guard = null;
+        }
+        if (nestedScroll != null) {
+            nestedScroll.scrollTo(0, 0);
+        }
+        if (nestedHorizontal != null) {
+            nestedHorizontal.scrollTo(0, 0);
         }
     }
 
