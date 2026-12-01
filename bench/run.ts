@@ -658,7 +658,12 @@ async function revealNestedRow(ctx: Ctx): Promise<void> {
     assert(last, "nested fixture rows are not visible");
     await swipeWithin(ctx, last, "up");
   }
-  fail(`inner vertical scroll did not reveal the horizontal list; ${describeTree(await tree(ctx)).slice(0, 600)}`);
+  const current = await tree(ctx);
+  const nestedDiag = allNodes(current.root)
+    .filter((node) => (node.text ?? "").startsWith("Nested") || node.scrollable === true)
+    .map((node) => `${node.text || node.desc || "?"}@${JSON.stringify(node.bounds)}${node.scrollable ? "S" : ""}`)
+    .join(" ");
+  fail(`inner vertical scroll did not reveal the horizontal list; ${describeTree(current).slice(0, 400)}; ${nestedDiag.slice(0, 700)}`);
 }
 
 /** Inner horizontal scroll until the marker is visible, then click it. */
