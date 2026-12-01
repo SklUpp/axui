@@ -79,7 +79,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
 
   ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
   ax init                                  create empty config
-  ax doctor [--json]                       check app server, token, service state
+  ax doctor [--fix-commands] [--json]      check app server, token, service state
   ax status [--json]                       /health summary
   ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
                                            compact map (default), raw tree (--full), or word query (--query);
@@ -189,15 +189,19 @@ async function cmdInit(rest: string[]): Promise<number> {
 
 async function cmdDoctor(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
+  assertFlags(parsed.flags, ["json", "fix-commands"]);
   if (parsed.positionals.length > 0) throw new UsageError("doctor takes no arguments");
   const lines: string[] = [];
-  const code = await runDoctor(clientFromEnv(), loadConfig(), { line: (message) => lines.push(message) });
+  const result = await runDoctor(clientFromEnv(), loadConfig(), { line: (message) => lines.push(message) }, {
+    fixCommands: hasFlag(parsed.flags, "fix-commands"),
+  });
   for (const line of lines) log(line);
   if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify({ ok: code === 0, exitCode: code, checks: lines }) + "\n");
+    const doc: Record<string, unknown> = { ok: result.code === 0, exitCode: result.code, checks: lines };
+    if (hasFlag(parsed.flags, "fix-commands")) doc.fixCommands = result.fixCommands;
+    out(JSON.stringify(doc) + "\n");
   }
-  return code;
+  return result.code;
 }
 
 async function cmdStatus(rest: string[]): Promise<number> {

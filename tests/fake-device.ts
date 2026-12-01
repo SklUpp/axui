@@ -64,6 +64,8 @@ export interface FakeState {
   lastSetKey: string;
   scopedText: boolean;
   display: { width: number; height: number; rotation: number; density: number; fold: string };
+  manufacturer: string;
+  brand: string;
 }
 
 export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
@@ -98,6 +100,8 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     lastSetKey: "",
     scopedText: false,
     display: { width: 1080, height: 2400, rotation: 0, density: 2.75, fold: "unknown" },
+    manufacturer: "Google",
+    brand: "google",
     ...overrides,
   };
 }
@@ -739,7 +743,17 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
   const tree = buildTree(state, boolOf(args, "visibleOnly") !== false, boolOf(args, "includeActions") === true);
   switch (op) {
     case "ping":
-      return { ok: true, value: { ready: true, sdk: 31, model: "fake-2109119DG", version: "0.3.0" } };
+      return {
+        ok: true,
+        value: {
+          ready: true,
+          sdk: 31,
+          model: "fake-2109119DG",
+          manufacturer: state.manufacturer,
+          brand: state.brand,
+          version: "0.3.0",
+        },
+      };
     case "disable":
       state.off = true;
       return { ok: true, value: { action: "disable", disabling: true } };
@@ -1185,6 +1199,8 @@ export interface FakeBridgeOptions {
   sseHeartbeatMs?: number;
   /** Close a stream after this many data frames (reconnect test hook). */
   sseDropAfter?: number;
+  manufacturer?: string;
+  brand?: string;
 }
 
 /** Starts an HTTP server that behaves like the axbridge app. */
@@ -1193,7 +1209,12 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
   const malformedClick = opts.malformedClick === true;
   const version = opts.version ?? "0.3.0";
   const legacyOps = opts.legacyOps === true;
-  const state = createFakeState({ emptyHash: opts.emptyHash === true, uiDelayMs: opts.uiDelayMs ?? 0 });
+  const state = createFakeState({
+    emptyHash: opts.emptyHash === true,
+    uiDelayMs: opts.uiDelayMs ?? 0,
+    manufacturer: opts.manufacturer ?? "Google",
+    brand: opts.brand ?? "google",
+  });
   const sseDisabled = opts.sseDisabled === true;
   const sseHeartbeatMs = Math.max(10, opts.sseHeartbeatMs ?? 15000);
   const sseDropAfter = opts.sseDropAfter ?? 0;
@@ -1332,6 +1353,8 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
             pkg: state.pkg,
             sdk: 31,
             model: "fake-2109119DG",
+            manufacturer: state.manufacturer,
+            brand: state.brand,
             lastSeen: Date.now(),
           },
         };

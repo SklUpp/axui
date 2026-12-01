@@ -36,7 +36,8 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 ```json
 {"ok":true,"version":"0.3.0","overlay":true,"foreground":true,"uptimeMs":12345,
  "clients":1,"lastClientAt":1700000000000,"agent":{
-  "connected":true,"ready":true,"pkg":"com.example.app","sdk":31,"model":"2109119DG","lastSeen":1700000000000}}
+  "connected":true,"ready":true,"pkg":"com.example.app","sdk":31,"model":"2109119DG",
+  "manufacturer":"Xiaomi","brand":"Redmi","lastSeen":1700000000000}}
 ```
 
 `clients` is the number of open HTTP connections (keep-alive connections count once) and
@@ -179,7 +180,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 
 | op | args | value |
 |---|---|---|
-| `ping` | `{}` | `{ready, sdk, model}` |
+| `ping` | `{}` | `{ready, sdk, model, manufacturer, brand, version}` |
 | `tree` | `{depth?, visibleOnly?, includeActions?, interactiveOnly?, since?}` | `TreeInfo` (§2) or `{unchanged:true, hash}` |
 | `click` | `{key? | x?, y?, long?, expect?}` | `{clicked:{key,text,bounds,byCoord}, ms}` |
 | `setText` | `{key?, text, clear?}` | `{key, text}` |
@@ -337,7 +338,7 @@ the first action and unlock in a `finally`, including errors and SIGINT/SIGTERM 
 ```
 ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
 ax init                                  create empty config
-ax doctor [--json]                       check app server, token, service state, termux deps
+ax doctor [--fix-commands] [--json]      check app server, token, service state, termux deps
 ax status [--json]                       /health summary
 ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
 ax act <action> [target flags] [--json]  one verified action; actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture

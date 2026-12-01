@@ -200,6 +200,8 @@ final class Actions {
         Json.put(value, "ready", true);
         Json.put(value, "sdk", Build.VERSION.SDK_INT);
         Json.put(value, "model", Build.MODEL == null ? "" : Build.MODEL);
+        Json.put(value, "manufacturer", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER);
+        Json.put(value, "brand", Build.BRAND == null ? "" : Build.BRAND);
         Json.put(value, "version", AxService.VERSION);
         return Result.ok(value);
     }

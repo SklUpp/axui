@@ -386,6 +386,8 @@ export interface Health {
     pkg: string;
     sdk: number;
     model: string;
+    manufacturer: string;
+    brand: string;
     lastSeen: number;
   };
 }
@@ -394,6 +396,8 @@ export interface PingValue {
   ready: boolean;
   sdk: number;
   model: string;
+  manufacturer: string;
+  brand: string;
   version?: string;
 }
 

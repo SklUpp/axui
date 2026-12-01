@@ -73,9 +73,16 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "doctor",
       summary: "Check app server, token, and accessibility service state.",
-      usage: "ax doctor [--json]",
+      usage: "ax doctor [--fix-commands] [--json]",
       mutates: false,
-      flags: [JSON_FLAG],
+      flags: [
+        JSON_FLAG,
+        {
+          name: "fix-commands",
+          type: "boolean",
+          note: "print copy-paste remediation commands; never executes them",
+        },
+      ],
       output: "both",
     },
     {

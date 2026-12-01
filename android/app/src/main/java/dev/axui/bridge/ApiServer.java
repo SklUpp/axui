@@ -299,6 +299,8 @@ final class ApiServer {
         Json.put(agent, "pkg", connected ? current.lastPkg() : "");
         Json.put(agent, "sdk", Build.VERSION.SDK_INT);
         Json.put(agent, "model", Build.MODEL == null ? "" : Build.MODEL);
+        Json.put(agent, "manufacturer", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER);
+        Json.put(agent, "brand", Build.BRAND == null ? "" : Build.BRAND);
         Json.put(agent, "lastSeen", connected ? current.lastSeen() : 0L);
 
         JSONObject out = Json.obj();

@@ -5,7 +5,15 @@ Each section gives the symptom, the likely cause, and a check command. Start wit
 
 ```sh
 ax doctor; echo "exit=$?"
+ax doctor --fix-commands          # add copy-paste remediation for the current state
 ```
+
+`--fix-commands` only prints commands; it never executes them. Commands marked `adb`
+need a PC with USB debugging (Termux alone cannot run them), while `device` commands
+run where ax runs (Termux on the phone, or a PC after `adb forward`). Review every
+command first: `settings put secure enabled_accessibility_services` replaces the whole
+enabled list, and the generated output never contains the real token (it uses the
+`<token>` placeholder — keep the quotes and replace it).
 
 CLI exit codes: `1` device/op error, `2` usage, `3` bridge unreachable/service off,
 `4` timeout, `5` assertion failed ([PROTOCOL §5](PROTOCOL.md#5-cli)).

@@ -67,6 +67,43 @@ ax status
 `ax doctor` checks the bridge server, token, service state and Termux-side prerequisites.
 `ax status` prints `/health`; `agent.connected` and `agent.ready` must both be `true`.
 
+### Remediation commands
+
+```sh
+ax doctor --fix-commands           # human section on stderr
+ax doctor --fix-commands --json    # adds "fixCommands" to the JSON document
+```
+
+`--fix-commands` prints copy-paste commands for the current state and **never runs them**:
+
+- `ax init` and `ax pair '<token>'` for config/pairing;
+- start axbridge and open the accessibility settings intent;
+- the adb `appops` overlay grant and `enabled_accessibility_services` enable;
+- re-open axbridge for the foreground service, `adb forward tcp:9318 tcp:9318`,
+  and a force-stop/relaunch.
+
+`device` commands run where ax runs: Termux on the phone, or a PC after `adb forward`.
+`adb` commands need a PC with USB debugging; Termux alone cannot run them.
+`<token>` is a placeholder — replace it, keep the quotes (`ax pair '<token>'`, or
+`export AX_TOKEN='<token>'` for the current shell). The real token never appears in
+the output, including the JSON document.
+
+Use it in CI or on a PC after a failed `ax doctor`:
+
+```sh
+ax doctor --fix-commands --json | jq -r '.fixCommands[] | "\(.platform)\t\(.command)\t\(.description)"'
+```
+
+Vendor notes (autostart/battery) are **best effort**: `ax doctor` matches
+`manufacturer`, `brand` and, as a fallback, `model` from `/health`, so an OEM build
+that omits or masks them may show no note.
+
+Warnings: review each command before running it. `settings put secure
+enabled_accessibility_services` **replaces the whole enabled list**, so verify the
+component name for your build first (it is
+`dev.axui.bridge/dev.axui.bridge.AxService`). Do not paste tokens into shell history,
+CI logs, or tickets; the generated commands never contain them.
+
 ## Pairing and token security
 
 ```sh
