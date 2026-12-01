@@ -41,7 +41,6 @@ final class DisplayState {
                     WindowMetricsHolder metrics = new WindowMetricsHolder(manager);
                     width = metrics.width;
                     height = metrics.height;
-                    density = metrics.density;
                 }
             } catch (RuntimeException ignored) {
                 // Fall back to DisplayMetrics below.
@@ -125,14 +124,12 @@ final class DisplayState {
     private static final class WindowMetricsHolder {
         final int width;
         final int height;
-        final float density;
 
         WindowMetricsHolder(WindowManager manager) {
             android.view.WindowMetrics metrics = manager.getCurrentWindowMetrics();
             Rect bounds = metrics.getBounds();
             width = bounds.width();
             height = bounds.height();
-            density = metrics.getDensity();
         }
     }
 }
