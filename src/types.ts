@@ -385,7 +385,7 @@ export interface ScreenshotValue {
 
 export interface Event {
   id: number;
-  kind: 'ui' | 'app' | 'log' | 'hello' | 'click' | 'longClick' | 'text' | 'configuration';
+  kind: 'ui' | 'app' | 'log' | 'hello' | 'click' | 'longClick' | 'text' | 'notification' | 'configuration';
   ts: number;
   data: Record<string, unknown>;
 }

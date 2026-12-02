@@ -81,18 +81,27 @@ chunked and always close. `/cmd`, `/tree`, `/health` and `/events` keep the conn
 when the request allows it (`connection: close` is honoured).
 
 `/events`: ring buffer of the last 200 events. While a client request/stream, the HUD or
-the input lock is active, `ui`/`app`/input events are recorded; `configuration` events are
-always recorded. While idle (no active client/HUD/lock), window events are skipped and do
-not consume event ids, so the ring stays contiguous and no gap is reported. `since` is
+the input lock is active, `ui`/`app`/input/`notification` events are recorded; `configuration`
+events are always recorded. While idle (no active client/HUD/lock), window events are skipped
+and do not consume event ids, so the ring stays contiguous and no gap is reported. `since` is
 exclusive (default 0 = everything retained).
 If nothing new, hold up to `wait` ms (cap 25000) then return `{"events":[],"next":<last id>}`.
-Event: `{"id":1,"kind":"ui|app|hello|click|longClick|text|configuration","ts":1700000000000,"data":{...}}`.
+Event: `{"id":1,"kind":"ui|app|hello|click|longClick|text|notification|configuration","ts":1700000000000,"data":{...}}`.
 The bridge emits at most one `ui` event per 250 ms (coalesced) with
 `{"pkg":"...","cls":"...","hash":"<fnv of visible text>"}`, plus `hello` on service connect,
 `app` when the foreground package changes, and `configuration` when the display geometry or
 activity configuration changes:
 `{"width":1080,"height":2400,"rotation":0,"density":2.75,"fold":"unknown|foldable"}`.
 `fold` is best effort (API 30+ hinge-sensor feature check) and `unknown` otherwise.
+
+`notification` events are a best-effort capture of accessibility
+`TYPE_NOTIFICATION_STATE_CHANGED` (toasts and posted notifications):
+`{"pkg":"com.example.app","text":"Saved"}`. `text` joins the event text with spaces; for a
+toast (`class` `android.widget.Toast`) this is the toast text. These events may contain
+sensitive content (message bodies, one-time codes), may be duplicated or missing depending on
+the app and ROM, and are not used as a `waitIdle` source. The bridge does not request
+`NotificationListenerService`; capture only happens while the full event mask is active
+(the idle mask remains `TYPE_WINDOW_STATE_CHANGED`).
 
 `/events/stream?since=N` is the push form of `/events`:
 - `200 text/event-stream`, chunked. Every event is one SSE frame: `data: {"id":...}\n\n`.

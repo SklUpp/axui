@@ -320,7 +320,9 @@ public final class AxService extends AccessibilityService {
             ring.add("app", app);
         }
 
-        if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
+        if (type == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED) {
+            emitNotification(ring, event);
+        } else if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             emitInputEvent(ring, "click", event);
         } else if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
             emitInputEvent(ring, "longClick", event);
@@ -367,6 +369,35 @@ public final class AxService extends AccessibilityService {
             // Fall through: unknown windows keep the previous behaviour.
         }
         return true;
+    }
+
+    /**
+     * Best-effort toast/notification capture. Event text may carry sensitive
+     * content (message bodies, one-time codes); it is only recorded while the
+     * full event mask is active, never while idle. No NotificationListenerService.
+     */
+    private void emitNotification(Events ring, AccessibilityEvent event) {
+        try {
+            StringBuilder text = new StringBuilder();
+            java.util.List<CharSequence> parts = event.getText();
+            if (parts != null) {
+                for (CharSequence part : parts) {
+                    if (part == null) {
+                        continue;
+                    }
+                    if (text.length() > 0) {
+                        text.append(' ');
+                    }
+                    text.append(part);
+                }
+            }
+            JSONObject data = Json.obj();
+            Json.put(data, "pkg", UiTree.text(event.getPackageName()));
+            Json.put(data, "text", text.toString());
+            ring.add("notification", data);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot emit notification event", e);
+        }
     }
 
     /**

@@ -146,6 +146,13 @@ That removes the per-event tree walk and the continuous 250 ms coalescing work w
 Termux is not talking to the phone. A new request, stream, HUD or lock restores the full
 mask immediately.
 
+Toast and posted-notification text is captured as best-effort `notification` events
+(`{"pkg":"...","text":"..."}`) only while that full mask is active; the idle mask stays
+`TYPE_WINDOW_STATE_CHANGED`, so nothing is recorded while idle. This uses the ordinary
+accessibility event, not a `NotificationListenerService`. The text may contain sensitive
+content (message bodies, one-time codes), and notification events are not a source for
+`waitIdle`.
+
 Foreground tracking in idle therefore depends on `TYPE_WINDOW_STATE_CHANGED`. Apps that
 render through a `SurfaceView` or game loop without window-state changes keep the last
 observed package/activity in `/health` until the next state change.
@@ -182,7 +189,7 @@ keys/text used below.
 | 8 | `ax act key --name back` / `ax act key --name home` | navigation works |
 | 9 | `ax open com.android.settings` | settings window becomes active, `ax inspect --full --json` pkg matches |
 | 10 | `ax screenshot -o /sdcard/Download/shot.png` | PNG file, correct screen (API 30+ only) |
-| 11 | `ax watch --json --count 3` (interact/rotate meanwhile) | JSONL `ui`/`app`/`click`/`longClick`/`text`/`configuration` events |
+| 11 | `ax watch --json --count 3` (interact/rotate/toast meanwhile) | JSONL `ui`/`app`/`click`/`longClick`/`text`/`notification`/`configuration` events |
 | 12 | `ax apps` | launchable packages with labels |
 | 13 | `ax script script.js` | script's `await text(...).click()` acts on the device |
 | 14 | `ax flow run flow.json --json` | one JSON line per step, all `ok:true` |
