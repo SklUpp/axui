@@ -115,6 +115,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: axui-bench-results
-          path: bench/results.json
+          path: |
+            bench/results.json
+            bench/logcat.txt
           if-no-files-found: warn
           retention-days: 7

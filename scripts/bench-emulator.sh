@@ -43,4 +43,8 @@ code=${PIPESTATUS[0]}
 set -e
 
 echo "bench: results written to $OUT (exit $code)" >&2
+if [ "$code" -ne 0 ]; then
+  adb logcat -d -v threadtime -t 3000 > bench/logcat.txt 2>&1 || true
+  echo "bench: logcat written to bench/logcat.txt" >&2
+fi
 exit "$code"
