@@ -465,12 +465,6 @@ export async function clickSelector(
   }
 }
 
-export async function clickKey(client: BridgeClient, key: string, opts: ClickOptions = {}): Promise<ClickedResult> {
-  const res = await client.call("click", { key, long: opts.long === true });
-  checkResult(res);
-  return { clicked: clickedFromValue(res.value), ms: res.ms };
-}
-
 export async function clickXY(client: BridgeClient, x: number, y: number, opts: ClickOptions = {}): Promise<ClickedResult> {
   const res = await client.call("click", { x, y, long: opts.long === true });
   checkResult(res);

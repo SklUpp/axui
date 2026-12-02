@@ -111,8 +111,9 @@ ax pair 0123456789abcdef
 ```
 
 - Writes `~/.config/axui/config.json` with mode `0600` (directory created if needed).
-- `ax pair` keeps the existing URL, including a remote one; run `ax init` or set a loopback
-  `AX_URL` to recover if a remote URL was saved.
+- `ax pair` keeps the existing URL, including a remote one; run `ax init [--force]` or set a loopback
+  `AX_URL` to recover if a remote URL was saved. `ax init` refuses to erase a saved token
+  unless `--force` is given, so a URL repair does not silently unpair the bridge.
 - Environment overrides: `AX_TOKEN`, `AX_URL` (default `http://127.0.0.1:9318`).
   `AX_URL` must be loopback (127.0.0.0/8, `::1`, `localhost`); non-loopback hosts are
   rejected with a usage error unless `AX_ALLOW_REMOTE=1`.

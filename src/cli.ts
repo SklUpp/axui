@@ -26,7 +26,6 @@ import {
   appsFromValue,
   batch,
   checkResult,
-  clickKey,
   clickSelector,
   clickXY,
   clipboard,
@@ -80,7 +79,7 @@ import type {
 const USAGE = `ax — control an Android app through the axbridge accessibility service
 
   ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
-  ax init                                  create empty config
+  ax init [--force]                        create empty config (refuses to erase a saved token)
   ax doctor [--fix-commands] [--json]      check app server, token, service state
   ax status [--json]                       /health summary
   ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
@@ -183,7 +182,21 @@ async function cmdPair(rest: string[]): Promise<number> {
 }
 
 async function cmdInit(rest: string[]): Promise<number> {
-  noExtra(splitArgv(rest));
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["force"]);
+  if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
+  const force = hasFlag(parsed.flags, "force");
+  let file: Record<string, unknown> = {};
+  try {
+    const raw: unknown = JSON.parse(readFileSync(configPath(), "utf8"));
+    if (raw && typeof raw === "object") file = raw as Record<string, unknown>;
+  } catch {
+    // Missing or malformed config: nothing to protect.
+  }
+  const token = typeof file.token === "string" ? file.token : "";
+  if (token !== "" && !force) {
+    throw new UsageError(`config at ${configPath()} already has a token; use --force to replace it`);
+  }
   saveConfig({ url: DEFAULT_URL, token: "" });
   log(`config created at ${configPath()}`);
   return 0;
@@ -1258,19 +1271,26 @@ async function cmdAct(rest: string[]): Promise<number> {
   if (action === "type") {
     const value = flagValue(parsed.flags, "value");
     if (value === undefined) throw new UsageError("type needs --value S");
+    const selector = hasSelectorTarget(parsed.flags) ? selectorFromFlags(parsed.flags) : undefined;
+    if (selector !== undefined && (nodeKey !== undefined || sid !== undefined)) {
+      throw new UsageError("type takes --node/--sid or a selector, not both");
+    }
+    if (selector !== undefined) {
+      // Preflight only: typeText re-resolves and re-checks editability itself.
+      await resolveSelectorNode(client, selector, retryTimeoutMs, "type", first);
+    }
     let key = nodeKey;
     if (key === undefined && sid !== undefined) {
       const tree = await dumpTree(client);
       key = findBySid(tree, sid)?.key;
       if (key === undefined) throw new OpError("not_found", "no node with that sid");
     }
-    const selector = hasSelectorTarget(parsed.flags) ? selectorFromFlags(parsed.flags) : undefined;
-    if (key === undefined && selector) key = (await resolveSelectorNode(client, selector, retryTimeoutMs, "type", first)).key;
     const result = await typeText(client, {
       ...(key === undefined ? {} : { key }),
-      ...(key === undefined && selector ? { selector } : {}),
+      ...(selector === undefined ? {} : { selector }),
       text: value,
       clear: hasFlag(parsed.flags, "clear"),
+      timeoutMs: retryTimeoutMs,
     });
     const human = result.target === "focused" || result.key === null ? "typed into focused input" : `typed into ${result.key}`;
     return emitAction(
@@ -1951,9 +1971,6 @@ async function main(argv: string[]): Promise<number> {
     return command ? 0 : 2;
   }
   switch (command) {
-    case "help":
-      out(USAGE + "\n");
-      return 0;
     case "pair":
       return cmdPair(rest);
     case "init":

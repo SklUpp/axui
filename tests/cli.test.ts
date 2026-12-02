@@ -199,6 +199,95 @@ describe("ax CLI", () => {
     expect(fake.state.fields.username).toBe("alice");
   });
 
+  test("type selector re-resolves after a stale key", async () => {
+    const fake = await bridge();
+    fake.state.setTextFailures = 1;
+    const env = envFor(fake);
+    const before = fake.state.opLog.length;
+    const typed = await runCli(["act", "type", "--id", "username", "--value", "bob", "--json"], env);
+    expect(typed.code).toBe(0);
+    expect(fake.state.fields.username).toBe("bob");
+    expect(fake.state.opLog.slice(before)).toEqual(["tree", "tree", "setText", "tree", "setText"]);
+    const doc = obj(JSON.parse(typed.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.key).toBe("0.1");
+  });
+
+  test("type selector is ambiguous unless --first", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupedit";
+    const env = envFor(fake);
+    const ambiguous = await runCli(["act", "type", "--id", "field", "--value", "zz", "--json"], env);
+    expect(ambiguous.code).toBe(1);
+    const doc = obj(JSON.parse(ambiguous.stdout));
+    expect(doc.code).toBe("ambiguous");
+    expect(list(doc.candidates)).toHaveLength(2);
+    expect(fake.state.fields.field).toBeUndefined();
+
+    const first = await runCli(["act", "type", "--id", "field", "--value", "zz", "--first", "--json"], env);
+    expect(first.code).toBe(0);
+    expect(fake.state.fields.field).toBe("zz");
+  });
+
+  test("type rejects a selector mixed with --node or --sid", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    for (const args of [
+      ["act", "type", "--id", "username", "--node", "0.1", "--value", "bob"],
+      ["act", "type", "--text", "Sign in", "--sid", "abc", "--value", "bob"],
+    ]) {
+      const before = fake.state.opLog.length;
+      const result = await runCli(args, env);
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain("not both");
+      expect(fake.state.opLog.slice(before)).toEqual([]);
+    }
+    expect(fake.state.fields.username).toBe("");
+  });
+
+  test("init refuses to erase a saved token without --force", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const path = join(String(env.AX_CONFIG_DIR), "config.json");
+    writeFileSync(path, JSON.stringify({ url: "http://127.0.0.1:1111", token: "saved-token" }));
+    const refused = await runCli(["init"], env);
+    expect(refused.code).toBe(2);
+    expect(refused.stderr).toContain("--force");
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      url: "http://127.0.0.1:1111",
+      token: "saved-token",
+    });
+
+    const forced = await runCli(["init", "--force"], env);
+    expect(forced.code).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      url: "http://127.0.0.1:9318",
+      token: "",
+    });
+  });
+
+  test("init rewrites the URL when no token is saved and creates a missing config", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const path = join(String(env.AX_CONFIG_DIR), "config.json");
+    writeFileSync(path, JSON.stringify({ url: "http://127.0.0.1:1111", token: "" }));
+    const rewrite = await runCli(["init"], env);
+    expect(rewrite.code).toBe(0);
+    expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+      url: "http://127.0.0.1:9318",
+      token: "",
+    });
+
+    const freshEnv = envFor(fake);
+    const freshPath = join(String(freshEnv.AX_CONFIG_DIR), "config.json");
+    const created = await runCli(["init"], freshEnv);
+    expect(created.code).toBe(0);
+    expect(JSON.parse(readFileSync(freshPath, "utf8"))).toEqual({
+      url: "http://127.0.0.1:9318",
+      token: "",
+    });
+  });
+
   test("launch by package switches the active package", async () => {
     const fake = await bridge();
     const env = envFor(fake);

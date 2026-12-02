@@ -14,8 +14,9 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
   hosts are rejected with a usage error unless `AX_ALLOW_REMOTE=1`).
 - Auth: every request carries `x-ax-token: <token>`. 16 hex chars, generated on first app start,
   shown in the app. `ax pair <token>` stores it in `~/.config/axui/config.json` (mode 0600)
-  and preserves the existing URL, even a remote one; run `ax init` (or set a loopback
-  `AX_URL`) to recover from that state.
+  and preserves the existing URL, even a remote one; run `ax init --force` (or set a
+  loopback `AX_URL`) to recover from that state. `ax init` keeps a saved token unless
+  `--force` is given.
   Missing/wrong token → `401 {"ok":false,"code":"unauthorized"}`.
 - JSON UTF-8, `content-type: application/json`. All responses carry `ok`; failures also carry
   `code` and `error`.
@@ -399,7 +400,7 @@ until the client turns it off). Turning the input lock off through the `lock` op
 
 ```
 ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
-ax init                                  create empty config
+ax init [--force]                        create empty config (refuses to erase a saved token)
 ax doctor [--fix-commands] [--json]      check app server, token, service state, termux deps
 ax status [--json]                       /health summary
 ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]

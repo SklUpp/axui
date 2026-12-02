@@ -121,10 +121,10 @@ export const SCHEMA: SchemaDoc = {
     },
     {
       name: "init",
-      summary: "Create an empty config file.",
-      usage: "ax init",
+      summary: "Create an empty config file; refuses to overwrite a saved token without --force.",
+      usage: "ax init [--force]",
       mutates: true,
-      flags: [],
+      flags: [{ name: "force", type: "boolean", note: "overwrite a saved token" }],
       output: "stderr-human",
     },
     {
