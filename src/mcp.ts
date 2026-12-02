@@ -441,7 +441,7 @@ const TOOLS: ToolDef[] = [
         maxActions: INTEGER,
         timeoutMs: INTEGER,
         keep: BOOLEAN,
-        lock: BOOLEAN,
+        lock: { type: "boolean", description: "Lock input for the run (default true; pass false for gestures)." },
         captureOnFail: BOOLEAN,
         confirm: BOOLEAN,
       },
@@ -508,6 +508,7 @@ const TOOLS: ToolDef[] = [
         file: STRING,
         vars: { type: "object", additionalProperties: STRING },
         confirm: BOOLEAN,
+        lock: { type: "boolean", description: "Lock input for the run (default true)." },
       },
       ["file"],
     ),
@@ -1350,7 +1351,8 @@ async function callTool(
           );
         }
       }
-      const lock = boolArg(args, "lock") === true && !dryRun;
+      // Lock input by default; agents that need gestures pass lock:false.
+      const lock = boolArg(args, "lock") !== false && !dryRun;
       const captureOnFail = boolArg(args, "captureOnFail") !== false;
       const run = (): Promise<DoResult> => runDo(client, {
         ...(goal === undefined ? {} : { goal }),
@@ -1562,7 +1564,8 @@ async function callTool(
           );
         }
       }
-      const exitCode = await runFlow(client, file, {
+      const lock = boolArg(args, "lock") !== false;
+      const runFlowLocked = () => runFlow(client, file, {
         json: false,
         vars,
         // MCP stdout is protocol-only: flow `log` steps go to stderr.
@@ -1570,6 +1573,7 @@ async function callTool(
           process.stderr.write(parts.map((part) => String(part)).join(" ") + "\n");
         },
       });
+      const exitCode = lock ? await withLocked(client, runFlowLocked) : await runFlowLocked();
       return {
         value: { ok: exitCode === 0, exitCode },
         isError: exitCode !== 0,
