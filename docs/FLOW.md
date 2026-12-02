@@ -97,6 +97,15 @@ with `code:"ambiguous"` and the top candidates; `"onAmbiguous":"first"` acts on 
 top candidate with a warning. `--first` is the CLI equivalent for `ax auto`.
 Assertions keep exit 5; exhausted recovery exits 1 with `code:"exhausted"`.
 
+Ambiguity candidates keep the matched label node's `text`, `desc`, `sid`, `cls`,
+`role`, `bounds`, and (when `key` names a different action target) `target:{key,role,
+bounds}`. `key` is always the acted-on node. Hints: `path`, `id`, `unique`,
+`anchor`, `relative`, and `suggested` — a selector verified to resolve back to that
+`key`. Fields containing device text are marked
+`untrusted:{provenance:"device-ui",fields:["candidates","observed"]}`. `flow run
+--json` emits `suggested` (use it as a step `sel`). MCP `ax_flow` returns only
+`{ok, exitCode}`, so run `ax flow run --json` when candidate hints are needed.
+
 `flow run --within <selector>` scopes every target lookup and recovery scroll,
 including `waitFor`, `waitGone`, `assert`, click verification and guard selectors. When
 the scope selector matches nothing the run fails with `code:"scope_not_found"`

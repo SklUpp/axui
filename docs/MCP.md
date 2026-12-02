@@ -90,11 +90,15 @@ path, not an identity; use `sid` when you need stability across re-maps.
 
 `action` is one of `click`, `long`, `type`, `swipe`, `key`, `scroll`, `check`,
 `uncheck`, `imeEnter`, `paste`, `copy`, `cut`, `focus`, `wait`. Select a target with
-**exactly one** of `target.key`, `target.sid`, or selector fields
-(`text`/`desc`/`id`/`cls`/`clickable`/`editable`/`scrollable`) inside `target`. A
-top-level `key` is the target key for node actions and the system key name for
-`action: "key"`. Raw `xy` coordinates are intentionally not exposed over MCP; the CLI
-keeps `ax click --at x,y` for local debugging.
+**exactly one** of `target.key`, `target.sid`, `target.selector` (an array of condition
+objects, including `role` and `rightOf`/`leftOf`/`above`/`below`), or selector fields
+(`text`/`desc`/`id`/`cls`/`clickable`/`editable`/`scrollable`) inside `target`. Mixing
+`target.selector` with other selector fields, or with a top-level `key`, is
+`bad_request`. A `target.selector` with more than one match fails `isError: true`,
+`code:"ambiguous"` with candidate hints unless `first:true` (same semantics as
+`ax auto --first`). A top-level `key` is the target key for node actions and the system
+key name for `action: "key"`. Raw `xy` coordinates are intentionally not exposed over
+MCP; the CLI keeps `ax click --at x,y` for local debugging.
 
 Clicks and long-presses whose target label (or selector text) contains
 `delete`/`remove`/`uninstall`/`pay`/`send`/`transfer`/`format`/`reset` return
@@ -119,7 +123,17 @@ within `maxScroll`, prefers unique selectors, retries one alternate, and verifie
 action. `dryRun: true` plans without acting; `keep: true` keeps the temp audit flow.
 `lock: true` locks input around the run. Failures do not throw away partial data: the
 result has `isError: true` and `structuredContent {ok:false, steps, warnings, errors?,
-observed?, shotPath?}` plus an image unless `captureOnFail: false`.
+code?, step?, exitCode?, candidates?, observed?, shotPath?}` plus an image unless
+`captureOnFail: false`. Ambiguity (`code:"ambiguous"`) returns up to three candidates
+with `text`/`desc`/`cls`/`role`/`bounds` for the matched label node, `key` for the
+acted-on node, `path`, `unique`, `anchor`, `relative`, and `target:{key,role,bounds}`
+when the action target differs from the label node. `sid` identifies the matched label
+node, not necessarily the acted-on node: use `key` (or `target.key`) as the canonical
+pass-back handle, and `sid` only when it equals `target.key`/the acted-on node. These
+fields are device text, so the document lists `candidates` (and `errors`/`observed`
+when present) under `untrusted`. MCP omits the `suggested` selector: sanitization can
+change what its strings match. Pass the chosen candidate back by `key` (or
+`target.key`); do not reconstruct selectors from sanitized labels.
 
 A `goal` or click/long `target` containing a destructive word requires
 `confirm: true` (same `confirmation_required` retry contract as `ax_act`).

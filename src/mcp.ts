@@ -31,6 +31,7 @@ import { AxSelect } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
 import { runFlow } from "./flow.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
+import { AmbiguousError, candidateViews, resolveCandidates } from "./recover.ts";
 import { UsageError } from "./args.ts";
 import { buildScreen, type BriefNode } from "./screen.ts";
 import type {
@@ -157,6 +158,7 @@ const SELECTOR_SCHEMA = { type: "array", items: { type: "object" } } as const;
 const TARGET_SCHEMA = objectSchema({
   key: STRING,
   sid: STRING,
+  selector: SELECTOR_SCHEMA,
   text: STRING,
   desc: STRING,
   id: STRING,
@@ -253,6 +255,39 @@ const OBSERVE_SCHEMA = {
   anyOf: [OBSERVE_CHANGED_SCHEMA, OBSERVE_UNCHANGED_SCHEMA],
 } as const;
 
+const CANDIDATE_SCHEMA = objectSchema(
+  {
+    key: STRING,
+    sid: STRING,
+    text: STRING,
+    desc: STRING,
+    cls: STRING,
+    role: STRING,
+    bounds: BOUNDS_SCHEMA,
+    score: NUMBER,
+    path: { type: "array", items: STRING },
+    target: objectSchema({ key: STRING, role: STRING, bounds: BOUNDS_SCHEMA }, ["key", "role", "bounds"]),
+    id: STRING,
+    unique: objectSchema({ id: BOOLEAN, desc: BOOLEAN, text: BOOLEAN }),
+    anchor: objectSchema(
+      {
+        label: STRING,
+        role: STRING,
+        relation: { type: "string", enum: ["sibling", "ancestor"] },
+      },
+      ["label", "role", "relation"],
+    ),
+    relative: objectSchema(
+      {
+        relation: { type: "string", enum: ["rightOf", "leftOf", "above", "below"] },
+        label: STRING,
+      },
+      ["relation", "label"],
+    ),
+  },
+  ["key", "sid", "text", "desc", "cls", "role", "bounds", "score"],
+);
+
 const ACT_SCHEMA = objectSchema(
   {
     ok: BOOLEAN,
@@ -269,6 +304,7 @@ const ACT_SCHEMA = objectSchema(
     found: BOOLEAN,
     code: STRING,
     error: STRING,
+    candidates: { type: "array", items: CANDIDATE_SCHEMA },
     shotPath: STRING,
     image: IMAGE_SCHEMA,
     untrusted: UNTRUSTED_SCHEMA,
@@ -295,6 +331,10 @@ const DO_SCHEMA = objectSchema(
     steps: { type: "array", items: DO_STEP_SCHEMA },
     warnings: { type: "array", items: STRING },
     errors: { type: "array", items: STRING },
+    code: STRING,
+    step: { anyOf: [STRING, INTEGER] },
+    exitCode: INTEGER,
+    candidates: { type: "array", items: CANDIDATE_SCHEMA },
     flowPath: STRING,
     observed: objectSchema({ pkg: STRING, hash: STRING, activity: STRING }, ["pkg", "hash"]),
     shotPath: STRING,
@@ -408,6 +448,7 @@ const TOOLS: ToolDef[] = [
         verify: VERIFY_SCHEMA,
         captureOnFail: BOOLEAN,
         timeoutMs: INTEGER,
+        first: BOOLEAN,
         confirm: BOOLEAN,
       },
       ["action"],
@@ -555,6 +596,19 @@ function timeoutArg(args: Record<string, unknown>, name: string): number | undef
 
 /** Builds one AND-group from whichever selector fields the caller supplied. */
 function selectorFromArgs(args: Record<string, unknown>): Selector {
+  const rawSelector = args.selector;
+  if (rawSelector !== undefined) {
+    if (
+      !Array.isArray(rawSelector) ||
+      rawSelector.some((entry) => entry === null || typeof entry !== "object" || Array.isArray(entry))
+    ) {
+      throw new OpError("bad_request", "target.selector must be an array of condition objects");
+    }
+    if (["text", "desc", "id", "cls", "clickable", "editable", "scrollable"].some((name) => args[name] !== undefined)) {
+      throw new OpError("bad_request", "use either target.selector or target fields, not both");
+    }
+    return rawSelector as Selector;
+  }
   const cond: Condition = {};
   const text = strArg(args, "text");
   if (text !== undefined) cond.text = text;
@@ -590,7 +644,7 @@ function outcome(value: unknown): ToolOutcome {
 const MAX_DEVICE_TEXT = 512;
 
 /** Strips C0/C1 controls and zero-width/bidi marks, collapses whitespace, caps length. */
-function sanitizeDeviceText(raw: string): string {
+export function sanitizeDeviceText(raw: string): string {
   const cleaned = raw
     .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
     .replace(/[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, "")
@@ -609,6 +663,22 @@ function sanitizeStrings(value: unknown): unknown {
     return out;
   }
   return value;
+}
+
+/** Drops `suggested`: text sanitization can change what a selector matches, so MCP omits it. */
+function withoutSuggested(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map((entry) => {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) return entry;
+    const copy = { ...(entry as Record<string, unknown>) };
+    delete copy.suggested;
+    return copy;
+  });
+}
+
+/** MCP candidate payload: sanitized device text without `suggested` selectors. */
+export function mcpCandidateViews(value: unknown): unknown {
+  return sanitizeStrings(withoutSuggested(value));
 }
 
 /** Explicit boundary marking which output fields hold device-derived data. */
@@ -704,7 +774,9 @@ function flowDestructiveValue(file: string, vars: Record<string, string>): strin
 }
 
 function sanitizedDoPublic(result: DoResult): Record<string, unknown> {
-  return sanitizeStrings(doPublic(result)) as Record<string, unknown>;
+  const value = sanitizeStrings(doPublic(result)) as Record<string, unknown>;
+  if (value.candidates !== undefined) value.candidates = mcpCandidateViews(value.candidates);
+  return value;
 }
 
 function briefFlags(node: BriefNode): string[] {
@@ -900,16 +972,37 @@ async function verifyRequested(
   }
 }
 
+/** MCP act parity: more than one selector match is ambiguous unless `first:true`. */
+async function rejectAmbiguousSelector(
+  client: BridgeClient,
+  selector: Selector,
+  action: ResolveOptions["action"],
+  first: boolean,
+): Promise<void> {
+  if (first) return;
+  const tree = await dumpTree(client);
+  if (AxSelect.find(tree.root, selector, { limit: 2 }).length < 2) return;
+  const outcome = resolveCandidates(tree, { selector, action });
+  throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
+}
+
 async function actOnSelector(
   client: BridgeClient,
   selector: Selector,
   args: ActArgs,
-  timeoutMs?: number,
+  timeoutMs: number | undefined,
+  first: boolean,
 ): Promise<ActResult> {
   const deadline = Date.now() + Math.max(1, timeoutMs ?? 5000);
   for (;;) {
     const tree = await dumpTree(client);
-    const entry = AxSelect.first(tree.root, selector);
+    const matches = AxSelect.find(tree.root, selector, { limit: 2 });
+    if (matches.length > 1 && !first) {
+      const action = args.action === "longClick" ? "long" : "click";
+      const outcome = resolveCandidates(tree, { selector, action });
+      throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
+    }
+    const entry = matches[0];
     if (!entry) {
       if (Date.now() >= deadline) throw new OpError("not_found", "ax_act selector matched no node");
       await sleep(120);
@@ -981,6 +1074,10 @@ async function performAct(
 ): Promise<ActDetail> {
   const target = targetFromArgs(args);
   const detail: Record<string, unknown> = {};
+  const first = boolArg(args, "first") === true;
+  if (targetModes(target) > 1) {
+    throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+  }
 
   if (action === "key") {
     const raw = strArg(args, "key") ?? target.key;
@@ -1035,6 +1132,7 @@ async function performAct(
     if (targetModes(target) > 1) {
       throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
     }
+    if (target.selector.length > 0) await rejectAmbiguousSelector(client, target.selector, "type", first);
     let key = target.key;
     if (target.sid !== undefined) {
       const tree = await dumpTree(client);
@@ -1064,7 +1162,7 @@ async function performAct(
     const long = action === "long";
     const actArgs = actArgsFor(target, long ? "longClick" : "click");
     const result = target.selector.length > 0
-      ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"))
+      ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first)
       : await act(client, actArgs);
     detail.key = result.acted.key;
     detail.sid = result.acted.sid;
@@ -1103,7 +1201,7 @@ async function performAct(
     throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
   }
   const result = target.selector.length > 0
-    ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"))
+    ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first)
     : await act(client, actArgs);
   detail.key = result.acted.key;
   detail.sid = result.acted.sid;
@@ -1262,6 +1360,18 @@ async function callTool(
       try {
         result = await performAct(client, action, args);
       } catch (err) {
+        if (err instanceof AmbiguousError) {
+          const value: Record<string, unknown> = {
+            ok: false,
+            action,
+            verified: false,
+            code: err.code,
+            error: sanitizeDeviceText(err.message),
+            observed: deviceObserved(err.observed),
+            candidates: mcpCandidateViews(err.candidates),
+          };
+          return failureOutcome(markUntrusted(value, ["error", "observed", "candidates"]), []);
+        }
         if (!(err instanceof OpError) || err.code === "bad_request") throw err;
         const extra = captureOnFail ? await failureCapture(client) : {};
         let observed: { pkg: string; hash: string } | undefined;
@@ -1372,24 +1482,37 @@ async function callTool(
       }
       if (!result.ok) {
         const value: Record<string, unknown> = sanitizedDoPublic(result);
-        try {
-          const tree = await dumpTree(client);
-          value.observed = deviceObserved({ pkg: tree.pkg, hash: tree.hash });
-        } catch {
-          // The failure itself is what matters; observed is best effort.
+        if (value.observed === undefined) {
+          try {
+            const tree = await dumpTree(client);
+            value.observed = deviceObserved({ pkg: tree.pkg, hash: tree.hash });
+          } catch {
+            // The failure itself is what matters; observed is best effort.
+          }
         }
         if (result.kept) value.flowPath = result.tempPath;
         const extra = captureOnFail ? await failureCapture(client) : {};
         if (extra.shotPath !== undefined) value.shotPath = extra.shotPath;
         if (extra.image !== undefined) value.image = extra.image;
-        const fields = ["steps", "warnings", ...(value.observed === undefined ? [] : ["observed"])];
+        const fields = [
+          "steps",
+          "warnings",
+          ...(value.errors === undefined ? [] : ["errors"]),
+          ...(value.candidates === undefined ? [] : ["candidates"]),
+          ...(value.observed === undefined ? [] : ["observed"]),
+        ];
         return failureOutcome(markUntrusted(value, fields), extra.content ?? []);
       }
       const value: Record<string, unknown> = {
         ...sanitizedDoPublic(result),
         ...(result.kept ? { flowPath: result.tempPath } : {}),
       };
-      markUntrusted(value, ["steps", "warnings", ...(value.errors === undefined ? [] : ["errors"])]);
+      markUntrusted(value, [
+        "steps",
+        "warnings",
+        ...(value.errors === undefined ? [] : ["errors"]),
+        ...(value.candidates === undefined ? [] : ["candidates"]),
+      ]);
       return {
         value,
         content: [

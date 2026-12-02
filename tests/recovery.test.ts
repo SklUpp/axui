@@ -3,8 +3,8 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
-import { resolveCandidates } from "../src/recover.ts";
-import type { TreeInfo, UiNode } from "../src/types.ts";
+import { candidateViews, resolveCandidates } from "../src/recover.ts";
+import type { Bounds, TreeInfo, UiNode } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -93,6 +93,136 @@ test("a unique exact goal label wins over substring neighbours", () => {
   const outcome = resolveCandidates(tree, { query: "Wi-Fi", action: "click" });
   expect(outcome.ambiguous).toBe(false);
   expect(outcome.candidate?.text).toBe("Wi-Fi");
+});
+
+function twoSectionOkTree(): TreeInfo {
+  const child = (key: string, idx: number, text: string, bounds: Bounds, cls = "android.widget.TextView"): UiNode => ({
+    ...textNode(key, idx, text),
+    cls,
+    bounds,
+  });
+  const section = (key: string, idx: number, label: string, top: number): UiNode => ({
+    ...textNode(key, idx, label),
+    cls: "android.widget.LinearLayout",
+    bounds: [0, top, 1000, top + 400],
+    clickable: false,
+    children: [
+      child(`${key}.0`, 0, label, [0, top, 1000, top + 80]),
+      child(`${key}.1`, 1, "OK", [100, top + 200, 300, top + 280], "android.widget.Button"),
+    ],
+  });
+  return {
+    pkg: "com.example.app",
+    activity: "com.example.app/.Main",
+    screen: { width: 1000, height: 1000 },
+    rotation: 0,
+    density: 1,
+    ts: 1,
+    hash: "0000000000000002",
+    root: {
+      ...textNode("", 0, ""),
+      key: "",
+      depth: 0,
+      cls: "android.widget.FrameLayout",
+      bounds: [0, 0, 1000, 1000],
+      clickable: false,
+      children: [section("0.0", 0, "Account A", 0), section("0.1", 1, "Account B", 500)],
+    },
+  };
+}
+
+test("duplicate OK in two sections yields distinct hints and suggested selectors", () => {
+  const tree = twoSectionOkTree();
+  const outcome = resolveCandidates(tree, { query: "OK", action: "click" });
+  expect(outcome.ambiguous).toBe(true);
+  const views = candidateViews(outcome.candidates, 3, tree);
+  expect(views).toHaveLength(2);
+  const [first, second] = views;
+  if (!first || !second) throw new Error("expected two candidate views");
+  expect(first.role).toBe("button");
+  expect(first.text).toBe("OK");
+  expect(first.suggested).toBeDefined();
+  expect(second.suggested).toBeDefined();
+  expect(JSON.stringify(first.suggested)).not.toBe(JSON.stringify(second.suggested));
+  expect(first.relative?.label).toBe("Account A");
+  expect(second.relative?.label).toBe("Account B");
+  expect(first.path).toContain("Account A");
+  expect(second.path).toContain("Account B");
+  expect(first.unique?.text).toBe(false);
+  for (const view of views) {
+    expect(view.suggested).toBeDefined();
+    const rerun = resolveCandidates(tree, { selector: view.suggested as NonNullable<typeof view.suggested>, action: "click" });
+    expect(rerun.candidates).toHaveLength(1);
+    expect(rerun.candidates[0]?.key).toBe(view.key);
+  }
+});
+
+function longPressTree(): TreeInfo {
+  const button = (key: string, idx: number, top: number): UiNode => ({
+    ...textNode(key, idx, "OK"),
+    cls: "android.widget.Button",
+    bounds: [100, top + 200, 300, top + 280],
+    clickable: false,
+    longClickable: true,
+  });
+  const section = (key: string, idx: number, label: string, top: number): UiNode => ({
+    ...textNode(key, idx, label),
+    cls: "android.widget.LinearLayout",
+    bounds: [0, top, 1000, top + 400],
+    children: [
+      { ...textNode(`${key}.0`, 0, label), bounds: [0, top, 1000, top + 80] },
+      button(`${key}.1`, 1, top),
+    ],
+  });
+  return {
+    pkg: "com.example.app",
+    activity: "com.example.app/.Main",
+    screen: { width: 1000, height: 1000 },
+    rotation: 0,
+    density: 1,
+    ts: 1,
+    hash: "0000000000000003",
+    root: {
+      ...textNode("", 0, ""),
+      key: "",
+      depth: 0,
+      cls: "android.widget.FrameLayout",
+      bounds: [0, 0, 1000, 1000],
+      clickable: false,
+      children: [section("0.0", 0, "Press A", 0), section("0.1", 1, "Press B", 500)],
+    },
+  };
+}
+
+test("longClickable-only targets verify suggested with the long action", () => {
+  const tree = longPressTree();
+  const outcome = resolveCandidates(tree, { query: "OK", action: "long" });
+  expect(outcome.ambiguous).toBe(true);
+  const views = candidateViews(outcome.candidates, 3, tree);
+  expect(views).toHaveLength(2);
+  for (const view of views) {
+    expect(view.suggested).toBeDefined();
+    const rerun = resolveCandidates(tree, {
+      selector: view.suggested as NonNullable<typeof view.suggested>,
+      action: "long",
+    });
+    expect(rerun.candidates).toHaveLength(1);
+    expect(rerun.candidates[0]?.key).toBe(view.key);
+  }
+});
+
+test("candidate target names the acted-on node when it differs from the label", () => {
+  const tree = longPressTree();
+  const outcome = resolveCandidates(tree, { query: "OK", action: "click" });
+  expect(outcome.ambiguous).toBe(true);
+  const views = candidateViews(outcome.candidates, 3, tree);
+  expect(views).toHaveLength(2);
+  for (const view of views) {
+    expect(view.target).toBeDefined();
+    expect(view.target?.key).toBe(view.key);
+    expect(typeof view.target?.role).toBe("string");
+    expect(view.target?.bounds).toHaveLength(4);
+  }
 });
 
 const bridges: FakeBridge[] = [];
@@ -193,12 +323,31 @@ describe("R1 recovery ladder", () => {
     const candidates = list(doc.candidates).map(obj);
     expect(candidates.length).toBe(2);
     for (const candidate of candidates) {
-      for (const field of ["sid", "text", "desc", "cls", "bounds", "score"]) {
+      for (const field of ["sid", "text", "desc", "cls", "role", "bounds", "score"]) {
         expect(Object.hasOwn(candidate, field)).toBe(true);
       }
+      expect(Array.isArray(candidate.path)).toBe(true);
+      expect(obj(candidate.unique).text).toBe(false);
     }
+    expect(candidates.some((candidate) => candidate.suggested !== undefined)).toBe(true);
+    expect(obj(doc.untrusted)).toMatchObject({ provenance: "device-ui" });
+    expect(list(obj(doc.untrusted).fields)).toContain("candidates");
     expect(obj(doc.observed).pkg).toBe("com.example.app");
     expect(fake.state.screen).toBe("dupes");
+  });
+
+  test("act selector ambiguity fails unless --first", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const ambiguous = await runCli(["act", "click", "--text", "Open", "--json"], envFor(fake));
+    expect(ambiguous.code).toBe(1);
+    const doc = obj(JSON.parse(ambiguous.stdout));
+    expect(doc.code).toBe("ambiguous");
+    expect(list(doc.candidates)).toHaveLength(2);
+    expect(list(obj(doc.untrusted).fields)).toContain("candidates");
+
+    const first = await runCli(["act", "click", "--text", "Open", "--first", "--json"], envFor(fake));
+    expect(first.code).toBe(0);
   });
 
   test("--first acts on the top ambiguous candidate with a warning", async () => {
@@ -666,7 +815,32 @@ describe("R1 recovery ladder", () => {
     expect(strict.code).toBe(1);
     const record = obj(JSON.parse(strict.stdout.trim().split("\n")[0]));
     expect(record.code).toBe("ambiguous");
-    expect(list(record.candidates).length).toBe(2);
+    expect(obj(record.untrusted).provenance).toBe("device-ui");
+    const candidates = list(record.candidates).map(obj);
+    expect(candidates.length).toBe(2);
+    for (const candidate of candidates) {
+      expect(Array.isArray(candidate.path)).toBe(true);
+      expect(typeof candidate.role).toBe("string");
+    }
+    const chosen = candidates.find((candidate) => candidate.suggested !== undefined);
+    expect(chosen).toBeDefined();
+    const suggested = chosen?.suggested;
+    expect(suggested).toBeDefined();
+
+    const suggestedPath = join(dir, "suggested.json");
+    writeFileSync(
+      suggestedPath,
+      JSON.stringify({
+        name: "suggested",
+        app: "com.example.app",
+        steps: [{ click: { sel: suggested } }],
+      }),
+    );
+    const roundTrip = await runCli(["flow", "run", suggestedPath, "--json"], envFor(fake));
+    expect(roundTrip.code).toBe(0);
+    const clicked = obj(JSON.parse(roundTrip.stdout.trim().split("\n")[0]));
+    expect(obj(clicked.value).key).toBe(chosen?.key);
+    fake.state.screen = "dupes";
 
     const firstPath = join(dir, "first.json");
     writeFileSync(

@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -803,6 +804,107 @@ describe("ax mcp server", () => {
     expect(label).toBe("ok AB" + "x".repeat(507));
     expect(label.length).toBe(512);
     expect(obj(observed.untrusted)).toMatchObject({ provenance: "device-ui" });
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("MCP drops suggested when sanitization would change what it matches", () => {
+    expect(sanitizeDeviceText("Open\nNow")).toBe("Open Now");
+    const [view] = list(mcpCandidateViews([
+      {
+        key: "0.4",
+        sid: "sid-0.4",
+        text: "Open\nNow",
+        desc: "",
+        cls: "android.widget.Button",
+        role: "button",
+        bounds: [0, 0, 10, 10],
+        score: 1,
+        suggested: [{ text: "Open\nNow" }],
+      },
+    ])).map(obj);
+    expect(view?.text).toBe("Open Now");
+    expect(view?.suggested).toBeUndefined();
+  });
+
+  test("ax_auto ambiguity exposes sanitized candidate hints as untrusted", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const session = await initialized(fake);
+    const result = await session.callTool(2, "ax_auto", {
+      goal: "click Open",
+      maxScroll: 0,
+      timeoutMs: 2000,
+    });
+    expect(result.isError).toBe(true);
+    const doc = obj(result.structuredContent);
+    expect(doc.code).toBe("ambiguous");
+    expect(doc.exitCode).toBe(1);
+    expect(list(doc.errors).join(" ")).toContain("ambiguous target");
+    const candidates = list(doc.candidates).map(obj);
+    expect(candidates).toHaveLength(2);
+    for (const candidate of candidates) {
+      expect(typeof candidate.role).toBe("string");
+      expect(Array.isArray(candidate.path)).toBe(true);
+      expect(obj(candidate.unique).text).toBe(false);
+      expect(candidate.suggested).toBeUndefined();
+    }
+    expect(obj(doc.untrusted)).toMatchObject({ provenance: "device-ui" });
+    const fields = list(obj(doc.untrusted).fields);
+    expect(fields).toContain("candidates");
+    expect(fields).toContain("observed");
+    const serialized = JSON.stringify(doc.candidates);
+    expect(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e]/.test(serialized)).toBe(false);
+    expect(obj(doc.observed).pkg).toBe("com.example.app");
+
+    const acted = await session.callTool(3, "ax_act", { action: "click", key: String(candidates[0]?.key) });
+    expect(acted.isError).toBe(false);
+    expect(obj(acted.structuredContent).ok).toBe(true);
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_act target.selector ambiguity needs first and rejects mixed targets", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupes";
+    const session = await initialized(fake);
+    const ambiguous = await session.callTool(2, "ax_act", {
+      action: "click",
+      target: { selector: [{ text: "Open" }] },
+    });
+    expect(ambiguous.isError).toBe(true);
+    const doc = obj(ambiguous.structuredContent);
+    expect(doc.code).toBe("ambiguous");
+    expect(list(doc.candidates)).toHaveLength(2);
+    for (const candidate of list(doc.candidates).map(obj)) {
+      expect(candidate.suggested).toBeUndefined();
+    }
+    expect(list(obj(doc.untrusted).fields)).toContain("candidates");
+
+    const first = await session.callTool(3, "ax_act", {
+      action: "click",
+      target: { selector: [{ text: "Open" }] },
+      first: true,
+    });
+    expect(first.isError).toBe(false);
+
+    const mixed = await session.callTool(4, "ax_act", {
+      action: "click",
+      key: "0.0.1",
+      target: { selector: [{ text: "Open" }] },
+    });
+    expect(mixed.isError).toBe(true);
+    const body = obj(JSON.parse(String(obj(list(mixed.content)[0]).text)));
+    expect(body.code).toBe("bad_request");
+
+    for (const [id, action] of [[5, "wait"], [6, "key"]] as const) {
+      const mixedAction = await session.callTool(id, "ax_act", {
+        action,
+        key: action === "key" ? "home" : "0.3",
+        target: { selector: [{ text: "Open" }] },
+      });
+      expect(mixedAction.isError).toBe(true);
+      const mixedBody = obj(JSON.parse(String(obj(list(mixedAction.content)[0]).text)));
+      expect(mixedBody.code).toBe("bad_request");
+    }
     expect(await session.end()).toBe(0);
   }, 20000);
 

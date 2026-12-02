@@ -619,7 +619,7 @@ async function resolveNode(
     if (outcome.ambiguous) process.stderr.write("ambiguous target: acting on the top candidate\n");
     return new NodeHandle(client, tree, outcome.candidate.node);
   }
-  if (outcome.ambiguous) throw new AmbiguousError(candidateViews(outcome.candidates), outcome.observed);
+  if (outcome.ambiguous) throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
   throw new ApiError(`no node matched ${JSON.stringify(sel)}`, "not_found");
 }
 
@@ -1076,6 +1076,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
             record.code = "ambiguous";
             record.candidates = err.candidates;
             record.observed = err.observed;
+            record.untrusted = { provenance: "device-ui", fields: ["candidates", "observed"] };
           } else if (err instanceof ExhaustedError) {
             record.code = "exhausted";
             record.attempts = err.attempts;

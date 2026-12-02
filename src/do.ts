@@ -560,7 +560,7 @@ async function locate(
       throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(opts.within ?? [])}`, "scope_not_found");
     }
     if (resolved.ambiguous && opts.first !== true) {
-      throw new AmbiguousError(candidateViews(resolved.candidates), resolved.observed);
+      throw new AmbiguousError(candidateViews(resolved.candidates, 3, tree), resolved.observed);
     }
     const scopedMatches =
       opts.within === undefined
@@ -706,12 +706,22 @@ export function doPublic(result: DoResult): {
   steps: DoStepResult[];
   warnings: string[];
   errors?: string[];
+  code?: string;
+  step?: number | string;
+  exitCode: number;
+  candidates?: CandidateView[];
+  observed?: Observed;
 } {
   return {
     ok: result.ok,
     steps: result.steps,
     warnings: result.warnings,
     ...(result.errors ? { errors: result.errors } : {}),
+    ...(result.code === undefined ? {} : { code: result.code }),
+    ...(result.step === undefined ? {} : { step: result.step }),
+    exitCode: result.exitCode,
+    ...(result.candidates === undefined ? {} : { candidates: result.candidates }),
+    ...(result.observed === undefined ? {} : { observed: result.observed }),
   };
 }
 
@@ -1107,7 +1117,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(within ?? [])}`, "scope_not_found");
           }
           if (resolved.ambiguous && options.first !== true) {
-            throw new AmbiguousError(candidateViews(resolved.candidates), resolved.observed);
+            throw new AmbiguousError(candidateViews(resolved.candidates, 3, tree), resolved.observed);
           }
           const primary = resolved.candidate
             ? { selector: resolved.candidate.selector, warnings: [] as string[] }

@@ -53,6 +53,7 @@ import {
 import { diffTrees, nodeLabel, renderTree } from "./render.ts";
 import { analyzeScreen, renderAnalyze } from "./analyze.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
+import { AmbiguousError, candidateViews, resolveCandidates } from "./recover.ts";
 import { SCHEMA } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
 import { AxSelect, parseSelectorInput, shorthandSelector } from "./select.ts";
@@ -987,6 +988,7 @@ const ACT_FLAGS = [
   "appear",
   "verify-pkg",
   "timeout",
+  "first",
   "steps",
   "idem",
   "json",
@@ -1060,17 +1062,29 @@ function selectorFromFlags(flags: RawFlag[]): Selector {
   return selector;
 }
 
-/** Waits for the first selector match, re-dumping every 120 ms until the deadline. */
-async function resolveSelectorFirst(
+/**
+ * Waits for a selector match, re-dumping every 120 ms. More than one match is
+ * ambiguous unless `first`, matching `ax auto`/flow and MCP `ax_act`.
+ */
+async function resolveSelectorNode(
   client: BridgeClient,
   selector: Selector,
   timeoutMs: number,
+  action: "click" | "long" | "type" | "scroll",
+  first: boolean,
 ): Promise<UiNode> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const tree = await dumpTree(client);
-    const entry = AxSelect.first(tree.root, selector);
-    if (entry) return entry.node;
+    const matches = AxSelect.find(tree.root, selector, { limit: 2 });
+    if (matches.length > 1 && !first) {
+      const outcome = resolveCandidates(tree, {
+        selector,
+        action: action === "long" ? "long" : action === "type" ? "type" : "click",
+      });
+      throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
+    }
+    if (matches[0]) return matches[0].node;
     if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
     await sleep(120);
   }
@@ -1125,6 +1139,7 @@ async function cmdAct(rest: string[]): Promise<number> {
 
   const action = parsed.positionals[0];
   if (action === undefined) throw new UsageError("act needs an action");
+  const first = hasFlag(parsed.flags, "first");
   if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
 
   const nodeKey = flagValue(parsed.flags, "node");
@@ -1186,7 +1201,7 @@ async function cmdAct(rest: string[]): Promise<number> {
     if (nodeKey !== undefined) args.push("--key", nodeKey);
     else if (sid !== undefined) args.push("--sid", sid);
     else if (hasSelectorTarget(parsed.flags)) {
-      await resolveSelectorFirst(client, selectorFromFlags(parsed.flags), retryTimeoutMs);
+      await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, action === "long" ? "long" : "click", first);
       args.push(...selectorTokens(parsed.flags));
     } else throw new UsageError("act needs a target: --node, --sid, a selector, or --at");
     if (gone !== undefined) args.push(`--verify-gone=${gone}`);
@@ -1207,7 +1222,7 @@ async function cmdAct(rest: string[]): Promise<number> {
     if (nodeKey !== undefined) args.push("--key", nodeKey);
     else if (sid !== undefined) args.push("--sid", sid);
     else if (hasSelectorTarget(parsed.flags)) {
-      await resolveSelectorFirst(client, selectorFromFlags(parsed.flags), retryTimeoutMs);
+      await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, "scroll", first);
       args.push(...selectorTokens(parsed.flags));
     } else throw new UsageError("act needs a target: --node, --sid, or a selector");
     if (gone !== undefined) args.push(`--verify-gone=${gone}`);
@@ -1227,7 +1242,7 @@ async function cmdAct(rest: string[]): Promise<number> {
       if (key === undefined) throw new OpError("not_found", "no node with that sid");
     }
     const selector = hasSelectorTarget(parsed.flags) ? selectorFromFlags(parsed.flags) : undefined;
-    if (key === undefined && selector) key = (await resolveSelectorFirst(client, selector, retryTimeoutMs)).key;
+    if (key === undefined && selector) key = (await resolveSelectorNode(client, selector, retryTimeoutMs, "type", first)).key;
     const result = await typeText(client, {
       ...(key === undefined ? {} : { key }),
       ...(key === undefined && selector ? { selector } : {}),
@@ -1840,6 +1855,12 @@ async function cmdAuto(rest: string[]): Promise<number> {
         ...(result.code === undefined ? {} : { code: result.code }),
         ...(result.step === undefined ? {} : { step: result.step }),
         ...(result.candidates === undefined ? {} : { candidates: result.candidates }),
+        ...(result.candidates === undefined ? {} : {
+          untrusted: {
+            provenance: "device-ui",
+            fields: ["candidates", ...(result.observed === undefined ? [] : ["observed"])],
+          },
+        }),
         ...(result.observed === undefined ? {} : { observed: result.observed }),
         ...(result.attempts === undefined ? {} : { attempts: result.attempts }),
         exitCode: result.exitCode,
@@ -1980,6 +2001,10 @@ function fatal(err: unknown): number {
     log(USAGE);
     code = "usage";
     exit = 2;
+  } else if (err instanceof AmbiguousError) {
+    log(`ax: ${err.message}`);
+    code = err.code;
+    exit = 1;
   } else if (err instanceof OpError) {
     log(`ax: ${err.code}: ${err.message}`);
     code = err.code;
@@ -1994,7 +2019,14 @@ function fatal(err: unknown): number {
   }
   if (jsonOutput) {
     const message = err instanceof Error ? err.message : String(err);
-    out(JSON.stringify({ ok: false, code, error: message }) + "\n");
+    const ambiguous = err instanceof AmbiguousError
+      ? {
+          candidates: err.candidates,
+          observed: err.observed,
+          untrusted: { provenance: "device-ui", fields: ["candidates", "observed"] },
+        }
+      : {};
+    out(JSON.stringify({ ok: false, code, error: message, ...ambiguous }) + "\n");
   }
   return exit;
 }

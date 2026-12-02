@@ -118,7 +118,7 @@ export const SCHEMA: SchemaDoc = {
       name: "act",
       summary: "Perform one action on a target, or run an ordered step batch.",
       usage:
-        'ax act <action> [--node K | --sid S | --text/--desc/--id/--cls S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--appear S] [--verify-pkg P] [--timeout 5000] [--json]\n' +
+        'ax act <action> [--node K | --sid S | --text/--desc/--id/--cls S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--appear S] [--verify-pkg P] [--first] [--timeout 5000] [--json]\n' +
         "ax act --steps '<json|@file|->' [--json]",
       mutates: true,
       flags: [
@@ -143,6 +143,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "gone", type: "string", note: "verification: this tree key must disappear" },
         { name: "appear", type: "string", note: "verification: this text must appear" },
         { name: "verify-pkg", type: "string", note: "verification: foreground package" },
+        { name: "first", type: "boolean", note: "act on the first match when a selector is ambiguous" },
         { name: "timeout", type: "number", default: 5000 },
         { name: "steps", type: "string", note: "JSON batch steps, @file, or - for stdin" },
         { name: "idem", type: "string", note: "device-side idempotency key for act-based actions" },

@@ -22,8 +22,9 @@ import {
   swipe,
 } from "./ops.ts";
 import { OpError } from "./ops.ts";
+import { roleOf } from "./screen.ts";
 import { AxSelect } from "./select.ts";
-import type { Bounds, Condition, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
+import type { Bounds, Condition, Observed, Role, Selector, TreeInfo, UiNode } from "./types.ts";
 
 export const SETTLE_TIMEOUT_MS = 750;
 export const SETTLE_QUIET_MS = 100;
@@ -74,14 +75,45 @@ export interface ResolvedCandidate {
   selector: Selector;
 }
 
+export interface CandidateAnchor {
+  label: string;
+  role: Role;
+  relation: "sibling" | "ancestor";
+}
+
+export type CandidateRelation = "rightOf" | "leftOf" | "above" | "below";
+
+export interface CandidateRelative {
+  relation: CandidateRelation;
+  label: string;
+}
+
+export interface CandidateUniqueness {
+  id?: boolean;
+  desc?: boolean;
+  text?: boolean;
+}
+
+/** Ambiguity hint for one candidate; device text is untrusted data. */
 export interface CandidateView {
   key: string;
   sid: string;
   text: string;
   desc: string;
   cls: string;
+  role: Role;
   bounds: Bounds;
   score: number;
+  /** Present only when the caller supplied a tree (CLI auto/flow paths do). */
+  path?: string[];
+  /** Action target when it differs from the matched label node that supplies text/bounds. */
+  target?: { key: string; role: Role; bounds: Bounds };
+  id?: string;
+  unique?: CandidateUniqueness;
+  anchor?: CandidateAnchor;
+  relative?: CandidateRelative;
+  /** Selector verified to resolve back to this candidate key; absent when none is unique. */
+  suggested?: Selector;
 }
 
 export interface ResolveOutcome {
@@ -146,16 +178,180 @@ export function observedOf(tree: TreeInfo): Observed {
   return { pkg: tree.pkg, activity: tree.activity, hash: tree.hash };
 }
 
-export function candidateViews(candidates: ResolvedCandidate[], limit = 3): CandidateView[] {
-  return candidates.slice(0, limit).map((candidate) => ({
-    key: candidate.key,
-    sid: candidate.sid,
-    text: candidate.text,
-    desc: candidate.desc,
-    cls: candidate.cls,
-    bounds: candidate.bounds,
-    score: candidate.score,
-  }));
+/** Hints are built only for the returned top-K candidates; work stays bounded. */
+export function candidateViews(
+  candidates: ResolvedCandidate[],
+  limit = 3,
+  tree?: TreeInfo,
+): CandidateView[] {
+  return candidates.slice(0, limit).map((candidate) => {
+    const view: CandidateView = {
+      key: candidate.key,
+      sid: candidate.sid,
+      text: candidate.text,
+      desc: candidate.desc,
+      cls: candidate.cls,
+      role: roleOf(candidate.matchNode),
+      bounds: candidate.bounds,
+      score: candidate.score,
+    };
+    if (candidate.node.key !== candidate.matchNode.key) {
+      view.target = { key: candidate.node.key, role: roleOf(candidate.node), bounds: candidate.node.bounds };
+    }
+    if (!tree) return view;
+    const hints = candidateHints(tree, candidate);
+    if (hints.path.length > 0) view.path = hints.path;
+    if (candidate.matchNode.id !== "") view.id = candidate.matchNode.id;
+    if (hints.unique) view.unique = hints.unique;
+    if (hints.anchor) view.anchor = hints.anchor;
+    if (hints.relative) view.relative = hints.relative;
+    if (hints.suggested) view.suggested = hints.suggested;
+    return view;
+  });
+}
+
+interface CandidateHints {
+  path: string[];
+  unique?: CandidateUniqueness;
+  anchor?: CandidateAnchor;
+  relative?: CandidateRelative;
+  suggested?: Selector;
+}
+
+function nodeLabel(node: UiNode): string {
+  return node.text || node.desc || node.id;
+}
+
+function pathEntry(node: UiNode): string {
+  const label = nodeLabel(node);
+  const role = roleOf(node);
+  if (label === "") return role === "unknown" ? "" : role;
+  return role === "unknown" ? label : `${label} (${role})`;
+}
+
+function center(bounds: Bounds): [number, number] {
+  return [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2];
+}
+
+function relationOf(target: UiNode, anchor: UiNode): CandidateRelation | null {
+  const [tx, ty] = center(target.bounds);
+  const [ax, ay] = center(anchor.bounds);
+  const dx = tx - ax;
+  const dy = ty - ay;
+  if (dx === 0 && dy === 0) return null;
+  if (Math.abs(dx) >= Math.abs(dy)) return dx > 0 ? "rightOf" : "leftOf";
+  return dy > 0 ? "below" : "above";
+}
+
+function anchorConditionOf(node: UiNode): Condition | null {
+  if (node.id) return { id: node.id };
+  if (node.desc) return { desc: node.desc };
+  if (node.text) return { text: node.text };
+  return null;
+}
+
+function selectorUnique(root: UiNode, selector: Selector): boolean {
+  return AxSelect.find(root, selector, { limit: 2 }).length === 1;
+}
+
+function verifiedSelector(tree: TreeInfo, candidate: ResolvedCandidate, selector: Selector): boolean {
+  const node = candidate.node;
+  const action: ResolveOptions["action"] = node.editable
+    ? "type"
+    : node.clickable
+      ? "click"
+      : node.longClickable
+        ? "long"
+        : "wait";
+  const outcome = resolveCandidates(tree, { selector, action });
+  return outcome.candidates.length === 1 && outcome.candidates[0]?.key === candidate.key;
+}
+
+function usableSelector(tree: TreeInfo, candidate: ResolvedCandidate, selector: Selector): boolean {
+  return selectorUnique(tree.root, selector) && verifiedSelector(tree, candidate, selector);
+}
+
+/** Nearest labelled sibling, else nearest labelled ancestor. */
+function nearestAnchor(root: UiNode, node: UiNode): CandidateAnchor | undefined {
+  const ancestors = ancestorsOf(root, node);
+  const parent = ancestors[ancestors.length - 1];
+  if (parent) {
+    const siblings = [...parent.children]
+      .filter((sibling) => sibling !== node)
+      .sort((a, b) => Math.abs(a.idx - node.idx) - Math.abs(b.idx - node.idx));
+    for (const sibling of siblings) {
+      const label = nodeLabel(sibling);
+      if (label !== "") return { label, role: roleOf(sibling), relation: "sibling" };
+    }
+  }
+  for (let i = ancestors.length - 1; i >= 0; i--) {
+    const ancestor = ancestors[i];
+    if (!ancestor) continue;
+    const label = nodeLabel(ancestor);
+    if (label !== "") return { label, role: roleOf(ancestor), relation: "ancestor" };
+  }
+  return undefined;
+}
+
+/** Labelled nodes nearest to the target, closest first (bounded). */
+function anchorCandidates(root: UiNode, node: UiNode): UiNode[] {
+  const [tx, ty] = center(node.bounds);
+  const entries: UiNode[] = [];
+  const walk = (current: UiNode): void => {
+    if (current !== node && anchorConditionOf(current) !== null) entries.push(current);
+    for (const child of current.children) walk(child);
+  };
+  walk(root);
+  return entries
+    .sort((a, b) => {
+      const [ax, ay] = center(a.bounds);
+      const [bx, by] = center(b.bounds);
+      return (ax - tx) ** 2 + (ay - ty) ** 2 - ((bx - tx) ** 2 + (by - ty) ** 2);
+    })
+    .slice(0, 12);
+}
+
+function candidateHints(tree: TreeInfo, candidate: ResolvedCandidate): CandidateHints {
+  const node = candidate.matchNode;
+  const path = ancestorsOf(tree.root, node).map(pathEntry).filter((entry) => entry !== "");
+  const hints: CandidateHints = { path };
+
+  const unique: CandidateUniqueness = {};
+  if (node.id) unique.id = selectorUnique(tree.root, [{ id: node.id }]);
+  if (node.desc) unique.desc = selectorUnique(tree.root, [{ desc: node.desc }]);
+  if (node.text) unique.text = selectorUnique(tree.root, [{ text: node.text }]);
+  if (Object.keys(unique).length > 0) hints.unique = unique;
+
+  const anchor = nearestAnchor(tree.root, node);
+  if (anchor) hints.anchor = anchor;
+
+  const attempts: Selector[] = [];
+  if (node.id) attempts.push([{ id: node.id }]);
+  if (node.desc) attempts.push([{ desc: node.desc }]);
+  const role = roleOf(node);
+  if (node.text) attempts.push([{ text: node.text, role }]);
+  for (const selector of attempts) {
+    if (usableSelector(tree, candidate, selector)) {
+      hints.suggested = selector;
+      break;
+    }
+  }
+
+  let relationSelector: Selector | undefined;
+  for (const anchorNode of anchorCandidates(tree.root, node)) {
+    const relation = relationOf(node, anchorNode);
+    const anchorCondition = anchorConditionOf(anchorNode);
+    if (relation === null || anchorCondition === null) continue;
+    if (!hints.relative) hints.relative = { relation, label: nodeLabel(anchorNode) };
+    if (hints.suggested || relationSelector) continue;
+    const condition: Condition = { role };
+    if (node.text) condition.text = node.text;
+    condition[relation] = anchorCondition;
+    const selector: Selector = [condition];
+    if (usableSelector(tree, candidate, selector)) relationSelector = selector;
+  }
+  if (!hints.suggested && relationSelector) hints.suggested = relationSelector;
+  return hints;
 }
 
 function boundsArea(bounds: Bounds): number {

@@ -424,7 +424,8 @@ and 1 on a pre-v3 bridge that answers `unknown op` (the error says which APK ver
 (tree key), `--sid S`, `--text S`/`--desc S`/`--id S`/`--cls S`, or `--at x,y` for clicks. Action
 values: `--value S` (type, with optional `--clear`), `--name K` (key), `--direction up|down|left|right`
 (scroll/swipe), `--from x,y --to x,y` (swipe), `--path "x,y;..."` (gesture), `--ms N` (swipe/gesture).
-A selector target resolves the first match to its `key` plus an `expect` guard.
+A selector target with one match resolves to its `key` plus an `expect` guard; more than one match
+exits `1` with `code:"ambiguous"` and the candidate payload unless `--first` takes the first match.
 
 Verification flags: `--gone K` (that tree key must disappear), `--appear S` (text must appear),
 `--verify-pkg P`, `--timeout 5000`, and `--idem K` for device actions.
@@ -447,6 +448,53 @@ no `id`/`desc`, `relativeHints` contains up to two unique `role`+`rightOf/leftOf
 built from the nearest labelled nodes (use them as anchors, not as guarantees). The compact map also
 emits `role` per node. Without `--query`, `ax inspect` prints the compact interactive map. No matches
 is still exit 0 with an empty list.
+
+An ambiguous `ax auto` target exits `1` with `code:"ambiguous"` and a `candidates` array (at most
+three). Each candidate keeps `key`, `sid`, `text`, `desc`, `cls`, `role`, `bounds`, and `score`.
+`text`, `desc`, `sid`, `cls`, `bounds`, `role`, `path`, and the hint fields describe the matched
+label node; `key` is the node the action targets. When those differ, `target:{key,role,bounds}`
+names the action target explicitly. Hints are `path` (ancestor labels/roles from the root, empty
+entries omitted), `id` and `unique:{id?,desc?,text?}` when those fields exist, `anchor` (nearest
+labelled sibling, else ancestor, with `relation:"sibling"|"ancestor"`), `relative` (nearest labelled
+`rightOf|leftOf|above|below` anchor and its `label`), and `suggested`, a selector that the resolver
+verified to return this exact candidate `key`. `suggested` is omitted when no unique selector
+exists; duplicate labels are separated by `text`+`role` or by a `text`/`role` condition plus a
+relation anchor. Device text in these fields is untrusted: the document marks them with
+`untrusted:{provenance:"device-ui",fields:["candidates",…]}`.
+
+The CLI may act on `suggested` directly. MCP never emits `suggested` because text sanitization can
+change what its strings match; use `key` or `sid` as the MCP pass-back handle (`ax_act` `key`/`sid`).
+`ax act` with a selector that matches more than one node fails `1` with `code:"ambiguous"` and the
+same candidate payload unless `--first` (MCP: `first:true`) picks the first match.
+
+```json
+{
+  "ok": false,
+  "code": "ambiguous",
+  "exitCode": 1,
+  "errors": ["ambiguous target: 2 candidates"],
+  "candidates": [
+    {
+      "key": "0.0.1", "sid": "a1b2c3d4e5f6", "text": "OK", "desc": "",
+      "cls": "android.widget.Button", "role": "button", "bounds": [100, 200, 300, 280],
+      "score": 135, "path": ["Account A"], "unique": { "text": false },
+      "anchor": { "label": "Account A", "role": "unknown", "relation": "ancestor" },
+      "relative": { "relation": "leftOf", "label": "Account A" },
+      "suggested": [{ "text": "OK", "role": "button", "leftOf": { "text": "Account A" } }]
+    },
+    {
+      "key": "0.1.1", "sid": "f6e5d4c3b2a1", "text": "OK", "desc": "",
+      "cls": "android.widget.Button", "role": "button", "bounds": [100, 700, 300, 780],
+      "score": 135, "path": ["Account B"], "unique": { "text": false },
+      "anchor": { "label": "Account B", "role": "unknown", "relation": "ancestor" },
+      "relative": { "relation": "leftOf", "label": "Account B" },
+      "suggested": [{ "text": "OK", "role": "button", "leftOf": { "text": "Account B" } }]
+    }
+  ],
+  "observed": { "pkg": "com.example.app", "activity": ".Main", "hash": "0000000000000001" },
+  "untrusted": { "provenance": "device-ui", "fields": ["candidates", "observed"] }
+}
+```
 
 `ax auto` executes a deterministic goal. `--app` launches first; `--within` scopes
 resolution and scrolling; `--strict` (default) fails ambiguous targets, `--first`
