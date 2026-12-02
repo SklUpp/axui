@@ -1,6 +1,6 @@
 {
   "name": "axui",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Android UI automation from Termux: accessibility bridge, Bun CLI, and MCP server",
   "license": "MIT",
   "repository": {
