@@ -214,7 +214,7 @@ ax auto "open Settings; click Open accessibility settings" --dry-run --json | jq
 ok "inspect/auto"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 20' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 21' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"

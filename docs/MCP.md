@@ -1,28 +1,30 @@
 # MCP server
 
-`ax mcp` speaks the Model Context Protocol over stdio: JSON-RPC 2.0, one JSON object
-per line, responses on stdout, diagnostics on stderr, EOF exits 0. It uses
-`AX_URL`/`AX_TOKEN` like the rest of the CLI. Protocol revision: **2025-06-18**
-(tools with `structuredContent`, image content, and request cancellation).
+`ax-mcp` (or `ax mcp`) speaks the Model Context Protocol over stdio: JSON-RPC 2.0, one JSON object
+per line, responses on stdout, diagnostics on stderr, EOF exits 0. It uses the URL/token saved by
+`ax connect`/`ax pair`, or `AX_URL`/`AX_TOKEN`, like the rest of the CLI. Protocol revision:
+**2025-06-18** (tools with `structuredContent`, image content, and request cancellation).
 
-## Client configuration
+## Install and client configuration
 
-Claude Desktop (`claude_desktop_config.json`) or Claude Code (`.mcp.json`):
+```sh
+bun install -g axui          # installs ax and ax-mcp
+ax connect                   # saves the bridge URL and token (0600 config)
+```
+
+Then point the client at `ax-mcp`; no path, args, or secret go in the client config:
 
 ```json
 {
 	"mcpServers": {
-		"axui": {
-			"command": "bun",
-			"args": ["/path/to/axui/src/cli.ts", "mcp"],
-			"env": { "AX_URL": "http://127.0.0.1:8765", "AX_TOKEN": "<token>" }
-		}
+		"axui": { "command": "ax-mcp" }
 	}
 }
 ```
 
-Set the values printed by the axbridge app (or `ax pair <token>`); with a permanent
-install the command can also be `ax mcp`.
+`ax mcp` is the equivalent subcommand (e.g. `"command": "ax", "args": ["mcp"]`).
+Restart the client after changing its MCP configuration. If Bun's global bin is
+not on PATH, add `$(bun pm bin -g)` or use the absolute installed path.
 
 ## Handshake
 
