@@ -18,6 +18,7 @@ import type {
 export const PKG = "com.example.app";
 export const SETTINGS = "com.android.settings";
 export const SERVICE_PKG = "dev.axui.bridge";
+export const URI_PKG = "com.android.browser";
 export const TOKEN = "0123456789abcdef";
 
 /** Op list advertised by the real bridge (Actions.OPS). */
@@ -61,6 +62,8 @@ export interface FakeState {
     | "dupids"
     | "dupedit"
     | "scopetext"
+    | "destructive"
+    | "dupgids"
     | "relaunch";
   fields: Record<string, string>;
   focusedKey: string;
@@ -105,6 +108,8 @@ export interface FakeState {
   lastSetTextExpect: Expect | null;
   /** Fail this many setText ops with stale_key (test hook). */
   setTextFailures: number;
+  /** Fail this many act ops with stale_key (test hook). */
+  actStaleOnce: number;
   scopedText: boolean;
   display: { width: number; height: number; rotation: number; density: number; fold: string };
   /** Artificial delay after UI-changing ops (test hook). */
@@ -156,6 +161,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     lastSetKey: "",
     lastSetTextExpect: null,
     setTextFailures: 0,
+    actStaleOnce: 0,
     scopedText: false,
     display: { width: 1080, height: 2400, rotation: 0, density: 2.75, fold: "unknown" },
     uiDelayMs: 0,
@@ -451,6 +457,26 @@ function relaunchScreen(state: FakeState): UiNode {
   ]);
 }
 
+function dupGidScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.Button", id: "first", text: "First", clickable: true, bounds: [100, 300, 980, 420] }),
+    node({ cls: "android.widget.Button", id: "second", text: "Second", clickable: true, bounds: [100, 900, 980, 1020] }),
+  ]);
+}
+
+function destructiveScreen(): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.TextView", text: "Danger zone", bounds: [100, 200, 980, 320] }),
+    node({
+      cls: "android.widget.Button",
+      id: "confirm-btn",
+      text: "Delete account",
+      clickable: true,
+      bounds: [100, 400, 980, 520],
+    }),
+  ]);
+}
+
 function genericScreen(pkg: string): UiNode {
   return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
     node({ cls: "android.widget.TextView", text: pkg, bounds: [100, 200, 980, 320] }),
@@ -582,13 +608,24 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
                               ? dupEditScreen(state)
                               : state.screen === "scopetext"
                                 ? scopeTextScreen(state)
-                                : genericScreen(state.pkg);
+                                : state.screen === "destructive"
+                                  ? destructiveScreen()
+                                  : state.screen === "dupgids"
+                                    ? dupGidScreen()
+                                    : genericScreen(state.pkg);
   if (state.delayedNode && Date.now() >= state.delayedNode.readyAt) {
     root.children.push(
       node({ cls: "android.widget.Button", text: state.delayedNode.text, clickable: true, bounds: [100, 1200, 980, 1300] }),
     );
   }
-  return finishTree(state, root, state.pkg, visibleOnly, includeActions);
+  const tree = finishTree(state, root, state.pkg, visibleOnly, includeActions);
+  if (state.screen === "dupgids") {
+    // Simulate one structural id shared by two distinct nodes.
+    const first = tree.root.children[0];
+    const second = tree.root.children[1];
+    if (first && second) second.gid = first.gid;
+  }
+  return tree;
 }
 
 function overlayScreen(state: FakeState): UiNode {
@@ -1147,6 +1184,17 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
     }
     case "launch": {
       const pkg = textOf(args, "pkg");
+      const uri = textOf(args, "uri");
+      if (uri !== undefined && uri !== "") {
+        if (!/^https?:\/\//i.test(uri)) {
+          return { ok: false, code: "bad_request", error: "unsupported uri scheme" };
+        }
+        const targetPkg = pkg || URI_PKG;
+        state.pkg = targetPkg;
+        state.screen = pkg !== undefined ? (pkg === PKG ? "login" : pkg === SETTINGS ? "settings" : "generic") : "generic";
+        state.toast = null;
+        return { ok: true, value: { pkg: targetPkg, uri, ms: 1 } };
+      }
       if (!pkg) return { ok: false, code: "bad_request", error: "pkg required" };
       state.pkg = pkg;
       state.screen =
@@ -1276,6 +1324,10 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       }
       if (sid !== undefined && args.expect !== undefined) {
         return { ok: false, code: "bad_request", error: "expect is only valid with key" };
+      }
+      if (state.actStaleOnce > 0) {
+        state.actStaleOnce -= 1;
+        return { ok: false, code: "stale_key", error: "simulated stale act target" };
       }
       let target: UiNode | null = null;
       if (key !== undefined) {
@@ -1859,7 +1911,7 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
             );
           }
         }
-        if (op === "launch" && typeof args.pkg !== "string") {
+        if (op === "launch" && typeof args.pkg !== "string" && typeof args.uri !== "string") {
           return json({ ok: false, code: "not_found", error: "package not launchable" }, 200);
         }
         const beforeRoot = buildTree(state, false).root;

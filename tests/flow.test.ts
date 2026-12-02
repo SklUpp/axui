@@ -881,3 +881,47 @@ describe("flow allowPermissions", () => {
     );
   });
 });
+
+test("whole-run timeout aborts with exit 4 and cleans up", async () => {
+  const { client } = makeClient();
+  const file = writeFlow({ steps: [{ sleep: 5000 }] });
+  const { result, output } = await withStdout(() =>
+    runFlow(client, file, { json: true, timeoutMs: 50 }),
+  );
+  expect(result).toBe(4);
+  const lines = output.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(lines.some((entry) => entry.code === "timeout")).toBe(true);
+});
+
+test("flow rejects an out-of-range timeout before running", async () => {
+  const { client } = makeClient();
+  const file = writeFlow({ steps: [{ sleep: 1 }] });
+  const { result } = await withStderr(() => runFlow(client, file, { timeoutMs: 0 }));
+  expect(result).toBe(2);
+});
+
+test("guards are bounded by the remaining whole-run deadline", async () => {
+  const { client } = makeClient();
+  const calls: { op: string; timeout?: number }[] = [];
+  const slow = {
+    call: async (op: string, args: unknown, timeout?: number) => {
+      calls.push({ op, timeout });
+      if (op === "click") {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 120);
+        await promise;
+      }
+      return client.call(op as never, args as never, timeout as never);
+    },
+  } as unknown as BridgeClient;
+  const flow = {
+    name: "guarded",
+    guards: [{ sel: [{ text: "Login" }], action: "click" }],
+    steps: [{ log: "after guard" }],
+  };
+  const result = await runFlow(slow, writeFlow(flow), { timeoutMs: 50 });
+  expect(result).toBe(4);
+  const click = calls.find((entry) => entry.op === "click");
+  expect(click?.timeout).toBeGreaterThan(0);
+  expect(click?.timeout).toBeLessThanOrEqual(50);
+});

@@ -482,8 +482,13 @@ export interface ClickOptions {
   timeoutMs?: number;
 }
 
-/** Finds a selector match and clicks it, retrying on stale keys until timeoutMs. */
-export async function clickSelector(
+/**
+ * Finds a selector match and clicks its nearest clickable target, retrying on
+ * stale keys until timeoutMs. Matches with no clickable ancestor keep the
+ * coordinate-tap fallback. The v3 `act` op is not a drop-in replacement:
+ * permission dialogs and locked devices rely on this exact click ladder.
+ */
+export async function clickMatch(
   client: BridgeClient,
   selector: Selector,
   opts: ClickOptions = {},
@@ -707,6 +712,8 @@ export async function pressKey(client: BridgeClient, name: KeyName): Promise<{ n
 
 export interface LaunchOptions {
   timeoutMs?: number;
+  /** http(s) URI passed to the bridge launch op; `target` still resolves a package when set. */
+  uri?: string;
 }
 
 export interface LaunchResult {
@@ -714,34 +721,108 @@ export interface LaunchResult {
   ms: number;
 }
 
-/** Resolves a package label through the apps op, then launches by package. */
+const URI_SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+
+function hasUnsafeHostChar(host: string): boolean {
+  for (let i = 0; i < host.length; i++) {
+    const code = host.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Client-side mirror of the bridge launch(uri) validation: http/https only,
+ * non-empty safe host, lowercased scheme. Other schemes never reach the bridge.
+ */
+export function normalizeHttpUri(raw: string): string {
+  const match = URI_SCHEME.exec(raw);
+  if (!match) throw new OpError("bad_request", "invalid uri");
+  const rawScheme = match[1] ?? "";
+  const scheme = rawScheme.toLowerCase();
+  if (scheme !== "http" && scheme !== "https") {
+    throw new OpError("bad_request", `unsupported uri scheme: ${scheme}`);
+  }
+  try {
+    new URL(raw);
+  } catch {
+    throw new OpError("bad_request", "invalid uri");
+  }
+  const rest = raw.slice(match[0].length);
+  const authority = rest.startsWith("//") ? rest.slice(2).split(/[/?#]/, 1)[0] ?? "" : "";
+  const at = authority.lastIndexOf("@");
+  const hostPort = at >= 0 ? authority.slice(at + 1) : authority;
+  let host = hostPort;
+  if (host.startsWith("[")) {
+    const end = host.indexOf("]");
+    host = end >= 0 ? host.slice(0, end + 1) : host;
+  } else {
+    const colon = host.indexOf(":");
+    if (colon >= 0) host = host.slice(0, colon);
+  }
+  let decoded = host;
+  try {
+    decoded = decodeURIComponent(host);
+  } catch {
+    throw new OpError("bad_request", "invalid uri");
+  }
+  if (decoded === "" || hasUnsafeHostChar(decoded) || hasUnsafeHostChar(host)) {
+    throw new OpError("bad_request", "invalid uri");
+  }
+  return scheme + raw.slice(rawScheme.length);
+}
+
+async function resolveLaunchPackage(client: BridgeClient, target: string): Promise<string> {
+  if (target.includes(".")) return target;
+  const resolved = await resolveAppPackage(client, target);
+  if (!resolved.ok && resolved.code === "ambiguous") {
+    throw new OpError(
+      "ambiguous",
+      `app label ${JSON.stringify(target)} is ambiguous: ${resolved.candidates.map((app) => app.pkg).join(", ")}`,
+    );
+  }
+  if (!resolved.ok) {
+    const hint = resolved.suggestions.length ? `; did you mean ${resolved.suggestions.join(", ")}?` : "";
+    throw new OpError("not_found", `no app label matches ${JSON.stringify(target)}${hint}`);
+  }
+  return resolved.pkg;
+}
+
+/**
+ * Launches a package/label, an http(s) URI, or both (the URI is restricted to
+ * the package). A positional scheme-looking target is treated as a URI so
+ * file/content/intent/javascript/data are rejected before any device call.
+ */
 export async function launchApp(
   client: BridgeClient,
-  target: string,
+  target?: string,
   opts: LaunchOptions = {},
 ): Promise<LaunchResult> {
   const timeoutMs = Math.min(opts.timeoutMs ?? 10000, 58000);
-  let pkg = target;
-  if (!target.includes(".")) {
-    const resolved = await resolveAppPackage(client, target);
-    if (!resolved.ok && resolved.code === "ambiguous") {
-      throw new OpError(
-        "ambiguous",
-        `app label ${JSON.stringify(target)} is ambiguous: ${resolved.candidates.map((app) => app.pkg).join(", ")}`,
-      );
-    }
-    if (!resolved.ok) {
-      const hint = resolved.suggestions.length ? `; did you mean ${resolved.suggestions.join(", ")}?` : "";
-      throw new OpError("not_found", `no app label matches ${JSON.stringify(target)}${hint}`);
-    }
-    pkg = resolved.pkg;
+  let uri: string | undefined;
+  let pkg: string | undefined;
+  if (opts.uri !== undefined) {
+    uri = normalizeHttpUri(opts.uri);
+    if (target !== undefined && target !== "") pkg = await resolveLaunchPackage(client, target);
+  } else if (target !== undefined && target !== "") {
+    if (URI_SCHEME.test(target)) uri = normalizeHttpUri(target);
+    else pkg = await resolveLaunchPackage(client, target);
+  }
+  if (uri === undefined && pkg === undefined) {
+    throw new OpError("bad_request", "launch needs a package or uri");
   }
 
+  const args: Record<string, unknown> = { timeoutMs };
+  if (uri !== undefined) args.uri = uri;
+  if (pkg !== undefined) args.pkg = pkg;
   // The bridge enforces timeoutMs device-side; the HTTP deadline must outlast it.
-  const res = await client.call("launch", { pkg, timeoutMs }, Math.max(15000, timeoutMs + 2000));
+  const res = await client.call("launch", args, Math.max(15000, timeoutMs + 2000));
   checkResult(res);
   const value = res.value && typeof res.value === "object" ? (res.value as Record<string, unknown>) : {};
   const ms = typeof value.ms === "number" ? value.ms : res.ms;
+  const reportedPkg = typeof value.pkg === "string" && value.pkg !== "" ? value.pkg : undefined;
+  const resolvedPkg = pkg ?? reportedPkg;
+  if (resolvedPkg === undefined) throw new OpError("bad_response", "launch op returned no active package");
   // The foreground package can switch before its window is dumpable; wait for a
   // tree that belongs to the launched app so an immediate inspect is not empty.
   const readyBy = Date.now() + Math.min(2000, timeoutMs);
@@ -749,13 +830,15 @@ export async function launchApp(
     try {
       const treeRes = await client.call("tree");
       const tree = treeRes.value && typeof treeRes.value === "object" ? (treeRes.value as Record<string, unknown>) : {};
-      if (tree.pkg === pkg) break;
+      if (tree.pkg === resolvedPkg) break;
     } catch {
       // Keep the launch result; the tree is advisory.
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 100);
+    await promise;
   }
-  return { pkg, ms };
+  return { pkg: resolvedPkg, ms };
 }
 
 /** Crop rectangle in raw display bitmap pixels; applied before scaling. */
@@ -930,6 +1013,23 @@ export function findBySid(tree: TreeInfo, sid: string): UiNode | null {
     }
   }
   return null;
+}
+
+/** Every node with this structural id, in pre-order; ids can repeat across siblings. */
+export function findByGid(tree: TreeInfo, gid: string): UiNode[] {
+  if (!gid) return [];
+  const out: UiNode[] = [];
+  const stack: UiNode[] = [tree.root];
+  while (stack.length > 0) {
+    const node = stack.pop();
+    if (!node) continue;
+    if (node.gid === gid) out.push(node);
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      const child = node.children[i];
+      if (child) stack.push(child);
+    }
+  }
+  return out;
 }
 
 function idleFromValue(value: unknown): IdleResult {

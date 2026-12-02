@@ -16,7 +16,7 @@ import {
   type ResolvedTarget,
 } from "./analyze.ts";
 import {
-  clickSelector,
+  clickMatch,
   dumpTree,
   idle,
   pressKey,
@@ -57,6 +57,8 @@ export interface ResolveOptions {
   /** Explicit node id/key wins over every scored candidate. */
   sid?: string;
   node?: string;
+  /** Explicit structural id; may match several identical siblings. */
+  gid?: string;
   within?: Selector | null;
   strict?: boolean;
   first?: boolean;
@@ -640,6 +642,18 @@ function findSid(root: UiNode, sid: string): UiNode | null {
   return null;
 }
 
+/** Pre-order nodes with this structural id; identical siblings share a gid. */
+function findGids(root: UiNode, gid: string): UiNode[] {
+  const out: UiNode[] = [];
+  if (gid === "") return out;
+  const walk = (node: UiNode): void => {
+    if (node.gid === gid) out.push(node);
+    for (const child of node.children) walk(child);
+  };
+  walk(root);
+  return out;
+}
+
 export function findByKey(root: UiNode, key: string): UiNode | null {
   const parts = key.split(".");
   if (parts[0] !== "0") return null;
@@ -662,6 +676,23 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
   if (explicit) {
     const candidate = explicitCandidate(tree, explicit, opts.action);
     return { candidate, candidates: [candidate], ambiguous: false, scopeMissing: false, observed };
+  }
+
+  if (opts.gid !== undefined) {
+    const matches = findGids(tree.root, opts.gid);
+    if (matches.length === 0) {
+      return { candidate: null, candidates: [], ambiguous: false, scopeMissing: false, observed };
+    }
+    const built = matches.map((node) => explicitCandidate(tree, node, opts.action));
+    built.sort(compareKeyOrder);
+    const ambiguous = built.length > 1;
+    return {
+      candidate: ambiguous && opts.first !== true ? null : built[0] ?? null,
+      candidates: built,
+      ambiguous,
+      scopeMissing: false,
+      observed,
+    };
   }
 
   const seen = new Set<string>();
@@ -957,7 +988,7 @@ export async function grantPermission(
   tree: TreeInfo,
   target: PermissionTarget,
 ): Promise<PermissionGrant> {
-  await clickSelector(client, selectorFor(target.node, tree), { timeoutMs: 2000 });
+  await clickMatch(client, selectorFor(target.node, tree), { timeoutMs: 2000 });
   return { pkg: target.pkg, label: target.label };
 }
 
@@ -974,7 +1005,7 @@ export async function dismissDialog(client: BridgeClient, tree: TreeInfo): Promi
         if (!matchesAny(dialog.dismiss, label)) continue;
         if (matchesAny(dialog.destructive, label)) continue;
         try {
-          await clickSelector(client, selectorFor(node), { timeoutMs: 2000 });
+          await clickMatch(client, selectorFor(node), { timeoutMs: 2000 });
           return true;
         } catch (err) {
           if (!(err instanceof OpError)) throw err;

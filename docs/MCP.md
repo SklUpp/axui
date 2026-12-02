@@ -41,7 +41,7 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm` |
 | `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
-| `ax_app`     | `launch`, `list`, or `current`                                 | state-changing on launch, not idempotent | `op`, `app` |
+| `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
 | `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm`, `allowPermissions` |
 
@@ -93,13 +93,16 @@ node lies outside the screen or its scrollable ancestor viewports; it is marked,
 
 `action` is one of `click`, `long`, `type`, `swipe`, `key`, `scroll`, `check`,
 `uncheck`, `imeEnter`, `paste`, `copy`, `cut`, `focus`, `wait`. Select a target with
-**exactly one** of `target.key`, `target.sid`, `target.selector` (an array of condition
+**exactly one** of `target.key`, `target.sid`, `target.gid`, `target.selector` (an array of condition
 objects, including `role` and `rightOf`/`leftOf`/`above`/`below`), or selector fields
 (`text`/`desc`/`id`/`cls`/`clickable`/`editable`/`scrollable`) inside `target`. Mixing
 `target.selector` with other selector fields, or with a top-level `key`, is
 `bad_request`. A `target.selector` with more than one match fails `isError: true`,
 `code:"ambiguous"` with candidate hints unless `first:true` (same semantics as
-`ax auto --first`). A top-level `key` is the target key for node actions and the system
+`ax auto --first`). A structural `target.gid` (12 lowercase hex) resolves against a fresh
+tree; identical structures can repeat, so more than one match is `ambiguous` unless
+`first:true`, and a stale `act` re-resolves the gid before failing (bounded by
+`timeoutMs`). A top-level `key` is the target key for node actions and the system
 key name for `action: "key"`. Raw `xy` coordinates are intentionally not exposed over
 MCP; the CLI keeps `ax click --at x,y` for local debugging.
 
@@ -112,7 +115,8 @@ carries `retry: {…original arguments, confirm: true}`.
 - `text` — payload for `type` (with optional `clear`).
 - `direction` — `up`/`down`/`left`/`right` for `swipe`; `forward`/`backward`/`left`/
   `right` for `scroll`.
-- `verify` — `{goneKey?, appearText?, pkg?, timeoutMs?}`. A failed assertion is
+- `verify` — `{goneKey?, goneGid?, appearText?, pkg?, timeoutMs?}`. `goneGid` asserts no
+  node with that structural id remains and is checked client-side. A failed assertion is
   authoritative: the tool returns `isError: true` with `{ok:false, verified:false,
   observed:{pkg,hash}, error}` and, unless `captureOnFail: false`, a temp PNG (path in
   `shotPath`) plus image content. The check runs on the device (inside `act`) for
@@ -142,7 +146,10 @@ change what its strings match. Pass the chosen candidate back by `key` (or
 
 A `goal` or click/long `target` containing a destructive word requires
 `confirm: true` (same `confirmation_required` retry contract as `ax_act`).
-`dryRun: true` bypasses the confirmation gate because it does not touch device state.
+`dryRun: true` bypasses the confirmation gate because it does not touch device state. A
+dry-run `type` without a target plans against the focused editable node (`focused && editable`,
+never an obvious password field) and reports that selector; with none it emits an empty
+selector and a warning.
 The check is heuristic and only covers caller-supplied text; resolved on-device labels
 can still surprise it.
 
@@ -166,7 +173,9 @@ Obtain explicit user approval before setting it.
 
 ### `ax_app`
 
-- `launch` — `app` is a package or a human label. Labels resolve through the bridge
+- `launch` — `app` is a package or a human label; `uri` opens an http(s) URL, optionally
+  constrained to `app`. Other schemes (`file:`, `content:`, `intent:`, `javascript:`, `data:`)
+  are rejected before the bridge. Labels resolve through the bridge
   `apps` list case-insensitively (exact label, then substring). Duplicate labels return
   `isError: true` with `code:"ambiguous"` and the candidate packages; a miss returns
   `not_found` with up to three closest-label suggestions. A dotted package skips the

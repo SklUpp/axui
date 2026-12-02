@@ -470,12 +470,12 @@ ax act --steps <json|@file|-> [--json]   ordered device-side steps in one round 
 ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
           [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
           [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
-ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
+ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout 300000] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
 ax script <file.js> [args...]
 ax screenshot [-o file.png] [--scale 1] [--crop x,y,w,h] [--json]
-ax open <pkg|label> [--timeout 10000]  start app and wait until its window is active
+ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000]  start app/URI and wait until its window is active
 ax apps [--json]                         launchable packages
 ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
 ax disable [--json]                      shut the bridge down (stop switch)
@@ -500,13 +500,16 @@ and 1 on a pre-v3 bridge that answers `unknown op` (the error says which APK ver
 
 `ax act` takes one action positional: `click`, `long`, `type`, `swipe`, `key`, `scroll`, `check`,
 `uncheck`, `imeEnter`, `paste`, `copy`, `cut`, `focus`, `wait`, or `gesture`. Targets: `--node K`
-(tree key), `--sid S`, `--text S`/`--desc S`/`--id S`/`--cls S`, or `--at x,y` for clicks. Action
+(tree key), `--sid S`, `--gid G` (12-hex structural id), `--text S`/`--desc S`/`--id S`/`--cls S`, or `--at x,y` for clicks. Action
 values: `--value S` (type, with optional `--clear`), `--name K` (key), `--direction up|down|left|right`
 (scroll/swipe), `--from x,y --to x,y` (swipe), `--path "x,y;..."` (gesture), `--ms N` (swipe/gesture).
 A selector target with one match resolves to its `key` plus an `expect` guard; more than one match
 exits `1` with `code:"ambiguous"` and the candidate payload unless `--first` takes the first match.
+`--gid` resolves against a fresh tree; repeated structural ids are ambiguous unless `--first`, and a
+stale `act` re-resolves the gid within `--timeout`.
 
-Verification flags: `--gone K` (that tree key must disappear), `--appear S` (text must appear),
+Verification flags: `--gone K` (that tree key must disappear), `--gone-gid G` (no node with that
+structural id may remain), `--appear S` (text must appear),
 `--verify-pkg P`, `--timeout 5000`, and `--idem K` for device actions.
 JSON output is `{ok, action, key, sid, text, verified, deduped, observed, ms, acted}`. Exit is `0`
 when no verify flag was supplied (the action itself succeeded) and `5` when verify flags were supplied

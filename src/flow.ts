@@ -65,6 +65,8 @@ export interface FlowOptions {
   lock?: boolean;
   /** Opt-in: tap allow controls on recognized system permission dialogs. */
   allowPermissions?: boolean;
+  /** Whole-run deadline in ms (1..600000); undefined means unbounded. */
+  timeoutMs?: number;
 }
 
 const STEP_KEYS = [
@@ -550,9 +552,19 @@ class GuardRunner {
   constructor(
     private readonly client: BridgeClient,
     private readonly guards: FlowGuard[],
-    private readonly within?: Selector,
+    private readonly within: Selector | undefined,
+    private readonly deadline: number,
   ) {
     this.lastRun = guards.map(() => undefined);
+  }
+
+  private checkDeadline(): void {
+    if (Date.now() >= this.deadline) throw new RecoveryTimeoutError("flow timed out during guard");
+  }
+
+  private callTimeout(): number {
+    this.checkDeadline();
+    return Math.max(1, Math.min(GUARD_TIMEOUT_MS, this.deadline - Date.now()));
   }
 
   private report(message: string): void {
@@ -561,6 +573,7 @@ class GuardRunner {
 
   async maybeRun(vars: Record<string, string>): Promise<void> {
     for (let i = 0; i < this.guards.length; i++) {
+      this.checkDeadline();
       const guard = substitute(this.guards[i], vars) as FlowGuard;
       const cooldownMs = guard.cooldownMs ?? GUARD_COOLDOWN_MS;
       const now = Date.now();
@@ -580,6 +593,7 @@ class GuardRunner {
         this.report(`guard: ${guard.action} lookup failed: ${errorText(err)}`);
         continue;
       }
+      this.checkDeadline();
       if (!found) continue;
 
       this.lastRun[i] = now;
@@ -589,11 +603,11 @@ class GuardRunner {
           const res = await this.client.call(
             "click",
             { key: found.key(), expect: expectOf(found.node) },
-            GUARD_TIMEOUT_MS,
+            this.callTimeout(),
           );
           if (!res.ok) throw new ApiError(res.error ?? "click failed", res.code ?? "device_error");
         } else {
-          const res = await this.client.call("key", { name: guard.action }, GUARD_TIMEOUT_MS);
+          const res = await this.client.call("key", { name: guard.action }, this.callTimeout());
           if (!res.ok) throw new ApiError(res.error ?? "key failed", res.code ?? "device_error");
         }
         this.report(`guard: ${guard.action} ${label}`);
@@ -654,7 +668,10 @@ async function executeStep(
   abort?: () => void,
 ): Promise<unknown> {
   abort?.();
-  if (guards) await guards.maybeRun(vars);
+  if (guards) {
+    await guards.maybeRun(vars);
+    abort?.();
+  }
 
   // Retry groups must not be substituted up front: nested steps read live vars,
   // so a setVar inside the group is visible to later steps of the same attempt.
@@ -951,9 +968,18 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     return 2;
   }
 
+  const timeoutMs = opts.timeoutMs;
+  if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000)) {
+    process.stderr.write("ax flow: timeoutMs must be an integer in 1..600000\n");
+    return 2;
+  }
+  const deadline = timeoutMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + timeoutMs;
+
   const api = createApi(client, opts.log === undefined ? {} : { log: opts.log });
   const guards =
-    flow.guards && flow.guards.length > 0 ? new GuardRunner(client, flow.guards, opts.within) : null;
+    flow.guards && flow.guards.length > 0
+      ? new GuardRunner(client, flow.guards, opts.within, deadline)
+      : null;
   const journal = new Journal(opts.journal);
   const within = opts.within;
   const budgetState: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] as PermissionGrant[] };
@@ -987,18 +1013,38 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     }
     return 1;
   };
+  const timeoutResult = (): number => {
+    const message = `flow timed out after ${timeoutMs ?? 0}ms`;
+    process.stderr.write(`timeout: ${message}\n`);
+    if (opts.json === true) {
+      process.stdout.write(JSON.stringify({ ok: false, code: "timeout", error: message }) + "\n");
+    }
+    return 4;
+  };
+  const checkDeadline = (): void => {
+    if (Date.now() >= deadline) throw new RecoveryTimeoutError(`flow timed out after ${timeoutMs ?? 0}ms`);
+  };
+  const launchTimeout = (): number | undefined => {
+    if (timeoutMs === undefined) return undefined;
+    checkDeadline();
+    return Math.max(1, Math.min(58_000, deadline - Date.now()));
+  };
   const checkAborted = (): void => {
+    checkDeadline();
     if (hud !== null && hud.isAborted()) throw new FlowAbort();
   };
   const checkAbortAsync = async (): Promise<void> => {
+    checkDeadline();
     if (hud !== null && (hud.isAborted() || (await hud.check()))) throw new FlowAbort();
   };
 
   const replay = async (): Promise<void> => {
+    checkAborted();
     const candidates = [flow.app, ...completed.map((entry) => entry.launch?.app)];
     const app = candidates.find((value): value is string => typeof value === "string" && value !== "");
     if (!app) throw new FlowError("relaunch needs a flow-level app or a launch step");
-    await api.launch(app);
+    await api.launch(app, launchTimeout());
+    checkDeadline();
     for (const entry of completed) {
       const key = actionKey(entry);
       if (key === "log" || key === "screenshot" || key === "sleep" || key === "toast" || key === "assert" || key === "assertApp") {
@@ -1009,8 +1055,9 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   };
 
   try {
+    if (Date.now() >= deadline) return timeoutResult();
     if (opts.app !== undefined) {
-      await api.launch(opts.app);
+      await api.launch(opts.app, launchTimeout());
     }
     if (hud !== null) {
       await hud.start(opts.app === undefined ? "flow" : `app: ${opts.app}`);
@@ -1053,7 +1100,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
             target: stepTarget(step),
             selector: stepSelector(step),
             budgets: {
-              deadline: Number.POSITIVE_INFINITY,
+              deadline,
               maxRecover: recover.max ?? 2,
               maxScroll: 5,
               maxBack: 2,
@@ -1145,6 +1192,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       }
     }
     if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(recordGrants());
+    if (Date.now() >= deadline && exitCode === 0) return timeoutResult();
     return exitCode;
   } finally {
     await hud?.end();

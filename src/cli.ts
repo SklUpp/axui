@@ -26,12 +26,13 @@ import {
   appsFromValue,
   batch,
   checkResult,
-  clickSelector,
   clickXY,
   clipboard,
   currentApp,
   disableBridge,
   dumpTree,
+  expectOf,
+  findByGid,
   findBySid,
   gesture,
   idle,
@@ -387,14 +388,26 @@ async function cmdApps(rest: string[]): Promise<number> {
 }
 
 async function cmdOpen(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["timeout", "json"]);
-  if (parsed.positionals.length !== 1) throw new UsageError("launch needs exactly one package or label");
+  const parsed = splitArgv(rest, { ...VALUE_FLAGS, uri: true });
+  assertFlags(parsed.flags, ["timeout", "uri", "json"]);
+  const uri = flagValue(parsed.flags, "uri");
+  if (uri === "") throw new UsageError("--uri needs a URL");
+  if (uri !== undefined && parsed.positionals.length > 0) {
+    throw new UsageError("open takes either a package/label or --uri, not both");
+  }
+  if (uri === undefined && parsed.positionals.length !== 1) {
+    throw new UsageError("launch needs exactly one package, label, or URI");
+  }
   const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 10000) ?? 10000, 58000);
   if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
-  const result = await launchApp(clientFromEnv(), parsed.positionals[0], { timeoutMs });
+  const target = uri ?? parsed.positionals[0];
+  const result = await launchApp(clientFromEnv(), uri === undefined ? target : undefined, {
+    timeoutMs,
+    ...(uri === undefined ? {} : { uri }),
+  });
+  const action = uri === undefined ? "launch" : "launchUri";
   if (hasFlag(parsed.flags, "json")) {
-    out(JSON.stringify({ ok: true, action: "launch", pkg: result.pkg, ms: result.ms }) + "\n");
+    out(JSON.stringify({ ok: true, action, pkg: result.pkg, ms: result.ms }) + "\n");
   } else {
     log(`launched ${result.pkg} in ${result.ms}ms`);
   }
@@ -800,12 +813,17 @@ interface DeviceActOptions {
   action: ActAction;
   key?: string;
   sid?: string;
+  /** Structural id resolved against a fresh tree; re-resolved on stale/not_found. */
+  gid?: string;
+  first?: boolean;
   expect?: ActArgs["expect"];
   direction?: ScrollDirection;
   checked?: boolean;
   idempotencyKey?: string;
   /** Absent = no --gone check; empty string = check the acted key after acting. */
   gone?: string;
+  /** No node with this structural id may remain after acting. */
+  goneGid?: string;
   appear?: string;
   pkg?: string;
   timeoutMs: number;
@@ -840,7 +858,35 @@ async function executeDeviceAct(opts: DeviceActOptions): Promise<number> {
   if (verifyRequested) verify.timeoutMs = opts.timeoutMs;
   if (verifyRequested) args.verify = verify;
 
-  const result: ActResult = await act(client, args);
+  let result: ActResult;
+  if (opts.gid !== undefined) {
+    const gidDeadline = Date.now() + opts.timeoutMs;
+    for (;;) {
+      const node = await resolveGidNode(
+        client,
+        opts.gid,
+        Math.max(1, gidDeadline - Date.now()),
+        "click",
+        opts.first === true,
+      );
+      try {
+        result = await act(client, { ...args, key: node.key, expect: expectOf(node) });
+        break;
+      } catch (err) {
+        if (
+          err instanceof OpError &&
+          (err.code === "stale_key" || err.code === "not_found") &&
+          Date.now() < gidDeadline
+        ) {
+          await sleep(120);
+          continue;
+        }
+        throw err;
+      }
+    }
+  } else {
+    result = await act(client, args);
+  }
   let verified = result.verified;
   // Bare --gone: the acted key is only known after acting, and key paths are
   // not identity, so check that the acted sid left the tree. This is an
@@ -866,8 +912,22 @@ async function executeDeviceAct(opts: DeviceActOptions): Promise<number> {
     }
     verified = result.verified && sidGone;
   }
+  if (opts.goneGid !== undefined) {
+    const deadline = Date.now() + opts.timeoutMs;
+    let gidGone = false;
+    for (;;) {
+      const tree = await dumpTree(client);
+      if (findByGid(tree, opts.goneGid).length === 0) {
+        gidGone = true;
+        break;
+      }
+      if (Date.now() >= deadline) break;
+      await sleep(120);
+    }
+    verified = verified && gidGone;
+  }
 
-  const asserted = verifyRequested && !verified;
+  const asserted = (verifyRequested || opts.goneGid !== undefined) && !verified;
   if (opts.json) {
     out(
       JSON.stringify({
@@ -893,6 +953,7 @@ async function executeDeviceAct(opts: DeviceActOptions): Promise<number> {
 const ACT_FLAGS = [
   "node",
   "sid",
+  "gid",
   "text",
   "desc",
   "id",
@@ -907,6 +968,7 @@ const ACT_FLAGS = [
   "ms",
   "clear",
   "gone",
+  "gone-gid",
   "appear",
   "verify-pkg",
   "timeout",
@@ -939,7 +1001,7 @@ function pairFlag(raw: string | undefined, name: string): [number, number] | und
 
 async function waitVerification(
   client: BridgeClient,
-  opts: { gone?: string; appear?: string; pkg?: string },
+  opts: { gone?: string; goneGid?: string; appear?: string; pkg?: string },
   timeoutMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
@@ -947,6 +1009,7 @@ async function waitVerification(
     const tree = await dumpTree(client);
     let ok = true;
     if (opts.gone !== undefined && treeHasNode(tree, opts.gone, "")) ok = false;
+    if (opts.goneGid !== undefined && findByGid(tree, opts.goneGid).length > 0) ok = false;
     if (opts.appear !== undefined && !treeContainsText(tree.root, opts.appear)) ok = false;
     if (opts.pkg !== undefined && tree.pkg !== opts.pkg) ok = false;
     if (ok) return true;
@@ -955,7 +1018,7 @@ async function waitVerification(
   }
 }
 
-type Verification = { gone?: string; appear?: string; pkg?: string };
+type Verification = { gone?: string; goneGid?: string; appear?: string; pkg?: string };
 
 function selectorFromFlags(flags: RawFlag[]): Selector {
   const selector: Selector = [];
@@ -995,6 +1058,34 @@ async function resolveSelectorNode(
   }
 }
 
+/** gid is 12 lowercase hex; malformed values fail before any tree fetch. */
+const GID_RE = /^[0-9a-f]{12}$/;
+
+/**
+ * Resolves a structural gid against fresh trees until timeoutMs. More than one
+ * match is ambiguous unless `first`: identical siblings share a gid.
+ */
+async function resolveGidNode(
+  client: BridgeClient,
+  gid: string,
+  timeoutMs: number,
+  action: "click" | "long" | "type" | "wait",
+  first: boolean,
+): Promise<UiNode> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const tree = await dumpTree(client);
+    const outcome = resolveCandidates(tree, { gid, action, first });
+    if (outcome.candidates.length > 1 && !first) {
+      throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
+    }
+    const candidate = outcome.candidate;
+    if (candidate) return candidate.matchNode;
+    if (Date.now() >= deadline) throw new OpError("not_found", `no node with gid ${gid}`);
+    await sleep(120);
+  }
+}
+
 /** Emits one action document; a failed verification is always ok:false + exit 5. */
 async function emitAction(
   client: BridgeClient,
@@ -1006,7 +1097,10 @@ async function emitAction(
   human: string,
 ): Promise<number> {
   const requested =
-    verification.gone !== undefined || verification.appear !== undefined || verification.pkg !== undefined;
+    verification.gone !== undefined ||
+    verification.goneGid !== undefined ||
+    verification.appear !== undefined ||
+    verification.pkg !== undefined;
   const verified = requested ? await waitVerification(client, verification, timeoutMs) : true;
   const asserted = requested && !verified;
   if (json) {
@@ -1049,12 +1143,21 @@ async function cmdAct(rest: string[]): Promise<number> {
 
   const nodeKey = flagValue(parsed.flags, "node");
   const sid = flagValue(parsed.flags, "sid");
+  const gid = flagValue(parsed.flags, "gid");
+  if (gid !== undefined && !GID_RE.test(gid)) {
+    throw new UsageError("--gid must be 12 lowercase hex characters");
+  }
   const atRaw = flagValue(parsed.flags, "at");
   const gone = flagValue(parsed.flags, "gone");
+  const goneGid = flagValue(parsed.flags, "gone-gid");
+  if (goneGid !== undefined && !GID_RE.test(goneGid)) {
+    throw new UsageError("--gone-gid must be 12 lowercase hex characters");
+  }
   const appear = flagValue(parsed.flags, "appear");
   const verifyPkg = flagValue(parsed.flags, "verify-pkg");
   const verification = {
     ...(gone === undefined ? {} : { gone }),
+    ...(goneGid === undefined ? {} : { goneGid }),
     ...(appear === undefined ? {} : { appear }),
     ...(verifyPkg === undefined ? {} : { pkg: verifyPkg }),
   };
@@ -1073,6 +1176,15 @@ async function cmdAct(rest: string[]): Promise<number> {
     cut: "cut",
     focus: "focus",
   };
+  if (gid !== undefined) {
+    if (atRaw !== undefined) throw new UsageError("--gid cannot be combined with --at");
+    if (nodeKey !== undefined || sid !== undefined || hasSelectorTarget(parsed.flags)) {
+      throw new UsageError("--gid cannot be combined with --node, --sid, or selector flags");
+    }
+    if (action === "swipe" || action === "key" || action === "gesture") {
+      throw new UsageError(`--gid is not valid for ${action}`);
+    }
+  }
   const deviceAct = deviceAction[action];
   if (deviceAct !== undefined) {
     if (atRaw !== undefined) {
@@ -1103,22 +1215,27 @@ async function cmdAct(rest: string[]): Promise<number> {
     }
     let targetKey: string | undefined;
     let targetSid: string | undefined;
+    let targetGid: string | undefined;
     let expect: ActArgs["expect"];
     if (nodeKey !== undefined) targetKey = nodeKey;
     else if (sid !== undefined) targetSid = sid;
+    else if (gid !== undefined) targetGid = gid;
     else if (hasSelectorTarget(parsed.flags)) {
       const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), timeoutMs, action === "long" ? "long" : "click", first);
       targetKey = node.key;
       expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
-    } else throw new UsageError("act needs a target: --node, --sid, a selector, or --at");
+    } else throw new UsageError("act needs a target: --node, --sid, --gid, a selector, or --at");
     return executeDeviceAct({
       action: deviceAct,
       key: targetKey,
       sid: targetSid,
+      gid: targetGid,
+      first,
       expect,
       checked: action === "check" ? true : action === "uncheck" ? false : undefined,
       idempotencyKey: flagValue(parsed.flags, "idem"),
       gone,
+      goneGid,
       appear,
       pkg: verifyPkg,
       timeoutMs,
@@ -1133,21 +1250,26 @@ async function cmdAct(rest: string[]): Promise<number> {
     if (!direction) throw new UsageError("--direction expects up, down, left, or right");
     let targetKey: string | undefined;
     let targetSid: string | undefined;
+    let targetGid: string | undefined;
     let expect: ActArgs["expect"];
     if (nodeKey !== undefined) targetKey = nodeKey;
     else if (sid !== undefined) targetSid = sid;
+    else if (gid !== undefined) targetGid = gid;
     else if (hasSelectorTarget(parsed.flags)) {
       const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), timeoutMs, "scroll", first);
       targetKey = node.key;
       expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
-    } else throw new UsageError("act needs a target: --node, --sid, or a selector");
+    } else throw new UsageError("act needs a target: --node, --sid, --gid, or a selector");
     return executeDeviceAct({
       action: "scroll",
       direction,
       key: targetKey,
       sid: targetSid,
+      gid: targetGid,
+      first,
       expect,
       gone,
+      goneGid,
       appear,
       pkg: verifyPkg,
       timeoutMs,
@@ -1159,8 +1281,8 @@ async function cmdAct(rest: string[]): Promise<number> {
     const value = flagValue(parsed.flags, "value");
     if (value === undefined) throw new UsageError("type needs --value S");
     const selector = hasSelectorTarget(parsed.flags) ? selectorFromFlags(parsed.flags) : undefined;
-    if (selector !== undefined && (nodeKey !== undefined || sid !== undefined)) {
-      throw new UsageError("type takes --node/--sid or a selector, not both");
+    if (selector !== undefined && (nodeKey !== undefined || sid !== undefined || gid !== undefined)) {
+      throw new UsageError("type takes --node/--sid/--gid or a selector, not both");
     }
     if (selector !== undefined) {
       // Preflight only: typeText re-resolves and re-checks editability itself.
@@ -1171,6 +1293,10 @@ async function cmdAct(rest: string[]): Promise<number> {
       const tree = await dumpTree(client);
       key = findBySid(tree, sid)?.key;
       if (key === undefined) throw new OpError("not_found", "no node with that sid");
+    }
+    if (key === undefined && gid !== undefined) {
+      const node = await resolveGidNode(client, gid, timeoutMs, "type", first);
+      key = node.key;
     }
     const result = await typeText(client, {
       ...(key === undefined ? {} : { key }),
@@ -1290,7 +1416,20 @@ async function cmdAct(rest: string[]): Promise<number> {
     }
     const selector = selectorFromFlags(parsed.flags);
     if (selector.length === 0 && appear !== undefined) selector.push({ text: appear });
-    if (selector.length === 0) throw new UsageError("wait needs a target selector or --gone");
+    if (selector.length === 0 && gid !== undefined) {
+      const started = Date.now();
+      const node = await resolveGidNode(client, gid, timeoutMs, "wait", first);
+      return emitAction(
+        client,
+        json,
+        "wait",
+        { found: true, ms: Date.now() - started, node: toBriefNode(node) },
+        verification,
+        timeoutMs,
+        `found ${node.key} ${JSON.stringify(node.text || node.desc)}`,
+      );
+    }
+    if (selector.length === 0) throw new UsageError("wait needs a target selector, --gid, or --gone");
     const result = await waitForSelector(client, selector, { timeoutMs: timeoutMs, intervalMs: 250 });
     if (!result.found) {
       if (json) out(JSON.stringify({ found: false, ms: result.ms }) + "\n");
@@ -1550,7 +1689,7 @@ async function cmdScript(rest: string[]): Promise<number> {
 
 async function cmdFlow(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within", "allow-permissions"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"]);
   const sub = parsed.positionals[0];
   const selected = (allowed: readonly string[]): string[] => {
     const tokens: string[] = [];
@@ -1569,12 +1708,12 @@ async function cmdFlow(rest: string[]): Promise<number> {
     }
   };
   if (sub === "run") {
-    accept(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions"]);
+    accept(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"]);
     if (parsed.positionals.length < 2) throw new UsageError("flow run needs a flow file");
     if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument ${parsed.positionals[2]}`);
     const file = parsed.positionals[1];
     if (file === undefined) throw new UsageError("flow run needs a flow file");
-    return cmdFlowRun([file, ...selected(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions"])]);
+    return cmdFlowRun([file, ...selected(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"])]);
   }
   if (sub === "record") {
     accept(["json", "o", "output", "duration"]);
@@ -1592,7 +1731,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
 
 async function cmdFlowRun(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"]);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
   const file = positionals[0];
   if (!file) throw new UsageError("flow needs a flow file");
@@ -1617,6 +1756,10 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   if (withinRaw === "") throw new UsageError("--within needs a selector");
   const app = flagValue(parsed.flags, "app");
   if (app === "") throw new UsageError("--app needs a package or label");
+  const timeoutMs = intFlag(parsed.flags, "timeout");
+  if (timeoutMs !== undefined && (timeoutMs < 1 || timeoutMs > 600_000)) {
+    throw new UsageError("--timeout must be in 1..600000");
+  }
   // Input lock is opt-in: --lock blocks user touches for the run.
   const lock = hasFlag(parsed.flags, "lock") && !hasFlag(parsed.flags, "no-lock");
   const hud = !hasFlag(parsed.flags, "no-hud") && hasFlag(parsed.flags, "hud");
@@ -1627,6 +1770,7 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
     ...(withinRaw === undefined ? {} : { within: shorthandSelector([withinRaw]) }),
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
     ...(app === undefined ? {} : { app }),
+    ...(timeoutMs === undefined ? {} : { timeoutMs }),
     lock,
     hud,
     hudSignals: hud,

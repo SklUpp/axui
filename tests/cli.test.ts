@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PKG, SERVICE_PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { PKG, SERVICE_PKG, SETTINGS, URI_PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -1081,5 +1081,122 @@ describe("ax CLI", () => {
     expect(result.code).toBe(2);
     expect(result.stderr).toContain("unknown flag --bogus");
     expect(result.stderr).toContain("Usage".toLowerCase());
+  });
+});
+
+describe("gid targets and URI launch", () => {
+  function nodeList(value: unknown): Record<string, unknown>[] {
+    return list(value).map(obj);
+  }
+
+  test("gid ambiguity reports candidates; --first acts on the first", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupgids";
+    const env = envFor(fake);
+    const tree = obj(JSON.parse((await runCli(["inspect", "--full", "--json"], env)).stdout));
+    const children = nodeList(obj(tree.root).children);
+    const gid = String(children[0]?.gid);
+    expect(gid).toMatch(/^[0-9a-f]{12}$/);
+    expect(children[1]?.gid).toBe(gid);
+
+    const ambiguous = await runCli(["act", "click", "--gid", gid, "--json"], env);
+    expect(ambiguous.code).toBe(1);
+    const doc = obj(JSON.parse(ambiguous.stdout));
+    expect(doc.code).toBe("ambiguous");
+    expect(list(doc.candidates)).toHaveLength(2);
+
+    const first = await runCli(["act", "click", "--gid", gid, "--first", "--json"], env);
+    expect(first.code).toBe(0);
+    expect(fake.state.lastAction).toBe("click:First");
+  });
+
+  test("gid re-resolves once on a stale act result", async () => {
+    const fake = await bridge();
+    fake.state.actStaleOnce = 1;
+    const env = envFor(fake);
+    const tree = obj(JSON.parse((await runCli(["inspect", "--full", "--json"], env)).stdout));
+    const login = nodeList(obj(tree.root).children).find((node) => node.text === "Login");
+    const gid = String(login?.gid ?? "");
+    expect(gid).toMatch(/^[0-9a-f]{12}$/);
+
+    const result = await runCli(["act", "click", "--gid", gid, "--json"], env);
+    expect(result.code).toBe(0);
+    expect(fake.state.opLog.filter((op) => op === "act")).toHaveLength(2);
+    expect(fake.state.lastAction).toBe("click:Login");
+  });
+
+  test("gone-gid verification fails while the structural id remains", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const tree = obj(JSON.parse((await runCli(["inspect", "--full", "--json"], env)).stdout));
+    const login = nodeList(obj(tree.root).children).find((node) => node.text === "Login");
+    const gid = String(login?.gid ?? "");
+    const result = await runCli(
+      ["act", "click", "--gid", gid, "--gone-gid", gid, "--timeout", "100", "--json"],
+      env,
+    );
+    expect(result.code).toBe(5);
+    expect(obj(JSON.parse(result.stdout)).code).toBe("assertion");
+  });
+
+  test("open accepts http(s) URIs and rejects other schemes before the bridge", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const positional = await runCli(["open", "https://example.com/path", "--json"], env);
+    expect(positional.code).toBe(0);
+    expect(fake.state.pkg).toBe(URI_PKG);
+
+    const explicit = await runCli(["open", "--uri", "HTTP://Example.com", "--json"], env);
+    expect(explicit.code).toBe(0);
+    expect(fake.state.pkg).toBe(URI_PKG);
+
+    const launches = fake.state.opLog.filter((op) => op === "launch").length;
+    const bad = await runCli(["open", "file:///etc/passwd", "--json"], env);
+    expect(bad.code).toBe(1);
+    expect(obj(JSON.parse(bad.stdout)).code).toBe("bad_request");
+    const emptyHost = await runCli(["open", "--uri", "http://", "--json"], env);
+    expect(emptyHost.code).toBe(1);
+    expect(fake.state.opLog.filter((op) => op === "launch").length).toBe(launches);
+  });
+});
+
+describe("gid validation and gone-gid on every act path", () => {
+  function tags(value: unknown): Record<string, unknown>[] {
+    return list(value).map(obj);
+  }
+
+  async function loginGid(): Promise<{ fake: FakeBridge; env: NodeJS.ProcessEnv; gid: string }> {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const tree = obj(JSON.parse((await runCli(["inspect", "--full", "--json"], env)).stdout));
+    const login = tags(obj(tree.root).children).find((node) => node.text === "Login");
+    const gid = String(login?.gid ?? "");
+    expect(gid).toMatch(/^[0-9a-f]{12}$/);
+    return { fake, env, gid };
+  }
+
+  test("emit-action paths honour --gone-gid", async () => {
+    const { env, gid } = await loginGid();
+    const waited = await runCli(
+      ["act", "wait", "--text", "Login", "--gone-gid", gid, "--timeout", "100", "--json"],
+      env,
+    );
+    expect(waited.code).toBe(5);
+    expect(obj(JSON.parse(waited.stdout)).code).toBe("assertion");
+  });
+
+  test("gid rejects mixed targets and untargetable actions", async () => {
+    const { env, gid } = await loginGid();
+    for (const argv of [
+      ["act", "click", "--gid", gid, "--node", "0"],
+      ["act", "click", "--gid", gid, "--sid", "abc"],
+      ["act", "click", "--gid", gid, "--text", "Login"],
+      ["act", "click", "--gid", gid, "--at", "1,1"],
+      ["act", "swipe", "--gid", gid, "--direction", "up"],
+      ["act", "key", "--gid", gid, "--name", "back"],
+    ]) {
+      const result = await runCli(argv, env);
+      expect(result.code).toBe(2);
+    }
   });
 });

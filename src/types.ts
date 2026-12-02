@@ -157,7 +157,7 @@ export interface OpArgs {
   swipe: { x1: number; y1: number; x2: number; y2: number; ms?: number };
   gesture: { points: [number, number][]; ms?: number };
   key: { name: KeyName };
-  launch: { pkg: string; timeoutMs?: number };
+  launch: { pkg?: string; uri?: string; timeoutMs?: number };
   currentApp: Record<string, never>;
   screenshot: { scale?: number };
   clipboard: { get?: boolean; set?: string };
@@ -270,6 +270,8 @@ export type ScrollDirection = "forward" | "backward" | "left" | "right";
 /** All provided conditions must hold. */
 export interface ActVerify {
   goneKey?: string;
+  /** No node with this structural id may remain. Structural ids can repeat. */
+  goneGid?: string;
   appearText?: string;
   pkg?: string;
   timeoutMs?: number;

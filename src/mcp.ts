@@ -15,6 +15,8 @@ import {
   currentApp,
   disableBridge,
   dumpTree,
+  expectOf,
+  findByGid,
   findBySid,
   idle,
   inputLock,
@@ -50,6 +52,7 @@ import type {
   ScrollDirection,
   Selector,
   TreeInfo,
+  UiNode,
 } from "./types.ts";
 
 const PROTOCOL_VERSION = "2025-06-18";
@@ -161,6 +164,7 @@ const SELECTOR_SCHEMA = { type: "array", items: { type: "object" } } as const;
 const TARGET_SCHEMA = objectSchema({
   key: STRING,
   sid: STRING,
+  gid: STRING,
   selector: SELECTOR_SCHEMA,
   text: STRING,
   desc: STRING,
@@ -173,6 +177,7 @@ const TARGET_SCHEMA = objectSchema({
 
 const VERIFY_SCHEMA = objectSchema({
   goneKey: STRING,
+  goneGid: STRING,
   appearText: STRING,
   pkg: STRING,
   timeoutMs: INTEGER,
@@ -520,11 +525,13 @@ const TOOLS: ToolDef[] = [
   {
     name: "ax_app",
     title: "Apps",
-    description: "Launch an app by package or label, list launchable packages, or report the current app.",
+    description: "Launch an app by package or label, open an http(s) URI, list launchable packages, or report the current app.",
     inputSchema: objectSchema(
       {
         op: { type: "string", enum: ["launch", "list", "current"] },
         app: STRING,
+        uri: STRING,
+        timeoutMs: INTEGER,
       },
       ["op"],
     ),
@@ -864,6 +871,8 @@ function failureOutcome(value: Record<string, unknown>, content: ContentItem[]):
 interface Target {
   key?: string;
   sid?: string;
+  /** Structural id; may match several identical siblings. */
+  gid?: string;
   selector: Selector;
 }
 
@@ -875,15 +884,22 @@ function targetFromArgs(args: Record<string, unknown>): Target {
   const rec = raw === undefined ? {} : (raw as Record<string, unknown>);
   const key = strArg(args, "key") ?? strArg(rec, "key");
   const sid = strArg(rec, "sid");
+  const gid = strArg(rec, "gid");
   const selector = selectorFromArgs(rec);
   const target: Target = { selector };
   if (key !== undefined) target.key = key;
   if (sid !== undefined) target.sid = sid;
+  if (gid !== undefined) target.gid = gid;
   return target;
 }
 
 function targetModes(target: Target): number {
-  return Number(target.key !== undefined) + Number(target.sid !== undefined) + Number(target.selector.length > 0);
+  return (
+    Number(target.key !== undefined) +
+    Number(target.sid !== undefined) +
+    Number(target.gid !== undefined) +
+    Number(target.selector.length > 0)
+  );
 }
 
 function deviceObserved(observed: { pkg: string; hash: string }): { pkg: string; hash: string } {
@@ -915,9 +931,11 @@ async function destructiveClickLabel(
   const tree = await dumpTree(client);
   const node = target.sid !== undefined
     ? findBySid(tree, target.sid)
-    : target.key !== undefined
-      ? findByKey(tree.root, target.key)
-      : AxSelect.first(tree.root, target.selector)?.node ?? null;
+    : target.gid !== undefined
+      ? findByGid(tree, target.gid)[0] ?? null
+      : target.key !== undefined
+        ? findByKey(tree.root, target.key)
+        : AxSelect.first(tree.root, target.selector)?.node ?? null;
   return node === null ? undefined : destructiveIn(node.text, node.desc);
 }
 
@@ -931,6 +949,13 @@ function verifyFromArgs(args: Record<string, unknown>): ActVerify | undefined {
   const verify: ActVerify = {};
   const goneKey = strArg(rec, "goneKey");
   if (goneKey !== undefined) verify.goneKey = goneKey;
+  const goneGid = strArg(rec, "goneGid");
+  if (goneGid !== undefined) {
+    if (!/^[0-9a-f]{12}$/.test(goneGid)) {
+      throw new OpError("bad_request", "verify.goneGid must be 12 lowercase hex characters");
+    }
+    verify.goneGid = goneGid;
+  }
   const appearText = strArg(rec, "appearText");
   if (appearText !== undefined) verify.appearText = appearText;
   const pkg = strArg(rec, "pkg");
@@ -991,6 +1016,7 @@ function serverCanVerify(verify: ActVerify): boolean {
 
 function verifyHolds(tree: TreeInfo, verify: ActVerify): boolean {
   if (verify.goneKey !== undefined && findByKey(tree.root, verify.goneKey) !== null) return false;
+  if (verify.goneGid !== undefined && findByGid(tree, verify.goneGid).length > 0) return false;
   if (verify.appearText !== undefined && !treeContainsText(tree.root, verify.appearText)) return false;
   if (verify.pkg !== undefined && tree.pkg !== verify.pkg) return false;
   return true;
@@ -1082,12 +1108,67 @@ async function withSelectorRetry<T>(
   }
 }
 
+type ResolvedPrecheck = (node: UiNode) => void;
+
+/** Resolves one gid match from fresh trees; >1 match is ambiguous unless `first`. */
+async function resolveGidMatch(
+  client: BridgeClient,
+  gid: string,
+  action: ResolveOptions["action"],
+  timeoutMs: number | undefined,
+  first: boolean,
+): Promise<{ node: UiNode; tree: TreeInfo }> {
+  const deadline = Date.now() + Math.max(1, timeoutMs ?? 5000);
+  for (;;) {
+    const tree = await dumpTree(client);
+    const outcome = resolveCandidates(tree, { gid, action, first });
+    if (outcome.candidates.length > 1 && !first) {
+      throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
+    }
+    const candidate = outcome.candidate;
+    if (candidate) return { node: candidate.matchNode, tree };
+    if (Date.now() >= deadline) throw new OpError("not_found", `no node with gid ${gid}`);
+    await sleep(120);
+  }
+}
+
+/** Acts on a gid target, re-resolving on stale keys until one deadline expires. */
+async function actOnGid(
+  client: BridgeClient,
+  target: Target,
+  args: ActArgs,
+  timeoutMs: number | undefined,
+  first: boolean,
+  precheck?: ResolvedPrecheck,
+): Promise<ActResult> {
+  const gid = target.gid ?? "";
+  const deadline = Date.now() + Math.max(1, timeoutMs ?? 5000);
+  for (;;) {
+    const { node } = await resolveGidMatch(client, gid, "click", Math.max(1, deadline - Date.now()), first);
+    precheck?.(node);
+    try {
+      return await act(client, { ...args, key: node.key, expect: expectOf(node) });
+    } catch (err) {
+      if (
+        err instanceof OpError &&
+        (err.code === "stale_key" || err.code === "not_found") &&
+        Date.now() < deadline
+      ) {
+        await sleep(120);
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
 async function actOnSelector(
   client: BridgeClient,
   selector: Selector,
   args: ActArgs,
   timeoutMs: number | undefined,
   first: boolean,
+  precheck?: ResolvedPrecheck,
 ): Promise<ActResult> {
   return withSelectorRetry(
     client,
@@ -1097,6 +1178,7 @@ async function actOnSelector(
     first,
     async (entry) => {
       const node = entry.node;
+      precheck?.(node);
       const expect: Expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
       return act(client, { ...args, key: node.key, expect });
     },
@@ -1133,15 +1215,20 @@ async function performAct(
   action: McpActAction,
   args: Record<string, unknown>,
   verify?: ActVerify,
+  precheck?: ResolvedPrecheck,
 ): Promise<ActDetail> {
   const target = targetFromArgs(args);
   const detail: Record<string, unknown> = {};
   const first = boolArg(args, "first") === true;
+  if (target.gid !== undefined && !/^[0-9a-f]{12}$/.test(target.gid)) {
+    throw new OpError("bad_request", "target.gid must be 12 lowercase hex characters");
+  }
   if (targetModes(target) > 1) {
-    throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+    throw new OpError("bad_request", "use exactly one of target.key, target.sid, target.gid, or selector fields");
   }
 
   if (action === "key") {
+    if (target.gid !== undefined) throw new OpError("bad_request", "gid is not valid for the key action");
     const raw = strArg(args, "key") ?? target.key;
     const keyName = KEY_NAMES.find((candidate) => candidate === raw);
     if (!keyName) throw new OpError("bad_request", `key must be one of ${KEY_NAMES.join(", ")}`);
@@ -1159,6 +1246,12 @@ async function performAct(
       detail.ms = result.ms;
       if (result.node) detail.key = result.node.key;
       return { detail };
+    }
+    if (target.gid !== undefined) {
+      const { node, tree } = await resolveGidMatch(client, target.gid, "wait", timeoutMs, first);
+      detail.found = true;
+      detail.key = node.key;
+      return { detail, observed: { pkg: tree.pkg, hash: tree.hash } };
     }
     if (target.key !== undefined || target.sid !== undefined) {
       const deadline = Date.now() + timeoutMs;
@@ -1192,7 +1285,7 @@ async function performAct(
     const text = strArg(args, "text");
     if (text === undefined) throw new OpError("bad_request", "type needs text");
     if (targetModes(target) > 1) {
-      throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+      throw new OpError("bad_request", "use exactly one of target.key, target.sid, target.gid, or selector fields");
     }
     const clear = boolArg(args, "clear") === true;
     let result: TypedResult;
@@ -1235,6 +1328,11 @@ async function performAct(
         if (!node) throw new OpError("not_found", `no node with sid ${target.sid}`);
         key = node.key;
       }
+      if (key === undefined && target.gid !== undefined) {
+        const matched = await resolveGidMatch(client, target.gid, "type", timeoutArg(args, "timeoutMs"), first);
+        if (!matched.node.editable) throw new OpError("not_found", "gid target is not editable");
+        key = matched.node.key;
+      }
       result = await typeText(client, {
         ...(key === undefined ? {} : { key }),
         text,
@@ -1249,17 +1347,19 @@ async function performAct(
 
   if (action === "click" || action === "long") {
     if (targetModes(target) === 0) {
-      throw new OpError("bad_request", "click needs a target, key, or sid");
+      throw new OpError("bad_request", "click needs a target, key, sid, or gid");
     }
     if (targetModes(target) > 1) {
-      throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+      throw new OpError("bad_request", "use exactly one of target.key, target.sid, target.gid, or selector fields");
     }
     const long = action === "long";
     const actArgs = actArgsFor(target, long ? "longClick" : "click");
     if (verify !== undefined) actArgs.verify = verify;
-    const result = target.selector.length > 0
-      ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first)
-      : await act(client, actArgs);
+    const result = target.gid !== undefined
+      ? await actOnGid(client, target, actArgs, timeoutArg(args, "timeoutMs"), first, precheck)
+      : target.selector.length > 0
+        ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first, precheck)
+        : await act(client, actArgs);
     detail.key = result.acted.key;
     detail.sid = result.acted.sid;
     detail.text = result.acted.text;
@@ -1295,15 +1395,17 @@ async function performAct(
     }
   }
   if (targetModes(target) === 0) {
-    throw new OpError("bad_request", `${action} needs a target, key, or sid`);
+    throw new OpError("bad_request", `${action} needs a target, key, sid, or gid`);
   }
   if (targetModes(target) > 1) {
-    throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
+    throw new OpError("bad_request", "use exactly one of target.key, target.sid, target.gid, or selector fields");
   }
   if (verify !== undefined) actArgs.verify = verify;
-  const result = target.selector.length > 0
-    ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first)
-    : await act(client, actArgs);
+  const result = target.gid !== undefined
+    ? await actOnGid(client, target, actArgs, timeoutArg(args, "timeoutMs"), first, precheck)
+    : target.selector.length > 0
+      ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first, precheck)
+      : await act(client, actArgs);
   detail.key = result.acted.key;
   detail.sid = result.acted.sid;
   detail.action = result.acted.action;
@@ -1436,16 +1538,41 @@ async function callTool(
       const action = ACT_ACTIONS.find((candidate) => candidate === rawAction);
       if (!action) throw new OpError("bad_request", `action must be one of ${ACT_ACTIONS.join(", ")}`);
       if (args.xy !== undefined) {
-        throw new OpError("bad_request", "xy is not accepted over MCP; use target, key, or sid");
+        throw new OpError("bad_request", "xy is not accepted over MCP; use target (key, sid, gid, selector), key, or sid");
       }
+      let precheck: ResolvedPrecheck | undefined;
       if (boolArg(args, "confirm") !== true && (action === "click" || action === "long")) {
-        const label = await destructiveClickLabel(client, args);
-        if (label !== undefined) {
+        const gated = targetFromArgs(args);
+        const fromSelector = selectorDestructiveValue(gated.selector);
+        if (fromSelector !== undefined) {
           throw confirmRequired(
-            `click target looks destructive (${JSON.stringify(sanitizeDeviceText(label))}); ` +
+            `click target looks destructive (${JSON.stringify(sanitizeDeviceText(fromSelector))}); ` +
               "confirm with the user, then retry with confirm:true",
             args,
           );
+        }
+        if (gated.key !== undefined || gated.sid !== undefined) {
+          const label = await destructiveClickLabel(client, args);
+          if (label !== undefined) {
+            throw confirmRequired(
+              `click target looks destructive (${JSON.stringify(sanitizeDeviceText(label))}); ` +
+                "confirm with the user, then retry with confirm:true",
+              args,
+            );
+          }
+        } else if (gated.gid !== undefined || gated.selector.length > 0) {
+          // Resolve once inside the action: the same tree supplies the label and
+          // the node key, so a confirmed selector click fetches one tree.
+          precheck = (node: UiNode): void => {
+            const label = destructiveIn(node.text, node.desc);
+            if (label !== undefined) {
+              throw confirmRequired(
+                `click target looks destructive (${JSON.stringify(sanitizeDeviceText(label))}); ` +
+                  "confirm with the user, then retry with confirm:true",
+                args,
+              );
+            }
+          };
         }
       }
       const verify = verifyFromArgs(args);
@@ -1463,8 +1590,9 @@ async function callTool(
       const captureOnFail = boolArg(args, "captureOnFail") !== false;
       let result: ActDetail;
       try {
-        result = await performAct(client, action, args, forwardVerify ? deviceVerify : undefined);
+        result = await performAct(client, action, args, forwardVerify ? deviceVerify : undefined, precheck);
       } catch (err) {
+        if (err instanceof ConfirmationError) throw err;
         if (err instanceof AmbiguousError) {
           const value: Record<string, unknown> = {
             ok: false,
@@ -1690,8 +1818,14 @@ async function callTool(
       const op = strArg(args, "op");
       if (op === "launch") {
         const app = strArg(args, "app");
-        if (app === undefined) throw new OpError("bad_request", "app is required for op=launch");
-        const result = await launchApp(client, app, { timeoutMs: timeoutArg(args, "timeoutMs") });
+        const uri = strArg(args, "uri");
+        if (app === undefined && uri === undefined) {
+          throw new OpError("bad_request", "app or uri is required for op=launch");
+        }
+        const result = await launchApp(client, app, {
+          timeoutMs: timeoutArg(args, "timeoutMs"),
+          ...(uri === undefined ? {} : { uri }),
+        });
         return outcome(markUntrusted({ op, ok: true, pkg: sanitizeDeviceText(result.pkg), ms: result.ms }, ["pkg"]));
       }
       if (op === "list") {

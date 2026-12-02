@@ -63,7 +63,7 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 | `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first, `--allow-permissions` grants OS permissions |
 | `ax script` | Run a Bun script with the UI API |
 | `ax screenshot` | PNG with `--scale` / `--crop x,y,w,h`, JSON geometry |
-| `ax open` / `ax apps` | Launch by package or label; list launchable apps |
+| `ax open` / `ax apps` | Launch by package, label, or http(s) URI (`--uri`); list launchable apps |
 | `ax lock on\|off`, `ax disable` | Block input; stop the bridge remotely |
 | `ax status`, `ax doctor` | Health and diagnostics (`--json`) |
 

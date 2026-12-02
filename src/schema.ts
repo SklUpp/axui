@@ -91,6 +91,7 @@ const JSON_FLAG: SchemaFlag = { name: "json", type: "boolean" };
 const ACT_TARGET_FLAGS: SchemaFlag[] = [
   { name: "node", type: "string", note: "tree key from ax inspect" },
   { name: "sid", type: "string" },
+  { name: "gid", type: "string", note: "12-hex structural id; repeated ids are ambiguous unless --first" },
   { name: "text", type: "string" },
   { name: "desc", type: "string" },
   { name: "id", type: "string" },
@@ -175,7 +176,7 @@ export const SCHEMA: SchemaDoc = {
       name: "act",
       summary: "Perform one action on a target, or run an ordered step batch.",
       usage:
-        'ax act <action> [--node K | --sid S | --text/--desc/--id/--cls S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--appear S] [--verify-pkg P] [--first] [--timeout 5000] [--json]\n' +
+        'ax act <action> [--node K | --sid S | --gid G | --text/--desc/--id/--cls S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--gone-gid G] [--appear S] [--verify-pkg P] [--first] [--timeout 5000] [--json]\n' +
         "ax act --steps '<json|@file|->' [--json]",
       mutates: true,
       flags: [
@@ -198,6 +199,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "ms", type: "number", note: "swipe/gesture duration in ms" },
         { name: "clear", type: "boolean", note: "type: clear the field first" },
         { name: "gone", type: "string", note: "verification: this tree key must disappear" },
+        { name: "gone-gid", type: "string", note: "verification: no node with this structural id may remain" },
         { name: "appear", type: "string", note: "verification: this text must appear" },
         { name: "verify-pkg", type: "string", note: "verification: foreground package" },
         { name: "first", type: "boolean", note: "act on the first match when a selector is ambiguous" },
@@ -251,7 +253,7 @@ export const SCHEMA: SchemaDoc = {
       name: "flow",
       summary: "Run, record, or scaffold a JSON flow file.",
       usage:
-        "ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
+        "ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout 300000] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
         "ax flow record [-o flow.json] [--duration 15000] [--json]\n" +
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
@@ -263,6 +265,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "app", type: "string", note: "run: launch this package or label first" },
         { name: "var", type: "string", note: "run: template variable k=v" },
         { name: "within", type: "string", note: "run: scope every target lookup" },
+        { name: "timeout", type: "number", note: "run: whole-run deadline in ms (1..600000); default none" },
         { name: "journal", type: "string", note: "run: append JSONL attempts to this path" },
         { name: "shot-on-fail", type: "boolean", note: "run: capture a PNG on failed attempts" },
         {
@@ -307,9 +310,10 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "open",
       summary: "Start an app by package or label and wait for its window.",
-      usage: "ax open <pkg|label> [--timeout 10000] [--json]",
+      usage: "ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000] [--json]",
       mutates: true,
       flags: [
+        { name: "uri", type: "string", note: "http(s) URL to open; other schemes are rejected client-side" },
         { name: "timeout", type: "number", default: 10000 },
         JSON_FLAG,
       ],

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { PKG, URI_PKG, buildTree, createFakeState, startFakeBridge, type FakeBridge, type FakeState } from "./fake-device.ts";
 import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -1327,6 +1327,111 @@ describe("ax_act verify placement", () => {
     expect(recorder.ops[actIndex]?.args.verify).toBeUndefined();
     expect(recorder.ops.slice(actIndex + 1).some((entry) => entry.op === "tree")).toBe(true);
 
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
+
+describe("gid targets, single-dump gates, and URI launch", () => {
+  function gidAt(screen: FakeState["screen"], index: number): string {
+    return buildTree(createFakeState({ screen }), false).root.children[index]?.gid ?? "";
+  }
+
+  test("gid ambiguity reports candidates; first acts on the first node", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupgids";
+    const gid = gidAt("dupgids", 0);
+    expect(gid).toMatch(/^[0-9a-f]{12}$/);
+    expect(gidAt("dupgids", 1)).toBe(gid);
+    const session = await initialized(fake);
+
+    const ambiguous = await session.callTool(1, "ax_act", { action: "click", target: { gid } });
+    expect(ambiguous.isError).toBe(true);
+    const body = errorBody(ambiguous);
+    expect(body.code).toBe("ambiguous");
+    expect(list(body.candidates)).toHaveLength(2);
+    expect(fake.state.lastAction).toBeNull();
+
+    const first = await session.callTool(2, "ax_act", { action: "click", target: { gid }, first: true });
+    expect(first.isError).toBe(false);
+    expect(fake.state.lastAction).toBe("click:First");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("selector destructive click fetches exactly one tree", async () => {
+    const fake = await bridge();
+    fake.state.screen = "destructive";
+    const session = await initialized(fake);
+    const trees = (): number => fake.state.opLog.filter((op) => op === "tree").length;
+
+    const gate = await session.callTool(1, "ax_act", {
+      action: "click",
+      target: { selector: [{ id: "confirm-btn" }] },
+    });
+    expect(gate.isError).toBe(true);
+    expect(errorBody(gate).code).toBe("confirmation_required");
+    expect(trees()).toBe(1);
+
+    const confirmed = await session.callTool(2, "ax_act", {
+      action: "click",
+      target: { selector: [{ id: "confirm-btn" }] },
+      confirm: true,
+    });
+    expect(confirmed.isError).toBe(false);
+    expect(trees()).toBe(2);
+    expect(fake.state.lastAction).toBe("click:Delete account");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_app launch accepts http(s) URIs and rejects other schemes before the bridge", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const launched = await session.callTool(1, "ax_app", { op: "launch", uri: "HTTPS://Example.com/path" });
+    expect(launched.isError).toBe(false);
+    expect(fake.state.pkg).toBe(URI_PKG);
+
+    const launches = fake.state.opLog.filter((op) => op === "launch").length;
+    const bad = await session.callTool(2, "ax_app", { op: "launch", uri: "javascript:alert(1)" });
+    expect(bad.isError).toBe(true);
+    expect(errorBody(bad).code).toBe("bad_request");
+    expect(fake.state.opLog.filter((op) => op === "launch").length).toBe(launches);
+
+    const invalidGoneGid = await session.callTool(4, "ax_act", {
+      action: "click",
+      target: { id: "username" },
+      verify: { goneGid: "nope" },
+    });
+    expect(invalidGoneGid.isError).toBe(true);
+    expect(errorBody(invalidGoneGid).code).toBe("bad_request");
+
+    const missing = await session.callTool(3, "ax_app", { op: "launch" });
+    expect(missing.isError).toBe(true);
+    expect(errorBody(missing).code).toBe("bad_request");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_auto dry-run type without a target uses the focused editable", async () => {
+    const fake = await bridge();
+    fake.state.focusedKey = "0.1";
+    const session = await initialized(fake);
+    const planned = await session.callTool(1, "ax_auto", {
+      steps: [{ action: "type", text: "bob" }],
+      dryRun: true,
+    });
+    expect(planned.isError).toBe(false);
+    const doc = obj(planned.structuredContent);
+    expect(obj(list(doc.steps)[0]).selector).toEqual([{ id: "username" }]);
+    expect(fake.state.fields.username).toBe("");
+
+    fake.state.focusedKey = "0.2";
+    const password = await session.callTool(2, "ax_auto", {
+      steps: [{ action: "type", text: "secret" }],
+      dryRun: true,
+    });
+    const passwordDoc = obj(password.structuredContent);
+    const passwordStep = obj(list(passwordDoc.steps)[0]);
+    expect(passwordStep.selector).toEqual([]);
+    expect(list(passwordStep.warnings).join(" ")).toContain("no focused editable");
+    expect(fake.state.fields.password).toBe("");
     expect(await session.end()).toBe(0);
   }, 20000);
 });

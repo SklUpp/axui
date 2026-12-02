@@ -461,31 +461,54 @@ final class Actions {
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
 
-        boolean byCoord = false;
-        boolean done = node.performAction(longPress
-                ? AccessibilityNodeInfo.ACTION_LONG_CLICK
-                : AccessibilityNodeInfo.ACTION_CLICK);
-        if (!done) {
-            if (service.lockActive()) {
-                done = performOnClickableAncestor(node, longPress);
-                if (!done) {
-                    return Result.fail("locked",
-                            "coordinate clicks are unavailable while input is locked");
-                }
-            } else {
-                done = gestureTap(bounds.centerX(), bounds.centerY(), longPress ? 600L : 40L);
-                byCoord = true;
-            }
-        }
-        if (!done) {
-            return Result.fail("device_error", "click failed");
+        ClickOutcome outcome = clickNode(node, longPress);
+        if (!outcome.done) {
+            return Result.fail(outcome.code, outcome.message);
         }
         JSONObject clicked = Json.obj();
         Json.put(clicked, "key", key);
         Json.put(clicked, "text", UiTree.textOf(node));
         Json.put(clicked, "bounds", UiTree.boundsArray(bounds));
-        Json.put(clicked, "byCoord", byCoord);
+        Json.put(clicked, "byCoord", outcome.byCoord);
         return clickValue(clicked, started);
+    }
+
+    /** Shared click/long-click ladder: ACTION_*, then ancestor when locked, else a coordinate tap. */
+    private static final class ClickOutcome {
+        final boolean done;
+        final boolean byCoord;
+        final String code;
+        final String message;
+
+        ClickOutcome(boolean done, boolean byCoord, String code, String message) {
+            this.done = done;
+            this.byCoord = byCoord;
+            this.code = code;
+            this.message = message;
+        }
+    }
+
+    private ClickOutcome clickNode(AccessibilityNodeInfo node, boolean longPress) {
+        boolean done = node.performAction(longPress
+                ? AccessibilityNodeInfo.ACTION_LONG_CLICK
+                : AccessibilityNodeInfo.ACTION_CLICK);
+        if (done) {
+            return new ClickOutcome(true, false, null, null);
+        }
+        if (service.lockActive()) {
+            done = performOnClickableAncestor(node, longPress);
+            if (!done) {
+                return new ClickOutcome(false, false, "locked",
+                        "coordinate clicks are unavailable while input is locked");
+            }
+            return new ClickOutcome(true, false, null, null);
+        }
+        Rect bounds = new Rect();
+        node.getBoundsInScreen(bounds);
+        done = gestureTap(bounds.centerX(), bounds.centerY(), longPress ? 600L : 40L);
+        return done
+                ? new ClickOutcome(true, true, null, null)
+                : new ClickOutcome(false, true, "device_error", "click failed");
     }
 
     private static Result clickValue(JSONObject clicked, long started) {
@@ -1352,23 +1375,12 @@ final class Actions {
 
         if ("click".equals(action) || "longClick".equals(action)) {
             boolean longPress = "longClick".equals(action);
-            boolean done = node.performAction(longPress
-                    ? AccessibilityNodeInfo.ACTION_LONG_CLICK
-                    : AccessibilityNodeInfo.ACTION_CLICK);
-            if (!done) {
-                if (service.lockActive()) {
-                    done = performOnClickableAncestor(node, longPress);
-                    if (!done) {
-                        failure = "coordinate clicks are unavailable while input is locked";
-                        failureCode = "locked";
-                    }
-                } else {
-                    done = gestureTap(bounds.centerX(), bounds.centerY(), longPress ? 600L : 40L);
-                    byCoord = true;
-                }
-            }
-            if (!done && failure == null) {
-                failure = "click failed";
+            ClickOutcome outcome = clickNode(node, longPress);
+            if (!outcome.done) {
+                failure = outcome.message;
+                failureCode = outcome.code;
+            } else {
+                byCoord = outcome.byCoord;
             }
         } else if ("scroll".equals(action)) {
             AccessibilityNodeInfo scrollNode = node.isScrollable()

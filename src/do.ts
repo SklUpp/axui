@@ -9,7 +9,7 @@ import {
   HudSession,
   OpError,
   checkResult,
-  clickSelector,
+  clickMatch,
   dumpTree,
   inputLock,
   launchApp,
@@ -45,7 +45,7 @@ import {
   type CandidateView,
   type PermissionGrant,
 } from "./recover.ts";
-import type { Bounds, Flow, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
+import type { Bounds, Condition, Flow, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
 
 export type DoAction = "open" | "click" | "long" | "type" | "wait" | "swipe";
 export type SwipeDirection = "up" | "down" | "left" | "right";
@@ -342,6 +342,24 @@ function findFocusedEditable(node: UiNode): UiNode | null {
     if (found) return found;
   }
   return null;
+}
+
+/** Heuristic: never plan a dry-run type step against an obvious password field. */
+function isPasswordField(node: UiNode): boolean {
+  return /password|passwd|passcode|pwd/i.test(`${node.id} ${node.desc} ${node.cls}`);
+}
+
+/** Selector for the focused editable node, or null when absent/password. */
+function focusedEditableSelector(tree: TreeInfo): Selector | null {
+  const node = findFocusedEditable(tree.root);
+  if (!node || isPasswordField(node)) return null;
+  const cond: Condition = {};
+  if (node.id) cond.id = node.id;
+  else if (node.desc) cond.desc = node.desc;
+  else if (node.text) cond.text = node.text;
+  else if (node.cls) cond.cls = node.cls;
+  else cond.boundsInside = node.bounds;
+  return [cond];
 }
 
 function scrollBounds(tree: TreeInfo, within?: Selector): Bounds {
@@ -847,7 +865,11 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           }
           default: {
             if (segment.action === "type" && segment.target === undefined) {
-              const selector: Selector = [];
+              tree = tree ?? (await dumpTree(client));
+              const selector: Selector = focusedEditableSelector(tree) ?? [];
+              if (selector.length === 0) {
+                stepWarnings.push("dry-run: no focused editable field; would type into the focused input");
+              }
               flowSteps.push({ type: { sel: selector, text: segment.text ?? "" } });
               steps.push({
                 action: "type",
@@ -1005,7 +1027,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               if (choice.target) {
                 await clickNode(client, choice.target, segment.action === "long", deadline);
               } else {
-                await clickSelector(client, choice.selector, {
+                await clickMatch(client, choice.selector, {
                   long: segment.action === "long",
                   timeoutMs: Math.min(4000, Math.max(1, deadline - Date.now())),
                 });

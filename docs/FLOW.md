@@ -7,9 +7,11 @@ ax flow run login.json
 ax flow run login.json --json
 ax flow run login.json --var user=alice --var pass=secret
 ax flow run login.json --app com.example.app --hud   # launch first, HUD on
+ax flow run login.json --timeout 300000                # whole-run deadline (1..600000 ms)
 ```
 
-`--app <pkg|label>` launches the app (or resolves a label) before the first step, so the
+`--timeout <ms>` caps the whole run, including replay and guards (1..600000, default
+unbounded); expiry exits `4`. `--app <pkg|label>` launches the app (or resolves a label) before the first step, so the
 flow can start from a cold screen without a `launch` step. Plain `--app` does not show an overlay; `--lock` blocks input for the run. `--hud` shows the floating
 `ax: <status>` bar with **Abort**; it is opt-in with `--hud` and is disabled
 by `--no-hud`. The bar is removed after every run, including failures and SIGINT/SIGTERM.
