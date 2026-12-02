@@ -187,29 +187,36 @@ if [ -n "$apk" ]; then
   say "  apk  $apk"
 fi
 say ""
-say "next: install the APK, open axbridge, enable its accessibility service, then:"
-say "  ax connect"
-say "  ax doctor"
-say ""
-
+is_termux=0
+case "${TERMUX_VERSION:-}:${PREFIX:-}" in
+  *termux*) is_termux=1 ;;
+esac
 if [ -n "$apk" ]; then
-  is_termux=0
-  case "${TERMUX_VERSION:-}:${PREFIX:-}" in
-    *termux*) is_termux=1 ;;
-  esac
   if [ "$is_termux" = "1" ]; then
     say "Termux cannot adb-install. Install the APK by tapping it, or run:"
     say "  termux-open \"$apk\""
-    say "First connection on Termux needs the 16-hex token from the app: ax pair <token>"
+    say ""
+    say "next: open axbridge, enable its accessibility service, then:"
+    say "  ax pair <token>     # 16-hex token shown in axbridge"
+    say "  ax connect"
     if [ "${AXUI_OPEN_APK:-0}" = "1" ] && command -v termux-open >/dev/null 2>&1; then
       termux-open "$apk"
     fi
-  elif command -v adb >/dev/null 2>&1; then
-    say "PC with adb detected. Install/update the APK with:"
-    say "  adb install -r \"$apk\""
   else
-    say "Install the APK from: $apk"
+    if command -v adb >/dev/null 2>&1; then
+      say "PC with adb detected. Install/update the APK with:"
+      say "  adb install -r \"$apk\""
+    else
+      say "Install the APK from: $apk"
+    fi
+    say ""
+    say "next: open axbridge, enable its accessibility service, then:"
+    say "  ax connect"
   fi
+  say ""
+else
+  say "next: install the APK, open axbridge, enable its accessibility service, then:"
+  say "  ax connect"
   say ""
 fi
 say "existing config/token left untouched (~/.config/axui/config.json)"

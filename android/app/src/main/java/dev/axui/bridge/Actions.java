@@ -556,9 +556,8 @@ final class Actions {
         if (!node.isEditable()) {
             return Result.fail("not_found", outKey + " is not editable");
         }
-        if (clear) {
-            performSetText(node, "");
-        }
+        // ACTION_SET_TEXT replaces the whole field; a separate clear pass only
+        // adds a second TextWatcher cycle and can race custom editors.
         if (!performSetText(node, text)) {
             return Result.fail("device_error", "set text failed");
         }
@@ -1429,9 +1428,7 @@ final class Actions {
                 failure = "not editable";
                 failureCode = "not_found";
             } else {
-                if (Boolean.TRUE.equals(Json.optBool(a, "clear"))) {
-                    performSetText(node, "");
-                }
+                // ACTION_SET_TEXT replaces the whole field; clearing first is redundant.
                 if (!performSetText(node, text)) {
                     failure = "set text failed";
                 }

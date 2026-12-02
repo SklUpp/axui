@@ -397,7 +397,13 @@ const CONTROL_SCHEMA = objectSchema(
   {
     op: STRING,
     locked: BOOLEAN,
-    overlay: { anyOf: [{ type: "string", enum: ["accessibility", "application"] }, { type: "null" }] },
+    overlay: {
+      anyOf: [
+        { type: "boolean" },
+        { type: "string", enum: ["accessibility", "application"] },
+        { type: "null" },
+      ],
+    },
     expiresAt: INTEGER,
     off: BOOLEAN,
     disabled: BOOLEAN,
@@ -409,6 +415,16 @@ const CONTROL_SCHEMA = objectSchema(
     service: objectSchema({ connected: BOOLEAN, ready: BOOLEAN }, ["connected", "ready"]),
     package: STRING,
     device: objectSchema({ sdk: INTEGER, model: STRING }),
+    foreground: { anyOf: [{ type: "boolean" }, { type: "null" }] },
+    notifications: {
+      anyOf: [
+        objectSchema(
+          { enabled: BOOLEAN, channel: BOOLEAN, importance: INTEGER, importanceName: STRING },
+          ["enabled", "channel", "importance", "importanceName"],
+        ),
+        { type: "null" },
+      ],
+    },
     untrusted: UNTRUSTED_SCHEMA,
   },
   ["op"],
@@ -574,6 +590,7 @@ const TOOLS: ToolDef[] = [
         confirm: BOOLEAN,
         lock: BOOLEAN,
         allowPermissions: BOOLEAN,
+        timeoutMs: INTEGER,
       },
       ["file"],
     ),
@@ -1960,6 +1977,9 @@ async function callTool(
             service: { connected: health.agent.connected, ready: health.agent.ready },
             package: sanitizeDeviceText(health.agent.pkg),
             device: { sdk: health.agent.sdk, model: sanitizeDeviceText(health.agent.model) },
+            overlay: typeof health.overlay === "boolean" ? health.overlay : null,
+            foreground: typeof health.foreground === "boolean" ? health.foreground : null,
+            notifications: health.notifications ?? null,
           }, ["package", "device"]));
         }
         default:
@@ -1994,10 +2014,13 @@ async function callTool(
       }
       const lock = boolArg(args, "lock") === true;
       const allowPermissions = boolArg(args, "allowPermissions") === true;
+      const timeoutMs = boundedArg(args, "timeoutMs", MAX_TIMEOUT_MS);
+      if (timeoutMs === 0) throw new OpError("bad_request", "timeoutMs must be at least 1");
       const runFlowLocked = () => runFlow(client, file, {
         json: false,
         vars,
         allowPermissions,
+        ...(timeoutMs === undefined ? {} : { timeoutMs }),
         // MCP stdout is protocol-only: flow `log` steps go to stderr.
         log: (...parts: unknown[]) => {
           process.stderr.write(parts.map((part) => String(part)).join(" ") + "\n");
