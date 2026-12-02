@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
 import { candidateViews, nodeInScope, resolveCandidates } from "../src/recover.ts";
+import { analyzeTree, type ResolvedTarget } from "../src/analyze.ts";
 import type { Bounds, TreeInfo, UiNode } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -93,6 +94,63 @@ test("a unique exact goal label wins over substring neighbours", () => {
   const outcome = resolveCandidates(tree, { query: "Wi-Fi", action: "click" });
   expect(outcome.ambiguous).toBe(false);
   expect(outcome.candidate?.text).toBe("Wi-Fi");
+});
+
+function countTreeScans(tree: TreeInfo): { tree: TreeInfo; scans: () => number; reset: () => void } {
+  let scans = 0;
+  const wrap = (node: UiNode): void => {
+    const children = node.children;
+    Object.defineProperty(node, "children", {
+      get() {
+        scans++;
+        return children;
+      },
+      enumerable: true,
+      configurable: true,
+    });
+    for (const child of children) wrap(child);
+  };
+  wrap(tree.root);
+  return { tree, scans: () => scans, reset: () => { scans = 0; } };
+}
+
+function nodeCount(node: UiNode): number {
+  let total = 1;
+  for (const child of node.children) total += nodeCount(child);
+  return total;
+}
+
+test("precomputed analysis is not rescanned by resolveCandidates", () => {
+  const counted = countTreeScans(twoSectionOkTree());
+  const analysis = analyzeTree(counted.tree, { query: "OK", hints: false });
+
+  counted.reset();
+  const withAnalysis = resolveCandidates(counted.tree, { query: "OK", action: "click", analysis });
+  const scansWithAnalysis = counted.scans();
+
+  counted.reset();
+  const withoutAnalysis = resolveCandidates(counted.tree, { query: "OK", action: "click" });
+  const scansWithoutAnalysis = counted.scans();
+
+  expect(withAnalysis.candidates.map((candidate) => candidate.key)).toEqual(
+    withoutAnalysis.candidates.map((candidate) => candidate.key),
+  );
+  expect(withAnalysis.ambiguous).toBe(withoutAnalysis.ambiguous);
+  expect(scansWithoutAnalysis - scansWithAnalysis).toBeGreaterThanOrEqual(nodeCount(counted.tree.root));
+});
+
+test("shared target cache resolves each match once", () => {
+  const counted = countTreeScans(twoSectionOkTree());
+  const analysis = analyzeTree(counted.tree, { query: "OK", hints: false });
+  const cache = new Map<string, ResolvedTarget | null>();
+  counted.reset();
+  const first = resolveCandidates(counted.tree, { query: "OK", action: "click", analysis, targets: cache });
+  const firstScans = counted.scans();
+  counted.reset();
+  const second = resolveCandidates(counted.tree, { query: "OK", action: "click", analysis, targets: cache });
+  expect(second.candidates.map((candidate) => candidate.key)).toEqual(first.candidates.map((candidate) => candidate.key));
+  expect(firstScans).toBeGreaterThan(0);
+  expect(counted.scans()).toBeLessThan(firstScans);
 });
 
 function twoSectionOkTree(): TreeInfo {

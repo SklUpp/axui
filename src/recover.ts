@@ -11,6 +11,8 @@ import { BridgeError, type BridgeClient } from "./client.ts";
 import {
   analyzeTree,
   resolveTarget,
+  type AnalyzeResult,
+  type ResolvedTarget,
 } from "./analyze.ts";
 import {
   clickSelector,
@@ -57,6 +59,23 @@ export interface ResolveOptions {
   within?: Selector | null;
   strict?: boolean;
   first?: boolean;
+  /** Precomputed query analysis for this exact tree; skips the rescan. */
+  analysis?: Pick<AnalyzeResult, "matches">;
+  /** Caller-owned cache of action targets, shared with later attempt building. */
+  targets?: Map<string, ResolvedTarget | null>;
+}
+
+/** Resolves a match key through a shared per-action cache so one tree is scanned once. */
+export function resolveTargetCached(
+  tree: TreeInfo,
+  matchKey: string,
+  action: ResolveOptions["action"],
+  cache: Map<string, ResolvedTarget | null> | undefined,
+): ResolvedTarget | null {
+  if (!cache) return resolveTarget(tree, matchKey, action);
+  const id = `${action}:${matchKey}`;
+  if (!cache.has(id)) cache.set(id, resolveTarget(tree, matchKey, action));
+  return cache.get(id) ?? null;
 }
 
 export interface ResolvedCandidate {
@@ -652,9 +671,9 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
   };
 
   if (opts.query !== undefined && opts.query !== "") {
-    const analysis = analyzeTree(tree, { query: opts.query });
+    const analysis = opts.analysis ?? analyzeTree(tree, { query: opts.query });
     for (const match of analysis.matches) {
-      const resolved = resolveTarget(tree, match.key, opts.action);
+      const resolved = resolveTargetCached(tree, match.key, opts.action, opts.targets);
       if (!resolved) continue;
       if (opts.action === "click" && !resolved.node.clickable) continue;
       if (opts.action === "long" && !resolved.node.clickable && !resolved.node.longClickable) continue;

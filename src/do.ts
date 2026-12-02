@@ -27,6 +27,7 @@ import {
   resolveTarget,
   writeTempFlow,
   type MatchInfo,
+  type ResolvedTarget,
 } from "./analyze.ts";
 import {
   AmbiguousError,
@@ -37,6 +38,7 @@ import {
   findByKey,
   nodeInScope,
   resolveCandidates,
+  resolveTargetCached,
   runWithRecovery,
   scrollableWithin,
   type AttemptRecord,
@@ -438,7 +440,12 @@ interface Located {
   warnings: string[];
 }
 
-function actionable(tree: TreeInfo, match: MatchInfo, action: "click" | "long" | "type" | "wait"): Attempt | null {
+function actionable(
+  tree: TreeInfo,
+  match: MatchInfo,
+  action: "click" | "long" | "type" | "wait",
+  targets?: Map<string, ResolvedTarget | null>,
+): Attempt | null {
   if (action === "wait") {
     if (!match.recommended) return null;
     return {
@@ -448,7 +455,7 @@ function actionable(tree: TreeInfo, match: MatchInfo, action: "click" | "long" |
       warnings: match.warnings,
     };
   }
-  const resolved = resolveTarget(tree, match.key, action);
+  const resolved = resolveTargetCached(tree, match.key, action, targets);
   if (!resolved) return null;
   if (action === "type" && !resolved.node.editable) return null;
   if (action === "click" && !resolved.node.clickable) return null;
@@ -468,10 +475,15 @@ function boundsArea(bounds: Bounds): number {
   return Math.max(0, bounds[2] - bounds[0]) * Math.max(0, bounds[3] - bounds[1]);
 }
 
-function buildAttempts(tree: TreeInfo, matches: MatchInfo[], action: "click" | "long" | "type" | "wait"): Attempt[] {
+function buildAttempts(
+  tree: TreeInfo,
+  matches: MatchInfo[],
+  action: "click" | "long" | "type" | "wait",
+  targets?: Map<string, ResolvedTarget | null>,
+): Attempt[] {
   const attempts: Attempt[] = [];
   for (const match of matches) {
-    const attempt = actionable(tree, match, action);
+    const attempt = actionable(tree, match, action, targets);
     if (attempt) attempts.push(attempt);
   }
   if (action === "click" || action === "long") {
@@ -536,12 +548,15 @@ async function locate(
   for (;;) {
     opts.aborted?.();
     const analysis = analyzeTree(tree, { query, hints: false });
+    const targets = new Map<string, ResolvedTarget | null>();
     const resolved = resolveCandidates(tree, {
       query,
       action,
       ...(opts.within === undefined ? {} : { within: opts.within }),
       strict: opts.strict !== false,
       first: opts.first === true,
+      analysis,
+      targets,
       ...(opts.sid === undefined ? {} : { sid: opts.sid }),
       ...(opts.node === undefined ? {} : { node: opts.node }),
     });
@@ -558,7 +573,7 @@ async function locate(
             const node = findByKey(tree.root, match.key);
             return node !== null && nodeInScope(tree, node, opts.within as Selector);
           });
-    let attempts = buildAttempts(tree, scopedMatches, action);
+    let attempts = buildAttempts(tree, scopedMatches, action, targets);
     if (resolved.candidate) {
       const chosen = resolved.candidate;
       const primaryAttempt: Attempt = {
