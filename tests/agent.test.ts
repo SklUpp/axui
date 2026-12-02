@@ -919,6 +919,19 @@ describe("batch", () => {
     expect(empty.code).toBe(2);
   });
 
+  test("runs wait steps locally between device groups", async () => {
+    const fake = await bridge();
+    const input = JSON.stringify([
+      { action: "wait", params: { ms: 60 } },
+      { op: "idle", args: { timeoutMs: 50 } },
+    ]);
+    const started = Date.now();
+    const result = await runCli(["act", "--json", "--steps", input], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(50);
+    expect(list(jsonDoc(result.stdout).results).map((step) => obj(step).op)).toEqual(["wait", "idle"]);
+  });
+
   test("accepts action/params aliases for a step", async () => {
     const fake = await bridge();
     const input = JSON.stringify([{ action: "idle", params: { timeoutMs: 50 } }]);

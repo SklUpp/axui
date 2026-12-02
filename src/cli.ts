@@ -63,6 +63,7 @@ import type {
   ActResult,
   ActVerify,
   BatchStep,
+  BatchStepResult,
   Bounds,
   Clicked,
   Condition,
@@ -89,7 +90,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
                                            compact map (default), raw tree (--full), or word query (--query);
                                            --depth/--interactive/--since require --full
   ax act <action> [target flags] [--json]  one verified action
-  ax act --steps '<json|@file|->' [--json] ordered device-side steps in one round trip
+  ax act --steps '<json|@file|->' [--json] ordered steps (wait pauses locally)
   ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
             [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
@@ -569,6 +570,7 @@ async function cmdInspect(rest: string[]): Promise<number> {
 }
 
 async function cmdBatch(rest: string[]): Promise<number> {
+  type CliBatchStep = { op: string; args?: Record<string, unknown> };
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["json"]);
   if (parsed.positionals.length !== 1) throw new UsageError("batch needs one JSON argument or -");
@@ -592,7 +594,7 @@ async function cmdBatch(rest: string[]): Promise<number> {
   }
   if (!Array.isArray(rawSteps)) throw new UsageError("batch needs a steps array");
   if (rawSteps.length < 1 || rawSteps.length > 50) throw new UsageError("batch needs 1..50 steps");
-  const steps: BatchStep[] = rawSteps.map((raw, index) => {
+  const steps: CliBatchStep[] = rawSteps.map((raw, index) => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
       throw new UsageError(`step ${index + 1} must be an object`);
     }
@@ -606,10 +608,74 @@ async function cmdBatch(rest: string[]): Promise<number> {
     if (args !== undefined && (!args || typeof args !== "object" || Array.isArray(args))) {
       throw new UsageError(`step ${index + 1} args must be an object`);
     }
-    return { op: op as BatchStep["op"], args: args as Record<string, unknown> | undefined };
+    if (op === "wait") {
+      const waitArgs = (args ?? {}) as Record<string, unknown>;
+      const ms = waitArgs.ms ?? waitArgs.timeoutMs ?? 1000;
+      if (typeof ms !== "number" || !Number.isInteger(ms) || ms < 0 || ms > 60000) {
+        throw new UsageError(`step ${index + 1} wait.ms must be an integer in 0..60000`);
+      }
+      return { op: "wait", args: { ms } };
+    }
+    return { op, args: args as Record<string, unknown> | undefined };
   });
 
-  const result = await batch(clientFromEnv(), { steps, continueOnError, timeoutMs });
+  // The device batch has no sleep op: execute local wait steps between device groups.
+  const hasWait = steps.some((step) => step.op === "wait");
+  let result;
+  if (!hasWait) {
+    result = await batch(clientFromEnv(), { steps: steps as BatchStep[], continueOnError, timeoutMs });
+  } else {
+    const client = clientFromEnv();
+    const started = Date.now();
+    const totalMs = timeoutMs ?? 15000;
+    const deadline = started + totalMs;
+    const results: BatchStepResult[] = [];
+    let failed = false;
+    let timedOut = false;
+    for (let index = 0; index < steps.length;) {
+      const step = steps[index];
+      if (!step) break;
+      if (step.op === "wait") {
+        const ms = Number(step.args?.ms ?? 0);
+        const remaining = Math.max(0, deadline - Date.now());
+        const delay = Math.min(ms, remaining);
+        await sleep(delay);
+        results.push({ op: "wait", ok: true, ms: delay });
+        index++;
+        if (Date.now() >= deadline) {
+          timedOut = true;
+          break;
+        }
+        continue;
+      }
+      let end = index;
+      while (end < steps.length && steps[end]?.op !== "wait") end++;
+      if (Date.now() >= deadline) {
+        timedOut = true;
+        break;
+      }
+      const remaining = Math.max(1, deadline - Date.now());
+      const group = await batch(client, {
+        steps: steps.slice(index, end) as BatchStep[],
+        continueOnError,
+        timeoutMs: remaining,
+      });
+      results.push(...group.results);
+      if (!group.ok) failed = true;
+      if (group.timedOut) {
+        timedOut = true;
+        break;
+      }
+      if (failed && !continueOnError) break;
+      index = end;
+    }
+    result = {
+      results,
+      ok: !failed && !timedOut && results.every((step) => step.ok),
+      ms: Date.now() - started,
+      ...(timedOut ? { timedOut: true } : {}),
+    };
+  }
   if (hasFlag(parsed.flags, "json")) {
     out(JSON.stringify(result) + "\n");
   } else {

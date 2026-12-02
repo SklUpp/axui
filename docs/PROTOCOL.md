@@ -364,7 +364,8 @@ across two samples separated by `max(quietMs, 80)` ms **and** for no accessibili
 `batch {steps, continueOnError?, timeoutMs?}` executes 1..50 steps strictly in order on the service in one
 round trip. Allowed step ops: `act`, `idle`, `swipe`, `key`, `tree`, plus the aliases
 `click`, `longClick`, `setText`, `focus`, `scroll`, `check`, `uncheck`, `imeEnter`, `paste`,
-`copy`, `cut`. Aliases run through `act` and accept only their documented args:
+`copy`, `cut`. `wait` (`{ms}` or `{timeoutMs}`, 0..60000, default 1000) runs locally between
+device groups; it is not sent to the bridge. Aliases run through `act` and accept only their documented args:
 `click`/`longClick` `{key|sid,expect?,verify?,idempotencyKey?}`; `setText` adds `text`,
 `clear`; `scroll` adds `direction`; `check`/`uncheck`/`focus`/`imeEnter`/`paste`/`copy`/`cut`
 `{key|sid,expect?,verify?,idempotencyKey?}` (`uncheck` implies `checked:false`). Any other arg is a
@@ -469,7 +470,7 @@ ax doctor [--fix-commands] [--json]      check app server, token, service state,
 ax status [--json]                       /health summary
 ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
 ax act <action> [target flags] [--json]  one verified action; actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
-ax act --steps <json|@file|-> [--json]   ordered device-side steps in one round trip
+ax act --steps <json|@file|-> [--json]   ordered steps (wait pauses locally)
 ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
           [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
           [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]

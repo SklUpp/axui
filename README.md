@@ -78,7 +78,7 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 |---|---|
 | `ax connect` | Auto-connect: adb forward/install/token import on a PC, loopback probe on Termux; `--json` |
 | `ax inspect` | Screen map; `--full` tree, `--query` search, `--all`, `--windows`, `--wait-idle` |
-| `ax act` | One verified action: click, long, type, swipe, key, scroll, check, focus, wait, gesture; `--steps` for batches |
+| `ax act` | One verified action: click, long, type, swipe, key, scroll, check, focus, wait, gesture; `--steps` for batches (local `wait {ms}` pauses) |
 | `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--hud` adds Abort, `--allow-permissions` grants OS permissions |
 | `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first, `--allow-permissions` grants OS permissions |
 | `ax script` | Run a Bun script with the UI API |
