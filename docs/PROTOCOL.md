@@ -29,7 +29,7 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 | POST | `/cmd` | `{op, args?, timeoutMs?}` | `{ok, value?, error?, code?, ms}` |
 | GET | `/events?since=<id>&wait=25000` | — | `{events:[Event], next}` |
 | GET | `/events/stream?since=<id>` | — | `text/event-stream` (chunked JSON lines) |
-| GET | `/tree?depth=&visibleOnly=&includeActions=` | — | `TreeInfo` (shorthand for `/cmd` `tree`) |
+| GET | `/tree?depth=&visibleOnly=&includeActions=` | — | `TreeInfo` (runs on the serialized op executor, like `/cmd` `tree`) |
 
 `*/health`:
 
@@ -240,10 +240,11 @@ Non-editable target → `code:"not_found"`.
 
 ### 4.1 `idle`, `act`, `windows` (v3)
 
-`idle {timeoutMs?, quietMs?}` (defaults 2000/300) polls the active-root `hash` every 80 ms and returns
-`{stable:true, hash, waitedMs}` as soon as the hash has been unchanged for `quietMs` **and** no
-accessibility event arrived for `quietMs`. On timeout it returns `{stable:false, hash, waitedMs}`; it is
-not an error. The caller's HTTP deadline must exceed `timeoutMs + 2000`.
+`idle {timeoutMs?, quietMs?}` (defaults 2000/300) waits for the active-root `hash` to be unchanged
+across two samples separated by `max(quietMs, 80)` ms **and** for no accessibility event to arrive for
+`quietMs`; it retries until the deadline and then returns `{stable:true, hash, waitedMs}` or, on timeout,
+`{stable:false, hash, waitedMs}` (not an error). The caller's HTTP deadline must exceed
+`timeoutMs + 2000`.
 
 `act`:
 ```json
