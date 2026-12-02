@@ -130,7 +130,7 @@ activity configuration changes:
   tree with no `delta`. Labels are the node's first non-empty text/desc, else its first descendant label.
 - With `tree {includeActions:true}` every node also carries `actions: string[]` mapped from
   `getActionList()` (`click, longClick, scrollForward, scrollBackward, scrollLeft, scrollRight,
-  setText, select, copy, cut, paste, focus, imeEnter, expand, collapse, check`); unknown actions are omitted.
+  setText, select, copy, cut, paste, focus, imeEnter, expand, collapse`); unknown actions are omitted.
   Not sent by default.
 - `text`, `desc`, `id` are never null; absent → `""`.
 - `visible` = `isVisibleToUser()`; with `visibleOnly=true` (default) pruned subtrees are removed from the
