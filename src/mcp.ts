@@ -929,6 +929,55 @@ function verifyFromArgs(args: Record<string, unknown>): ActVerify | undefined {
   return verify;
 }
 
+/** Bridge >= 0.3.0 polls `act.verify` on device; older bridges need the client loop. */
+const VERIFY_MIN_MAJOR = 0;
+const VERIFY_MIN_MINOR = 3;
+const deviceVerifyCache = new WeakMap<BridgeClient, Promise<boolean>>();
+
+function versionAtLeast(version: string, major: number, minor: number): boolean {
+  const parts = version.split(".");
+  const maj = Number(parts[0]);
+  const min = Number(parts[1]);
+  if (!Number.isFinite(maj) || !Number.isFinite(min)) return false;
+  return maj > major || (maj === major && min >= minor);
+}
+
+function deviceVerifies(client: BridgeClient): Promise<boolean> {
+  const cached = deviceVerifyCache.get(client);
+  if (cached !== undefined) return cached;
+  // Only a completed probe is cached: a transient health failure must not
+  // disable server verification for the rest of the MCP session.
+  let probe: Promise<boolean>;
+  probe = client.health().then(
+    (health) =>
+      versionAtLeast(
+        typeof health.version === "string" ? health.version : "",
+        VERIFY_MIN_MAJOR,
+        VERIFY_MIN_MINOR,
+      ),
+    () => {
+      if (deviceVerifyCache.get(client) === probe) deviceVerifyCache.delete(client);
+      return false;
+    },
+  );
+  deviceVerifyCache.set(client, probe);
+  return probe;
+}
+
+/** Fields the bridge's act op understands; anything else keeps the client loop. */
+const DEVICE_VERIFY_FIELDS: ReadonlySet<keyof ActVerify> = new Set([
+  "goneKey",
+  "appearText",
+  "pkg",
+  "timeoutMs",
+]);
+
+function serverCanVerify(verify: ActVerify): boolean {
+  return (Object.keys(verify) as (keyof ActVerify)[]).every((field) =>
+    DEVICE_VERIFY_FIELDS.has(field),
+  );
+}
+
 function verifyHolds(tree: TreeInfo, verify: ActVerify): boolean {
   if (verify.goneKey !== undefined && findByKey(tree.root, verify.goneKey) !== null) return false;
   if (verify.appearText !== undefined && !treeContainsText(tree.root, verify.appearText)) return false;
@@ -1064,12 +1113,15 @@ function actArgsFor(target: Target, action: ActAction): ActArgs {
 interface ActDetail {
   detail: Record<string, unknown>;
   observed?: { pkg: string; hash: string };
+  /** Set when the bridge ran `act.verify`; its verdict replaces the client loop. */
+  serverVerified?: boolean;
 }
 
 async function performAct(
   client: BridgeClient,
   action: McpActAction,
   args: Record<string, unknown>,
+  verify?: ActVerify,
 ): Promise<ActDetail> {
   const target = targetFromArgs(args);
   const detail: Record<string, unknown> = {};
@@ -1193,6 +1245,7 @@ async function performAct(
     }
     const long = action === "long";
     const actArgs = actArgsFor(target, long ? "longClick" : "click");
+    if (verify !== undefined) actArgs.verify = verify;
     const result = target.selector.length > 0
       ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first)
       : await act(client, actArgs);
@@ -1202,7 +1255,11 @@ async function performAct(
     detail.bounds = result.acted.bounds;
     detail.ms = result.ms;
     if (result.deduped === true) detail.deduped = true;
-    return { detail, observed: result.observed };
+    return {
+      detail,
+      observed: result.observed,
+      ...(verify === undefined ? {} : { serverVerified: result.verified }),
+    };
   }
 
   let actArgs: ActArgs;
@@ -1232,6 +1289,7 @@ async function performAct(
   if (targetModes(target) > 1) {
     throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
   }
+  if (verify !== undefined) actArgs.verify = verify;
   const result = target.selector.length > 0
     ? await actOnSelector(client, target.selector, actArgs, timeoutArg(args, "timeoutMs"), first)
     : await act(client, actArgs);
@@ -1242,7 +1300,11 @@ async function performAct(
   detail.bounds = result.acted.bounds;
   detail.ms = result.ms;
   if (result.deduped === true) detail.deduped = true;
-  return { detail, observed: result.observed };
+  return {
+    detail,
+    observed: result.observed,
+    ...(verify === undefined ? {} : { serverVerified: result.verified }),
+  };
 }
 
 function captureScaleArg(raw: unknown): number | undefined {
@@ -1375,10 +1437,21 @@ async function callTool(
         }
       }
       const verify = verifyFromArgs(args);
+      const verifyTimeout = verify?.timeoutMs ?? timeoutArg(args, "timeoutMs") ?? 3000;
+      // The bridge polls act.verify itself from 0.3.0; only then is the client
+      // loop skipped. Actions outside `act` (key/wait/swipe/type) still loop.
+      const deviceVerify =
+        verify === undefined
+          ? undefined
+          : { ...verify, timeoutMs: verifyTimeout };
+      const forwardVerify =
+        deviceVerify !== undefined &&
+        serverCanVerify(deviceVerify) &&
+        (await deviceVerifies(client));
       const captureOnFail = boolArg(args, "captureOnFail") !== false;
       let result: ActDetail;
       try {
-        result = await performAct(client, action, args);
+        result = await performAct(client, action, args, forwardVerify ? deviceVerify : undefined);
       } catch (err) {
         if (err instanceof AmbiguousError) {
           const value: Record<string, unknown> = {
@@ -1423,8 +1496,10 @@ async function callTool(
         ...(result.observed === undefined ? [] : ["observed"]),
       ];
       if (verify !== undefined) {
-        const timeoutMs = verify.timeoutMs ?? timeoutArg(args, "timeoutMs") ?? 3000;
-        const check = await verifyRequested(client, verify, timeoutMs);
+        const check =
+          result.serverVerified !== undefined && result.observed !== undefined
+            ? { verified: result.serverVerified, observed: result.observed }
+            : await verifyRequested(client, deviceVerify ?? verify, verifyTimeout);
         if (!check.verified) {
           const extra = captureOnFail ? await failureCapture(client) : {};
           const value: Record<string, unknown> = {

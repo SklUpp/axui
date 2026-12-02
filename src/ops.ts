@@ -2,7 +2,6 @@
 // Functions here return data; they never print. Human/JSON rendering is the
 // caller's job so `--json` stays pure.
 import { BridgeClient } from "./client.ts";
-import { expectOf } from "./api.ts";
 import { AxSelect, treeFromValue } from "./select.ts";
 import type {
   ActArgs,
@@ -364,6 +363,59 @@ function keyFromValue(value: unknown): string | null {
   return typeof key === "string" && key !== "" ? key : null;
 }
 
+function editDistance(a: string, b: string): number {
+  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost);
+    }
+    previous = current;
+  }
+  return previous[b.length];
+}
+
+export function expectOf(node: UiNode): Expect {
+  return { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
+}
+
+/** One app lookup for every caller: exact package, then exact label, else substring label. */
+export type AppResolution =
+  | { ok: true; pkg: string }
+  | { ok: false; code: "ambiguous"; candidates: AppInfo[] }
+  | { ok: false; code: "not_found"; suggestions: string[] };
+
+/**
+ * Resolves a package or human label through the bridge `apps` op.
+ * Case-insensitive labels; duplicate matches are reported, never guessed.
+ * Callers with a package fast path (a dotted target, `PACKAGE_RE`) keep it.
+ */
+export async function resolveAppPackage(
+  client: BridgeClient,
+  query: string,
+): Promise<AppResolution> {
+  const res = await client.call("apps");
+  checkResult(res);
+  const apps = appsFromValue(res.value);
+  const exactPkg = apps.find((app) => app.pkg === query);
+  if (exactPkg) return { ok: true, pkg: exactPkg.pkg };
+  const lowered = query.toLowerCase();
+  const exact = apps.filter((app) => app.label.toLowerCase() === lowered);
+  const exactOnly = exact[0];
+  if (exact.length === 1 && exactOnly) return { ok: true, pkg: exactOnly.pkg };
+  if (exact.length > 1) return { ok: false, code: "ambiguous", candidates: exact };
+  const partial = apps.filter((app) => app.label.toLowerCase().includes(lowered));
+  const partialOnly = partial[0];
+  if (partial.length === 1 && partialOnly) return { ok: true, pkg: partialOnly.pkg };
+  if (partial.length > 1) return { ok: false, code: "ambiguous", candidates: partial };
+  const suggestions = apps
+    .map((app) => app.label)
+    .sort((a, b) => editDistance(a.toLowerCase(), lowered) - editDistance(b.toLowerCase(), lowered))
+    .slice(0, 3);
+  return { ok: false, code: "not_found", suggestions };
+}
+
 export function appsFromValue(value: unknown): AppInfo[] {
   if (!value || typeof value !== "object") throw new OpError("bad_response", "apps op returned malformed value");
   const raw = (value as Record<string, unknown>).apps;
@@ -671,15 +723,18 @@ export async function launchApp(
   const timeoutMs = Math.min(opts.timeoutMs ?? 10000, 58000);
   let pkg = target;
   if (!target.includes(".")) {
-    const appsRes = await client.call("apps");
-    checkResult(appsRes);
-    const apps = appsFromValue(appsRes.value);
-    const lowered = target.toLowerCase();
-    const exact = apps.find((app) => app.label.toLowerCase() === lowered);
-    const partial = apps.find((app) => app.label.toLowerCase().includes(lowered));
-    const match = exact ?? partial;
-    if (!match) throw new OpError("not_found", `no app label matches ${JSON.stringify(target)}`);
-    pkg = match.pkg;
+    const resolved = await resolveAppPackage(client, target);
+    if (!resolved.ok && resolved.code === "ambiguous") {
+      throw new OpError(
+        "ambiguous",
+        `app label ${JSON.stringify(target)} is ambiguous: ${resolved.candidates.map((app) => app.pkg).join(", ")}`,
+      );
+    }
+    if (!resolved.ok) {
+      const hint = resolved.suggestions.length ? `; did you mean ${resolved.suggestions.join(", ")}?` : "";
+      throw new OpError("not_found", `no app label matches ${JSON.stringify(target)}${hint}`);
+    }
+    pkg = resolved.pkg;
   }
 
   // The bridge enforces timeoutMs device-side; the HTTP deadline must outlast it.

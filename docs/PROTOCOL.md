@@ -245,6 +245,13 @@ swallowed. If the package is not active after ~2.5 s the intent is issued once m
 presses `GLOBAL_ACTION_HOME` and re-issues once more, then waits out the remaining timeout. Unknown or
 not-launchable package → `code:"not_found"`; timeout → `504` with the active-package/window diagnostic.
 
+Client-side label resolution happens before `launch`: `ax open`, the API `launch`, and MCP
+`ax_app op=launch` read `apps` and match the label case-insensitively, exact label before substring.
+More than one match fails with `code:"ambiguous"` (exit `1`) listing the candidate packages; no
+match is `not_found` with up to three closest-label suggestions. A dotted target skips the lookup,
+and `ax auto open` keeps its strict `PACKAGE_RE` fast path (a duplicate label there is a usage
+error, exit `2`).
+
 Background activity launch (API 29+) can silently block `launch` while a system screen such as
 Settings' Accessibility page is foreground. `SYSTEM_ALERT_WINDOW` is an explicit BAL exemption: grant
 `Display over other apps` to axbridge (MainActivity button, or

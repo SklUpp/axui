@@ -8,12 +8,12 @@ import { UsageError } from "./args.ts";
 import {
   HudSession,
   OpError,
-  appsFromValue,
   checkResult,
   clickSelector,
   dumpTree,
   inputLock,
   launchApp,
+  resolveAppPackage,
   scroll,
   swipe,
   swipePoints,
@@ -663,22 +663,18 @@ async function locate(
 }
 
 async function resolveAppPkg(client: BridgeClient, target: string): Promise<string> {
+  // Strict package shape stays a fast path: no apps round trip for `open com.foo`.
   if (PACKAGE_RE.test(target)) return target;
-  const res = await client.call("apps");
-  checkResult(res);
-  const apps = appsFromValue(res.value);
-  const lowered = target.toLowerCase();
-  const exact = apps.filter((app) => app.label.toLowerCase() === lowered);
-  if (exact.length === 1 && exact[0]) return exact[0].pkg;
-  if (exact.length > 1) {
-    throw new UsageError(`app label ${JSON.stringify(target)} is ambiguous: ${exact.map((app) => app.pkg).join(", ")}`);
+  const resolved = await resolveAppPackage(client, target);
+  if (!resolved.ok && resolved.code === "ambiguous") {
+    const names = resolved.candidates.map((app) => app.pkg).join(", ");
+    throw new UsageError(`app label ${JSON.stringify(target)} is ambiguous: ${names}`);
   }
-  const partial = apps.filter((app) => app.label.toLowerCase().includes(lowered));
-  if (partial.length === 1 && partial[0]) return partial[0].pkg;
-  if (partial.length > 1) {
-    throw new UsageError(`app label ${JSON.stringify(target)} is ambiguous: ${partial.map((app) => app.label).join(", ")}`);
+  if (!resolved.ok) {
+    const hint = resolved.suggestions.length ? `; did you mean ${resolved.suggestions.join(", ")}?` : "";
+    throw new OpError("not_found", `no app label matches ${JSON.stringify(target)}${hint}`);
   }
-  throw new OpError("not_found", `no app label matches ${JSON.stringify(target)}`);
+  return resolved.pkg;
 }
 
 function makeResult(

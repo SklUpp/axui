@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { ApiError, createApi } from "../src/api.ts";
 import type { BridgeClient } from "../src/client.ts";
-import { typeText } from "../src/ops.ts";
+import { runDo } from "../src/do.ts";
+import { launchApp, resolveAppPackage, typeText } from "../src/ops.ts";
 import type { CommandResult, TreeInfo, UiNode } from "../src/types.ts";
 
 function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
@@ -121,5 +123,63 @@ describe("typeText selector path", () => {
     expect(calls.map((call) => call.op)).toEqual(["tree", "click", "setText"]);
     expect(calls[1]?.args.key).toBe("0.0");
     expect(calls[2]?.args.key).toBeUndefined();
+  });
+});
+
+describe("app resolver", () => {
+  const appsReply = (apps: { pkg: string; label: string }[]): CommandResult => ({
+    ok: true,
+    value: { apps },
+    ms: 1,
+  });
+
+  test("duplicate labels are ambiguous in the resolver, api, launchApp, and do", async () => {
+    const apps = [
+      { pkg: "com.one.example", label: "Example" },
+      { pkg: "com.two.example", label: "Example" },
+    ];
+    const { client } = stubClient(tree(node({ cls: "android.widget.FrameLayout" })), (op) =>
+      op === "apps" ? appsReply(apps) : undefined,
+    );
+
+    expect(await resolveAppPackage(client, "EXAMPLE")).toEqual({
+      ok: false,
+      code: "ambiguous",
+      candidates: apps,
+    });
+
+    const api = createApi(client);
+    await expect(api.launch("Example")).rejects.toMatchObject({
+      code: "ambiguous",
+      name: "ApiError",
+    });
+    await expect(api.launch("Example")).rejects.toBeInstanceOf(ApiError);
+
+    await expect(launchApp(client, "Example")).rejects.toMatchObject({
+      code: "ambiguous",
+      name: "OpError",
+    });
+
+    await expect(runDo(client, { app: "Example", steps: [] })).rejects.toMatchObject({
+      name: "UsageError",
+    });
+  });
+
+  test("an exact label wins, a substring resolves alone, and a miss suggests labels", async () => {
+    const apps = [
+      { pkg: "com.settings", label: "Settings" },
+      { pkg: "com.maps", label: "Maps" },
+    ];
+    const { client } = stubClient(tree(node({ cls: "android.widget.FrameLayout" })), (op) =>
+      op === "apps" ? appsReply(apps) : undefined,
+    );
+
+    expect(await resolveAppPackage(client, "settings")).toEqual({ ok: true, pkg: "com.settings" });
+    expect(await resolveAppPackage(client, "sett")).toEqual({ ok: true, pkg: "com.settings" });
+    expect(await resolveAppPackage(client, "settngs")).toEqual({
+      ok: false,
+      code: "not_found",
+      suggestions: ["Settings", "Maps"],
+    });
   });
 });

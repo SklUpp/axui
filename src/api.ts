@@ -1,17 +1,18 @@
 import { BridgeClient } from "./client.ts";
+import { expectOf, resolveAppPackage } from "./ops.ts";
 import type {
-  AppInfo,
   Bounds,
   Clicked,
   CommandResult,
   Condition,
-  Expect,
   KeyName,
   ScreenshotValue,
   Selector,
   TreeInfo,
   UiNode,
 } from "./types.ts";
+
+export { expectOf };
 
 // shared/selector.js is an ES5 CommonJS module without type declarations.
 // @ts-expect-error -- untyped shared ES5 module, typed below via AxSelectLib.
@@ -94,26 +95,9 @@ export interface ClickValue {
   ms: number;
 }
 
-export function expectOf(node: UiNode): Expect {
-  return { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
-}
-
 function resultValue<T>(res: CommandResult, op: string): T {
   if (!res.ok) throw new ApiError(res.error ?? `${op} failed`, res.code ?? "device_error");
   return res.value as T;
-}
-
-function editDistance(a: string, b: string): number {
-  let previous = Array.from({ length: b.length + 1 }, (_, i) => i);
-  for (let i = 1; i <= a.length; i++) {
-    const current = [i];
-    for (let j = 1; j <= b.length; j++) {
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost);
-    }
-    previous = current;
-  }
-  return previous[b.length];
 }
 
 /**
@@ -122,19 +106,16 @@ function editDistance(a: string, b: string): number {
  */
 async function resolvePackage(client: BridgeClient, app: string): Promise<string> {
   if (app.includes(".")) return app;
-  const value = resultValue<{ apps: AppInfo[] }>(await client.call("apps"), "apps");
-  const query = app.toLowerCase();
-  const exact = value.apps.find((entry) => entry.label.toLowerCase() === query);
-  if (exact) return exact.pkg;
-  const partial = value.apps.find((entry) => entry.label.toLowerCase().includes(query));
-  if (partial) return partial.pkg;
-
-  const closest = value.apps
-    .map((entry) => entry.label)
-    .sort((a, b) => editDistance(a.toLowerCase(), query) - editDistance(b.toLowerCase(), query))
-    .slice(0, 3);
-  const hint = closest.length ? `; did you mean ${closest.join(", ")}?` : "";
-  throw new ApiError(`no app matching "${app}"${hint}`, "not_found");
+  const resolved = await resolveAppPackage(client, app);
+  if (!resolved.ok && resolved.code === "ambiguous") {
+    const names = resolved.candidates.map((entry) => entry.pkg).join(", ");
+    throw new ApiError(`app "${app}" is ambiguous: ${names}`, "ambiguous");
+  }
+  if (!resolved.ok) {
+    const hint = resolved.suggestions.length ? `; did you mean ${resolved.suggestions.join(", ")}?` : "";
+    throw new ApiError(`no app matching "${app}"${hint}`, "not_found");
+  }
+  return resolved.pkg;
 }
 
 export function sleep(ms: number): Promise<void> {

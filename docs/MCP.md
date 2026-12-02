@@ -109,11 +109,13 @@ carries `retry: {…original arguments, confirm: true}`.
 - `text` — payload for `type` (with optional `clear`).
 - `direction` — `up`/`down`/`left`/`right` for `swipe`; `forward`/`backward`/`left`/
   `right` for `scroll`.
-- `verify` — `{goneKey?, appearText?, pkg?, timeoutMs?}`. The server re-reads the
-  settled tree and polls until all conditions hold. A failed assertion is
+- `verify` — `{goneKey?, appearText?, pkg?, timeoutMs?}`. A failed assertion is
   authoritative: the tool returns `isError: true` with `{ok:false, verified:false,
   observed:{pkg,hash}, error}` and, unless `captureOnFail: false`, a temp PNG (path in
-  `shotPath`) plus image content.
+  `shotPath`) plus image content. The check runs on the device (inside `act`) for
+  axbridge 0.3.0+ and for `click`/`long`/`scroll`/`check`/`uncheck`/`imeEnter`/`paste`/
+  `copy`/`cut`/`focus`; older bridges and actions outside `act` (`key`, `wait`, `swipe`,
+  `type`) fall back to the client polling the settled tree.
 - `timeoutMs` — selector re-resolution and verification bound.
 
 ### `ax_auto`
@@ -144,6 +146,14 @@ can still surprise it.
 `lock: true` locks input around the run and releases only the lock it created. If
 input is already locked (for example by `ax_service lock`), the run uses the existing
 lock and leaves it in place instead of unlocking it.
+
+### `ax_app`
+
+- `launch` — `app` is a package or a human label. Labels resolve through the bridge
+  `apps` list case-insensitively (exact label, then substring). Duplicate labels return
+  `isError: true` with `code:"ambiguous"` and the candidate packages; a miss returns
+  `not_found` with up to three closest-label suggestions. A dotted package skips the
+  lookup.
 
 ### `ax_service`
 
@@ -197,7 +207,7 @@ partial document in `structuredContent` so the caller can see what happened, plu
 optional screenshot. A destructive-looking call without confirmation returns
 `{ok:false, code:"confirmation_required", exitCode:1, error, retry}` as text; `retry` is the exact
 argument object with `confirm: true`. Codes: `aborted`, `bad_request`, `confirmation_required`,
-`not_found`, `stale_key`, `bad_response`, `timeout`, `unauthorized`, `no_bridge`,
+`ambiguous`, `not_found`, `stale_key`, `bad_response`, `timeout`, `unauthorized`, `no_bridge`,
 `unreachable`, `device_error`, `internal`. `aborted` is a user abort via the HUD (or a
 cancelled request); it is never retried.
 Cancellation does not produce a response, and an unknown tool name is a JSON-RPC

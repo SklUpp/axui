@@ -47,13 +47,14 @@ function lineReader(stream: ReadableStream<Uint8Array>): () => Promise<string> {
 }
 
 const bridges: FakeBridge[] = [];
+const proxies: { stop(): void }[] = [];
 interface SpawnedProcess {
   kill(): void;
 }
 const procs: SpawnedProcess[] = [];
 
-async function bridge(): Promise<FakeBridge> {
-  const fake = startFakeBridge();
+async function bridge(opts: Parameters<typeof startFakeBridge>[0] = {}): Promise<FakeBridge> {
+  const fake = startFakeBridge(opts);
   bridges.push(fake);
   // Real loopback socket: poll until the OS accepts, deterministic timers cannot.
   const deadline = Date.now() + 2000;
@@ -71,6 +72,7 @@ async function bridge(): Promise<FakeBridge> {
 
 afterEach(() => {
   for (const proc of procs.splice(0)) proc.kill();
+  for (const proxy of proxies.splice(0)) proxy.stop();
   for (const fake of bridges.splice(0)) fake.stop();
 });
 
@@ -1168,6 +1170,160 @@ describe("ax mcp server", () => {
     expect(failed.isError).toBe(true);
     expect(errorBody(failed).code).toBe("device_error");
     expect(calls).toEqual(["abort", "hud", "lock", "abort"]);
+
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
+
+interface RecordedOp {
+  op: string;
+  args: Record<string, unknown>;
+}
+
+/** Loopback recorder in front of the fake bridge; records every /cmd op and args. */
+function recordingBridge(
+  fake: FakeBridge,
+  opts: { healthFailures?: number } = {},
+): { bridge: FakeBridge; ops: RecordedOp[] } {
+  const ops: RecordedOp[] = [];
+  let healthFailures = opts.healthFailures ?? 0;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === "/health" && healthFailures > 0) {
+        healthFailures -= 1;
+        return new Response("unavailable", { status: 503 });
+      }
+      const body = req.method === "POST" ? await req.text() : undefined;
+      if (body !== undefined && body !== "") {
+        const parsed = obj(JSON.parse(body));
+        ops.push({ op: String(parsed.op), args: obj(parsed.args ?? {}) });
+      }
+      const res = await fetch(fake.url + url.pathname + url.search, {
+        method: req.method,
+        headers: {
+          "content-type": req.headers.get("content-type") ?? "application/json",
+          "x-ax-token": req.headers.get("x-ax-token") ?? "",
+        },
+        body,
+      });
+      return new Response(res.body, {
+        status: res.status,
+        headers: { "content-type": res.headers.get("content-type") ?? "application/json" },
+      });
+    },
+  });
+  proxies.push({ stop: () => server.stop(true) });
+  return {
+    ops,
+    bridge: { ...fake, url: `http://127.0.0.1:${server.port}` } as FakeBridge,
+  };
+}
+
+describe("ax_act verify placement", () => {
+  test("forwards verify on the act call and skips the client polling loop at 0.3.0", async () => {
+    const fake = await bridge();
+    const recorder = recordingBridge(fake);
+    const session = await initialized(recorder.bridge);
+
+    const typed = obj(
+      (await session.callTool(1, "ax_act", {
+        action: "type",
+        target: { id: "username" },
+        text: "bob",
+      })).structuredContent,
+    );
+    expect(typed.ok).toBe(true);
+    recorder.ops.length = 0;
+
+    const clicked = obj(
+      (await session.callTool(2, "ax_act", {
+        action: "click",
+        target: { text: "Login" },
+        verify: { appearText: "Welcome", pkg: PKG },
+      })).structuredContent,
+    );
+    expect(clicked.verified).toBe(true);
+    expect(obj(clicked.observed).pkg).toBe(PKG);
+
+    const actIndex = recorder.ops.findIndex((entry) => entry.op === "act");
+    expect(actIndex).toBeGreaterThanOrEqual(0);
+    expect(recorder.ops[actIndex]?.args.verify).toMatchObject({
+      appearText: "Welcome",
+      pkg: PKG,
+      timeoutMs: 3000,
+    });
+    // Server-side polling means no tree dump after the act call returns.
+    expect(recorder.ops.slice(actIndex + 1)).toEqual([]);
+
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("retries the verify probe after a transient health failure", async () => {
+    const fake = await bridge();
+    const recorder = recordingBridge(fake, { healthFailures: 1 });
+    const session = await initialized(recorder.bridge);
+
+    const first = obj(
+      (await session.callTool(1, "ax_act", {
+        action: "focus",
+        target: { id: "username" },
+        verify: { pkg: PKG },
+      })).structuredContent,
+    );
+    expect(first.verified).toBe(true);
+    const firstAct = recorder.ops.findIndex((entry) => entry.op === "act");
+    expect(firstAct).toBeGreaterThanOrEqual(0);
+    expect(recorder.ops[firstAct]?.args.verify).toBeUndefined();
+    expect(recorder.ops.slice(firstAct + 1).some((entry) => entry.op === "tree")).toBe(true);
+
+    recorder.ops.length = 0;
+    const second = obj(
+      (await session.callTool(2, "ax_act", {
+        action: "focus",
+        target: { id: "username" },
+        verify: { pkg: PKG },
+      })).structuredContent,
+    );
+    expect(second.verified).toBe(true);
+    const secondAct = recorder.ops.findIndex((entry) => entry.op === "act");
+    expect(secondAct).toBeGreaterThanOrEqual(0);
+    expect(recorder.ops[secondAct]?.args.verify).toMatchObject({ pkg: PKG, timeoutMs: 3000 });
+    expect(recorder.ops.slice(secondAct + 1)).toEqual([]);
+
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("keeps the client loop when the bridge predates 0.3.0", async () => {
+    const fake = await bridge({ version: "0.2.9" });
+    const recorder = recordingBridge(fake);
+    const session = await initialized(recorder.bridge);
+
+    const typed = obj(
+      (await session.callTool(1, "ax_act", {
+        action: "type",
+        target: { id: "username" },
+        text: "bob",
+      })).structuredContent,
+    );
+    expect(typed.ok).toBe(true);
+    recorder.ops.length = 0;
+
+    const clicked = obj(
+      (await session.callTool(2, "ax_act", {
+        action: "click",
+        target: { text: "Login" },
+        verify: { appearText: "Welcome", pkg: PKG },
+      })).structuredContent,
+    );
+    expect(clicked.verified).toBe(true);
+
+    const actIndex = recorder.ops.findIndex((entry) => entry.op === "act");
+    expect(actIndex).toBeGreaterThanOrEqual(0);
+    expect(recorder.ops[actIndex]?.args.verify).toBeUndefined();
+    expect(recorder.ops.slice(actIndex + 1).some((entry) => entry.op === "tree")).toBe(true);
 
     expect(await session.end()).toBe(0);
   }, 20000);
