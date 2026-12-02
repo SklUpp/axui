@@ -42,6 +42,17 @@ describe("config loopback guard", () => {
     expect(() => loadConfig()).toThrow(/AX_ALLOW_REMOTE=1/);
   });
 
+  test("rejects a malformed or non-http AX_URL", () => {
+    isolateEnv();
+    for (const url of ["not a url", "ftp://127.0.0.1:9318"]) {
+      process.env.AX_URL = url;
+      expect(() => loadConfig()).toThrow(UsageError);
+    }
+    process.env.AX_ALLOW_REMOTE = "1";
+    process.env.AX_URL = "not a url";
+    expect(() => loadConfig()).toThrow(UsageError);
+  });
+
   test("rejects a non-loopback URL from config.json", () => {
     const dir = isolateEnv();
     writeConfig(dir, "http://bridge.example:9318");

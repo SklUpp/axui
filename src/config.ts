@@ -61,14 +61,17 @@ function isLoopbackHost(hostname: string): boolean {
  * unless the operator explicitly opted in.
  */
 function assertLoopbackUrl(url: string): void {
-  if (process.env.AX_ALLOW_REMOTE === "1") return;
-  let hostname: string;
+  let parsed: URL;
   try {
-    hostname = new URL(url).hostname;
+    parsed = new URL(url);
   } catch {
-    return;
+    throw new UsageError(`AX_URL is not a valid URL: ${url}`);
   }
-  if (isLoopbackHost(hostname)) return;
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new UsageError(`AX_URL must use http or https: ${url}`);
+  }
+  if (process.env.AX_ALLOW_REMOTE === "1") return;
+  if (isLoopbackHost(parsed.hostname)) return;
   throw new UsageError(
     `refusing to send the bridge token to ${url}: AX_URL must be loopback (127.0.0.1, ::1, localhost); set AX_ALLOW_REMOTE=1 to override`,
   );
