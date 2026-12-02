@@ -780,6 +780,24 @@ describe("ax mcp server", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 
+  test("ax_inspect waitIdle settles before the since query", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const first = obj((await session.callTool(2, "ax_inspect", {})).structuredContent);
+    const hash = String(first.hash);
+    expect(hash).not.toBe("");
+
+    const before = fake.state.opLog.length;
+    const result = await session.callTool(3, "ax_inspect", { since: hash, waitIdle: true });
+    expect(result.isError).toBe(false);
+    expect(obj(result.structuredContent)).toEqual({ unchanged: true, hash });
+    const ops = fake.state.opLog.slice(before);
+    expect(ops[0]).toBe("idle");
+    expect(ops.indexOf("tree")).toBeGreaterThan(0);
+    expect(fake.state.idleCalls).toBe(1);
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
   test("device text is sanitized, bounded, and marked untrusted", async () => {
     const fake = await bridge();
     const session = await initialized(fake);
@@ -905,6 +923,75 @@ describe("ax mcp server", () => {
       const mixedBody = obj(JSON.parse(String(obj(list(mixedAction.content)[0]).text)));
       expect(mixedBody.code).toBe("bad_request");
     }
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_act type selector is ambiguous unless first and resolves once", async () => {
+    const fake = await bridge();
+    fake.state.screen = "dupedit";
+    const session = await initialized(fake);
+    const before = fake.state.opLog.length;
+    const ambiguous = await session.callTool(2, "ax_act", {
+      action: "type",
+      target: { selector: [{ id: "field" }] },
+      text: "zz",
+    });
+    expect(ambiguous.isError).toBe(true);
+    const doc = obj(ambiguous.structuredContent);
+    expect(doc.code).toBe("ambiguous");
+    expect(list(doc.candidates)).toHaveLength(2);
+    expect(list(obj(doc.untrusted).fields)).toContain("candidates");
+    expect(fake.state.fields.field).toBeUndefined();
+    expect(fake.state.opLog.slice(before)).toEqual(["tree"]);
+
+    const afterAmbiguous = fake.state.opLog.length;
+    const first = await session.callTool(3, "ax_act", {
+      action: "type",
+      target: { selector: [{ id: "field" }] },
+      text: "zz",
+      first: true,
+    });
+    expect(first.isError).toBe(false);
+    expect(obj(first.structuredContent).ok).toBe(true);
+    expect(fake.state.fields.field).toBe("zz");
+    expect(fake.state.opLog.slice(afterAmbiguous)).toEqual(["tree", "setText"]);
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_act type selector resolves once and fences setText", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const before = fake.state.opLog.length;
+    const typed = await session.callTool(2, "ax_act", {
+      action: "type",
+      target: { selector: [{ id: "username" }] },
+      text: "bob",
+    });
+    expect(typed.isError).toBe(false);
+    expect(fake.state.fields.username).toBe("bob");
+    expect(fake.state.opLog.slice(before)).toEqual(["tree", "setText"]);
+    expect(fake.state.lastSetTextExpect).toEqual({
+      text: "",
+      id: "username",
+      cls: "android.widget.EditText",
+      bounds: [100, 400, 980, 520],
+    });
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_act type selector re-resolves after a stale key", async () => {
+    const fake = await bridge();
+    fake.state.setTextFailures = 1;
+    const session = await initialized(fake);
+    const before = fake.state.opLog.length;
+    const typed = await session.callTool(2, "ax_act", {
+      action: "type",
+      target: { selector: [{ id: "username" }] },
+      text: "bob",
+    });
+    expect(typed.isError).toBe(false);
+    expect(fake.state.fields.username).toBe("bob");
+    expect(fake.state.opLog.slice(before)).toEqual(["tree", "setText", "tree", "setText"]);
     expect(await session.end()).toBe(0);
   }, 20000);
 

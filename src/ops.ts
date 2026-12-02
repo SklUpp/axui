@@ -483,6 +483,9 @@ export async function clickXY(client: BridgeClient, x: number, y: number, opts: 
 export interface TypeOptions {
   selector?: Selector;
   key?: string;
+  expect?: Expect;
+  /** Reuse an already-fetched tree for the first selector evaluation. */
+  tree?: TreeInfo;
   text: string;
   clear?: boolean;
   timeoutMs?: number;
@@ -507,7 +510,12 @@ export async function typeText(client: BridgeClient, opts: TypeOptions): Promise
 
   if (opts.key !== undefined) {
     for (;;) {
-      const res = await client.call("setText", { key: opts.key, text, clear });
+      const res = await client.call("setText", {
+        key: opts.key,
+        ...(opts.expect === undefined ? {} : { expect: opts.expect }),
+        text,
+        clear,
+      });
       if (res.ok) return { key: keyFromValue(res.value) ?? opts.key, target: "key", ms: Date.now() - started };
       if ((res.code === "stale_key" || res.code === "not_found") && Date.now() < deadline) {
         await sleep(120);
@@ -523,8 +531,10 @@ export async function typeText(client: BridgeClient, opts: TypeOptions): Promise
     return { key: keyFromValue(res.value), target: "focused", ms: Date.now() - started };
   }
 
+  let seedTree = opts.tree;
   for (;;) {
-    const tree = await dumpTree(client);
+    const tree = seedTree ?? (await dumpTree(client));
+    seedTree = undefined;
     const entry = AxSelect.first(tree.root, selector);
     if (!entry) {
       if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
@@ -533,7 +543,7 @@ export async function typeText(client: BridgeClient, opts: TypeOptions): Promise
     }
     const editable = AxSelect.editableTarget(entry);
     if (editable) {
-      const res = await client.call("setText", { key: editable.key, text, clear });
+      const res = await client.call("setText", { key: editable.key, expect: expectOf(editable), text, clear });
       if (res.ok) return { key: editable.key, target: "selector", ms: Date.now() - started };
       if ((res.code === "stale_key" || res.code === "not_found") && Date.now() < deadline) {
         await sleep(120);

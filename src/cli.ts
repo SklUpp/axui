@@ -812,7 +812,20 @@ async function cmdRecord(rest: string[]): Promise<number> {
   return 0;
 }
 
-async function cmdDeviceAct(rest: string[]): Promise<number> {
+/** Selector already resolved by cmdAct; avoids re-dumping the tree here. */
+interface PresetTarget {
+  key: string;
+  expect: NonNullable<ActArgs["expect"]>;
+}
+
+function presetOf(node: UiNode): PresetTarget {
+  return {
+    key: node.key,
+    expect: { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds },
+  };
+}
+
+async function cmdDeviceAct(rest: string[], preset?: PresetTarget): Promise<number> {
   const pre = splitVerifyGone(rest);
   const parsed = splitArgv(pre.rest);
   const { selector, flags } = resolveSelector(parsed, [
@@ -883,16 +896,21 @@ async function cmdDeviceAct(rest: string[]): Promise<number> {
     if (key !== undefined) args.key = key;
     if (sid !== undefined) args.sid = sid;
   } else if (selector.length > 0) {
-    const tree = await dumpTree(client);
-    const entry = AxSelect.first(tree.root, selector);
-    if (!entry) throw new OpError("not_found", "no matching node");
-    args.key = entry.node.key;
-    args.expect = {
-      text: entry.node.text,
-      id: entry.node.id,
-      cls: entry.node.cls,
-      bounds: entry.node.bounds,
-    };
+    if (preset !== undefined) {
+      args.key = preset.key;
+      args.expect = preset.expect;
+    } else {
+      const tree = await dumpTree(client);
+      const entry = AxSelect.first(tree.root, selector);
+      if (!entry) throw new OpError("not_found", "no matching node");
+      args.key = entry.node.key;
+      args.expect = {
+        text: entry.node.text,
+        id: entry.node.id,
+        cls: entry.node.cls,
+        bounds: entry.node.bounds,
+      };
+    }
   } else {
     throw new UsageError("act needs a selector, --key, or --sid");
   }
@@ -1198,10 +1216,12 @@ async function cmdAct(rest: string[]): Promise<number> {
       );
     }
     const args = [deviceFlag];
+    let preset: PresetTarget | undefined;
     if (nodeKey !== undefined) args.push("--key", nodeKey);
     else if (sid !== undefined) args.push("--sid", sid);
     else if (hasSelectorTarget(parsed.flags)) {
-      await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, action === "long" ? "long" : "click", first);
+      const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, action === "long" ? "long" : "click", first);
+      preset = presetOf(node);
       args.push(...selectorTokens(parsed.flags));
     } else throw new UsageError("act needs a target: --node, --sid, a selector, or --at");
     if (gone !== undefined) args.push(`--verify-gone=${gone}`);
@@ -1210,7 +1230,7 @@ async function cmdAct(rest: string[]): Promise<number> {
     const idem = flagValue(parsed.flags, "idem");
     if (idem !== undefined) args.push("--idem", idem);
     args.push("--timeout", String(timeoutMs), ...jsonArg);
-    return cmdDeviceAct(args);
+    return cmdDeviceAct(args, preset);
   }
 
   if (action === "scroll") {
@@ -1219,17 +1239,19 @@ async function cmdAct(rest: string[]): Promise<number> {
     const direction = SCROLL_BY_DIRECTION[directionRaw];
     if (!direction) throw new UsageError("--direction expects up, down, left, or right");
     const args = ["--scroll", direction];
+    let preset: PresetTarget | undefined;
     if (nodeKey !== undefined) args.push("--key", nodeKey);
     else if (sid !== undefined) args.push("--sid", sid);
     else if (hasSelectorTarget(parsed.flags)) {
-      await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, "scroll", first);
+      const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, "scroll", first);
+      preset = presetOf(node);
       args.push(...selectorTokens(parsed.flags));
     } else throw new UsageError("act needs a target: --node, --sid, or a selector");
     if (gone !== undefined) args.push(`--verify-gone=${gone}`);
     if (appear !== undefined) args.push("--verify-text", appear);
     if (verifyPkg !== undefined) args.push("--verify-pkg", verifyPkg);
     args.push("--timeout", String(timeoutMs), ...jsonArg);
-    return cmdDeviceAct(args);
+    return cmdDeviceAct(args, preset);
   }
 
   if (action === "type") {

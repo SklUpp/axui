@@ -161,6 +161,22 @@ describe("ax CLI", () => {
     expect(matches.some((match) => match.text === "Welcome, bob")).toBe(true);
   });
 
+  test("selector click resolves the node with one tree dump", async () => {
+    const fake = await bridge();
+    fake.state.fields.username = "bob";
+    const env = envFor(fake);
+    const before = fake.state.opLog.length;
+    const clicked = await runCli(["act", "click", "--text", "Login", "--json"], env);
+    expect(clicked.code).toBe(0);
+    expect(fake.state.screen).toBe("welcome");
+    const ops = fake.state.opLog.slice(before);
+    expect(ops.filter((op) => op === "tree")).toHaveLength(1);
+    expect(ops).toEqual(["tree", "act"]);
+    const doc = obj(JSON.parse(clicked.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.action).toBe("click");
+  });
+
   test("act rejects an empty selector value without acting", async () => {
     const fake = await bridge();
     const env = envFor(fake);
@@ -680,6 +696,43 @@ describe("ax CLI", () => {
       expect(doc.ok).toBe(false);
       expect(doc.code).toBe("bad_request");
     }
+  });
+
+  test("setText expect guards the wire like click", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const tree = obj(JSON.parse((await runCli(["inspect", "--full", "--json"], env)).stdout));
+    const field = list(obj(tree.root).children).map(obj).find((child) => child.id === "username");
+    expect(field).toBeDefined();
+    if (!field) throw new Error("username field missing from tree");
+    const key = String(field.key);
+
+    const post = async (args: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const res = await fetch(fake.url + "/cmd", {
+        method: "POST",
+        headers: { "x-ax-token": fake.token, "content-type": "application/json" },
+        body: JSON.stringify({ op: "setText", args }),
+      });
+      return obj(await res.json());
+    };
+
+    const stale = await post({ key, text: "x", expect: { text: "not-the-label" } });
+    expect(stale.ok).toBe(false);
+    expect(stale.code).toBe("stale_key");
+    expect(fake.state.fields.username).toBe("");
+
+    const bad = await post({ text: "x", expect: { id: "username" } });
+    expect(bad.ok).toBe(false);
+    expect(bad.code).toBe("bad_request");
+
+    const ok = await post({
+      key,
+      text: "bob",
+      clear: true,
+      expect: { text: "", id: "username", cls: "android.widget.EditText", bounds: [100, 400, 980, 520] },
+    });
+    expect(ok.ok).toBe(true);
+    expect(fake.state.fields.username).toBe("bob");
   });
 
   test("status and doctor emit one JSON document with human notes on stderr", async () => {

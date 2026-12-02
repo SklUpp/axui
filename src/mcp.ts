@@ -26,8 +26,9 @@ import {
   typeText,
   waitForSelector,
   type CropRect,
+  type TypedResult,
 } from "./ops.ts";
-import { AxSelect } from "./select.ts";
+import { AxSelect, type SelectorEntry } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
 import { runFlow } from "./flow.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
@@ -972,46 +973,53 @@ async function verifyRequested(
   }
 }
 
-/** MCP act parity: more than one selector match is ambiguous unless `first:true`. */
-async function rejectAmbiguousSelector(
+/** Resolves one selector match, waiting up to timeoutMs; >1 match is ambiguous unless `first`. */
+async function resolveSelectorMatch(
   client: BridgeClient,
   selector: Selector,
   action: ResolveOptions["action"],
-  first: boolean,
-): Promise<void> {
-  if (first) return;
-  const tree = await dumpTree(client);
-  if (AxSelect.find(tree.root, selector, { limit: 2 }).length < 2) return;
-  const outcome = resolveCandidates(tree, { selector, action });
-  throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
-}
-
-async function actOnSelector(
-  client: BridgeClient,
-  selector: Selector,
-  args: ActArgs,
   timeoutMs: number | undefined,
   first: boolean,
-): Promise<ActResult> {
+): Promise<{ entry: SelectorEntry; tree: TreeInfo }> {
   const deadline = Date.now() + Math.max(1, timeoutMs ?? 5000);
   for (;;) {
     const tree = await dumpTree(client);
     const matches = AxSelect.find(tree.root, selector, { limit: 2 });
     if (matches.length > 1 && !first) {
-      const action = args.action === "longClick" ? "long" : "click";
       const outcome = resolveCandidates(tree, { selector, action });
       throw new AmbiguousError(candidateViews(outcome.candidates, 3, tree), outcome.observed);
     }
     const entry = matches[0];
-    if (!entry) {
-      if (Date.now() >= deadline) throw new OpError("not_found", "ax_act selector matched no node");
-      await sleep(120);
-      continue;
-    }
-    const node = entry.node;
-    const expect: Expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
+    if (entry) return { entry, tree };
+    if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
+    await sleep(120);
+  }
+}
+
+/**
+ * Resolves then performs one selector action, re-resolving on a stale target
+ * until the single original deadline expires. `perform` may use the matching
+ * tree to avoid an extra dump.
+ */
+async function withSelectorRetry<T>(
+  client: BridgeClient,
+  selector: Selector,
+  action: ResolveOptions["action"],
+  timeoutMs: number | undefined,
+  first: boolean,
+  perform: (entry: SelectorEntry, tree: TreeInfo, deadline: number) => Promise<T>,
+): Promise<T> {
+  const deadline = Date.now() + Math.max(1, timeoutMs ?? 5000);
+  for (;;) {
+    const { entry, tree } = await resolveSelectorMatch(
+      client,
+      selector,
+      action,
+      Math.max(1, deadline - Date.now()),
+      first,
+    );
     try {
-      return await act(client, { ...args, key: node.key, expect });
+      return await perform(entry, tree, deadline);
     } catch (err) {
       if (
         err instanceof OpError &&
@@ -1024,6 +1032,27 @@ async function actOnSelector(
       throw err;
     }
   }
+}
+
+async function actOnSelector(
+  client: BridgeClient,
+  selector: Selector,
+  args: ActArgs,
+  timeoutMs: number | undefined,
+  first: boolean,
+): Promise<ActResult> {
+  return withSelectorRetry(
+    client,
+    selector,
+    args.action === "longClick" ? "long" : "click",
+    timeoutMs,
+    first,
+    async (entry) => {
+      const node = entry.node;
+      const expect: Expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
+      return act(client, { ...args, key: node.key, expect });
+    },
+  );
 }
 
 function swipePoints(bounds: Bounds, direction: SwipeDirection): { x1: number; y1: number; x2: number; y2: number } {
@@ -1132,20 +1161,53 @@ async function performAct(
     if (targetModes(target) > 1) {
       throw new OpError("bad_request", "use exactly one of target.key, target.sid, or selector fields");
     }
-    if (target.selector.length > 0) await rejectAmbiguousSelector(client, target.selector, "type", first);
-    let key = target.key;
-    if (target.sid !== undefined) {
-      const tree = await dumpTree(client);
-      const node = findBySid(tree, target.sid);
-      if (!node) throw new OpError("not_found", `no node with sid ${target.sid}`);
-      key = node.key;
+    const clear = boolArg(args, "clear") === true;
+    let result: TypedResult;
+    if (target.selector.length > 0) {
+      result = await withSelectorRetry(
+        client,
+        target.selector,
+        "type",
+        timeoutArg(args, "timeoutMs"),
+        first,
+        async (entry, tree, deadline) => {
+          const editable = AxSelect.editableTarget(entry);
+          if (editable === null) {
+            // Same match is non-editable: typeText clicks it and types into the
+            // focused input, reusing the tree we just resolved.
+            return typeText(client, {
+              selector: target.selector,
+              tree,
+              text,
+              clear,
+              timeoutMs: Math.max(1, deadline - Date.now()),
+            });
+          }
+          // One attempt per resolution; a stale key re-resolves above instead of
+          // retrying this key until the deadline.
+          return typeText(client, {
+            key: editable.key,
+            expect: { text: editable.text, id: editable.id, cls: editable.cls, bounds: editable.bounds },
+            text,
+            clear,
+            timeoutMs: 0,
+          });
+        },
+      );
+    } else {
+      let key = target.key;
+      if (target.sid !== undefined) {
+        const tree = await dumpTree(client);
+        const node = findBySid(tree, target.sid);
+        if (!node) throw new OpError("not_found", `no node with sid ${target.sid}`);
+        key = node.key;
+      }
+      result = await typeText(client, {
+        ...(key === undefined ? {} : { key }),
+        text,
+        clear,
+      });
     }
-    const result = await typeText(client, {
-      ...(target.selector.length > 0 ? { selector: target.selector } : {}),
-      ...(key === undefined ? {} : { key }),
-      text,
-      clear: boolArg(args, "clear") === true,
-    });
     detail.text = text;
     if (result.key !== null) detail.key = result.key;
     detail.ms = result.ms;
@@ -1267,6 +1329,13 @@ async function callTool(
       const max = boundedArg(args, "max", MAX_NODES) ?? DEFAULT_OBSERVE_MAX;
       const requestedScale = captureScaleArg(args.capture);
       const since = strArg(args, "since");
+      // Settle first so the tree/since query (and any unchanged shortcut) sees
+      // the post-idle screen; nodes and hash always describe the same snapshot.
+      let stable = true;
+      if (waitIdle) {
+        const settled = await idle(client);
+        stable = settled.stable;
+      }
       let tree: TreeInfo;
       let delta: unknown;
       if (since === undefined) {
@@ -1285,15 +1354,7 @@ async function callTool(
         delta = queried.tree.delta;
       }
       const screen = buildScreen(tree, { max });
-      let stable = true;
-      let hash = tree.hash;
-      if (waitIdle) {
-        const settled = await idle(client);
-        stable = settled.stable;
-        hash = settled.hash;
-      }
-      // Delta is relative to the queried tree; drop it if waitIdle moved the hash.
-      if (hash !== tree.hash) delta = undefined;
+      const hash = tree.hash;
       const value: Record<string, unknown> = {
         pkg: sanitizeDeviceText(tree.pkg),
         activity: sanitizeDeviceText(tree.activity),

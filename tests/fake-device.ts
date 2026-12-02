@@ -89,6 +89,8 @@ export interface FakeState {
   aborted: boolean;
   hudShows: number;
   abortPolls: number;
+  /** Every device op handled in arrival order (test observable). */
+  opLog: OpName[];
   /** Test hook: abort the run this many ms after the HUD is first shown. */
   abortAfterMs: number | null;
   abortArmed: boolean;
@@ -98,6 +100,10 @@ export interface FakeState {
   relaunched: boolean;
   launchScreen: "scoped" | "login" | "welcome" | null;
   lastSetKey: string;
+  /** Expect object observed on the last successful setText op (test observable). */
+  lastSetTextExpect: Expect | null;
+  /** Fail this many setText ops with stale_key (test hook). */
+  setTextFailures: number;
   scopedText: boolean;
   display: { width: number; height: number; rotation: number; density: number; fold: string };
   manufacturer: string;
@@ -136,6 +142,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     aborted: false,
     hudShows: 0,
     abortPolls: 0,
+    opLog: [],
     abortAfterMs: null,
     abortArmed: false,
     delayedNode: null,
@@ -144,6 +151,8 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     relaunched: false,
     launchScreen: null,
     lastSetKey: "",
+    lastSetTextExpect: null,
+    setTextFailures: 0,
     scopedText: false,
     display: { width: 1080, height: 2400, rotation: 0, density: 2.75, fold: "unknown" },
     manufacturer: "Google",
@@ -798,6 +807,7 @@ function expireHud(state: FakeState): void {
 }
 
 export function handleOp(state: FakeState, op: OpName, args: Record<string, unknown> = {}): OpResult {
+  state.opLog.push(op);
   const tree = buildTree(state, boolOf(args, "visibleOnly") !== false, boolOf(args, "includeActions") === true);
   switch (op) {
     case "ping":
@@ -967,14 +977,27 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       };
     }
     case "setText": {
-      const key = textOf(args, "key") || state.focusedKey;
+      const rawKey = textOf(args, "key");
+      const expect = expectOf(args);
+      if (expect !== undefined && (rawKey === undefined || rawKey === "")) {
+        return { ok: false, code: "bad_request", error: "expect is only valid with key" };
+      }
+      const key = rawKey || state.focusedKey;
       if (!key) return { ok: false, code: "not_found", error: "no focused editable" };
       const found = byKey(tree.root, key);
       if (!found) return { ok: false, code: "stale_key", error: `no node at key ${key}` };
+      if (!expectMatches(found, expect)) {
+        return { ok: false, code: "stale_key", error: `node ${key} changed` };
+      }
+      if (state.setTextFailures > 0) {
+        state.setTextFailures -= 1;
+        return { ok: false, code: "stale_key", error: `node ${key} changed` };
+      }
       if (!found.editable) return { ok: false, code: "not_found", error: `${key} is not editable` };
       const text = textOf(args, "text") ?? "";
       state.fields[found.id] = text;
       state.lastSetKey = found.key;
+      state.lastSetTextExpect = expect ?? null;
       state.lastAction = `setText:${found.id}=${text}`;
       return { ok: true, value: { key: found.key, text } };
     }

@@ -174,7 +174,7 @@ Action resolution (Termux side, then one `/cmd`):
 
 - `click`: first match → nearest self-or-ancestor with `clickable` → `POST click {key, expect}`.
   If nothing is clickable, tap the centre: `click {x, y}`.
-- `setText`: nearest self-or-ancestor with `editable` → `setText {key, text, clear}`. If none, click the
+- `setText`: nearest self-or-ancestor with `editable` → `setText {key, expect?, text, clear}`. If none, click the
   match, then `setText {text}` without a key (applies to the focused input).
 - Retry policy lives client-side: `--timeout` re-dumps and re-matches every 120 ms.
 
@@ -188,7 +188,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `ping` | `{}` | `{ready, sdk, model, manufacturer, brand, version}` |
 | `tree` | `{depth?, visibleOnly?, includeActions?, interactiveOnly?, since?}` | `TreeInfo` (§2) or `{unchanged:true, hash}` |
 | `click` | `{key? | x?, y?, long?, expect?}` | `{clicked:{key,text,bounds,byCoord}, ms}` |
-| `setText` | `{key?, text, clear?}` | `{key, text}` |
+| `setText` | `{key?, expect?, text, clear?}` | `{key, text}` |
 | `swipe` | `{x1,y1,x2,y2,ms?}` | `{ms}` |
 | `gesture` | `{points:[[x,y],...], ms?}` | `{ms}` |
 | `key` | `{name}` | `{name}` |
@@ -236,6 +236,8 @@ Settings' Accessibility page is foreground. `SYSTEM_ALERT_WINDOW` is an explicit
 re-issue/HOME fallbacks may still time out, and the timeout error includes a grant hint.
 
 `setText` uses `ACTION_SET_TEXT` on the target (or focused) editable; `clear:true` sends an empty value first.
+With `key`, `expect` verifies the node still matches before typing (`409 stale_key` on mismatch);
+`expect` without `key` is `400 bad_request`.
 Non-editable target → `code:"not_found"`.
 
 ### 4.1 `idle`, `act`, `windows` (v3)

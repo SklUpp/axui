@@ -149,7 +149,7 @@ export interface OpArgs {
   ping: Record<string, never>;
   tree: TreeArgs;
   click: { key?: string; x?: number; y?: number; long?: boolean; expect?: Expect };
-  setText: { key?: string; text: string; clear?: boolean };
+  setText: { key?: string; text: string; clear?: boolean; expect?: Expect };
   swipe: { x1: number; y1: number; x2: number; y2: number; ms?: number };
   gesture: { points: [number, number][]; ms?: number };
   key: { name: KeyName };

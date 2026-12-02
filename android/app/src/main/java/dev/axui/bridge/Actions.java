@@ -479,6 +479,10 @@ final class Actions {
         }
         boolean clear = Boolean.TRUE.equals(Json.optBool(a, "clear"));
         String key = Json.optString(a, "key");
+        JSONObject expect = Json.optObj(a, "expect");
+        if (expect != null && (key == null || key.isEmpty())) {
+            return Result.fail("bad_request", "expect is only valid with key", 400);
+        }
 
         AccessibilityNodeInfo root = activeRoot();
         if (root == null) {
@@ -490,6 +494,9 @@ final class Actions {
             node = UiTree.resolve(root, key);
             if (node == null) {
                 return Result.fail("stale_key", "no node at key " + key, 409);
+            }
+            if (expect != null && !UiTree.matches(node, expect)) {
+                return Result.fail("stale_key", "node " + key + " changed", 409);
             }
             outKey = key;
         } else {
