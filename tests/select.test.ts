@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { assertFlags, splitArgv, UsageError } from "../src/args.ts";
+import { assertFlags, flagValue, flagValues, intFlag, numberFlag, numberList, splitArgv, UsageError } from "../src/args.ts";
 import { AxSelect, buildSelector, parseSelectorInput, shorthandSelector, treeFromValue } from "../src/select.ts";
 import type { Selector, TreeInfo, UiNode } from "../src/types.ts";
 
@@ -143,6 +143,58 @@ describe("selector flags", () => {
     const { rest } = buildSelector(parsed.flags);
     expect(rest).toEqual([{ name: "bogus", value: true }]);
     expect(() => assertFlags(rest, ["json"])).toThrow(UsageError);
+  });
+
+  test("short flags keep grouped order and consume -o values", () => {
+    const parsed = splitArgv(["-h", "-o", "shot.png", "--", "-o"]);
+    expect(parsed.flags).toEqual([
+      { name: "h", value: true },
+      { name: "o", value: "shot.png" },
+    ]);
+    expect(parsed.positionals).toEqual(["-o"]);
+  });
+
+  test("missing -o value is a usage error", () => {
+    expect(() => splitArgv(["-o"])).toThrow(UsageError);
+  });
+
+  test("unknown short tokens stay positional for negative coordinates", () => {
+    const parsed = splitArgv(["-5", "-x"]);
+    expect(parsed.positionals).toEqual(["-5", "-x"]);
+    expect(parsed.flags).toEqual([]);
+  });
+
+  test("--flag=value keeps values containing equals signs", () => {
+    const parsed = splitArgv(["--text=a=b"]);
+    expect(parsed.flags).toEqual([{ name: "text", value: "a=b" }]);
+  });
+
+  test("bare -- ends flag parsing for dash tokens", () => {
+    const parsed = splitArgv(["--text", "x", "--", "--id"]);
+    expect(parsed.flags.map((flag) => flag.name)).toEqual(["text"]);
+    expect(parsed.positionals).toEqual(["--id"]);
+  });
+
+  test("missing value-flag value and boolean flag reads are usage errors", () => {
+    expect(() => splitArgv(["--text"])).toThrow(UsageError);
+    expect(() => flagValue([{ name: "text", value: true }], "text")).toThrow(UsageError);
+    expect(() => flagValues([{ name: "text", value: true }], "text")).toThrow(UsageError);
+    expect(flagValue([{ name: "o", value: "a" }], "missing")).toBeUndefined();
+    expect(flagValue([{ name: "o", value: "a" }, { name: "o", value: "b" }], "o")).toBe("b");
+    expect(flagValues([{ name: "o", value: "a" }, { name: "o", value: "b" }], "o")).toEqual(["a", "b"]);
+  });
+
+  test("number, int, and list helpers accept and reject consumer input", () => {
+    expect(numberFlag([], "timeout", 7)).toBe(7);
+    expect(numberFlag([{ name: "timeout", value: "3" }], "timeout")).toBe(3);
+    expect(() => numberFlag([{ name: "timeout", value: "x" }], "timeout")).toThrow(UsageError);
+    expect(intFlag([{ name: "count", value: "2" }], "count")).toBe(2);
+    expect(() => intFlag([{ name: "count", value: "2.5" }], "count")).toThrow(UsageError);
+    expect(() => intFlag([{ name: "count", value: "-1" }], "count")).toThrow(UsageError);
+    expect(numberList("1,2", "xy")).toEqual([1, 2]);
+    expect(numberList("1,2,3,4", "crop", 4)).toEqual([1, 2, 3, 4]);
+    expect(() => numberList("1,2,3", "crop", 4)).toThrow(UsageError);
+    expect(() => numberList("1,nope", "crop")).toThrow(UsageError);
   });
 });
 

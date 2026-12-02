@@ -2,8 +2,58 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildFixCommands, type DoctorState, type FixCommand } from "../src/doctor.ts";
+import { BridgeClient } from "../src/client.ts";
+import { buildFixCommands, renderFixCommands, runDoctor, type DoctorState, type FixCommand } from "../src/doctor.ts";
+import type { CommandResult, Config, Health, OpArgs, OpName } from "../src/types.ts";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
+
+/** BridgeClient whose ping op returns a canned result or throws, via typed override. */
+class PingClient extends BridgeClient {
+  constructor(
+    cfg: Config,
+    private readonly ping: () => Promise<CommandResult>,
+  ) {
+    super(cfg);
+  }
+
+  override async call<O extends OpName>(
+    op: O,
+    args?: OpArgs[O],
+    timeoutMs = 15000,
+  ): Promise<CommandResult> {
+    if (op === "ping") return this.ping();
+    return super.call(op, args, timeoutMs);
+  }
+}
+
+/** BridgeClient with a canned /health agent block, via typed override. */
+class AgentHealthClient extends BridgeClient {
+  constructor(
+    cfg: Config,
+    private readonly agent: Health["agent"],
+  ) {
+    super(cfg);
+  }
+
+  override async health(): Promise<Health> {
+    const health = await super.health();
+    return { ...health, agent: { ...this.agent } };
+  }
+}
+
+/** BridgeClient with canned overlay/foreground flags, via typed override. */
+class FlagsHealthClient extends BridgeClient {
+  override async health(): Promise<Health> {
+    return { ...(await super.health()), overlay: false, foreground: false };
+  }
+}
+
+/** BridgeClient whose health check throws a non-bridge error, via typed override. */
+class BoomHealthClient extends BridgeClient {
+  override async health(): Promise<Health> {
+    throw new Error("boom");
+  }
+}
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -198,5 +248,151 @@ describe("buildFixCommands", () => {
       buildFixCommands(healthyState({ manufacturer: "OPPO", brand: "realme" })).notes.join(" "),
     ).toContain("ColorOS");
     expect(buildFixCommands(healthyState()).commands).toEqual([]);
+  });
+});
+
+describe("runDoctor states", () => {
+  test("old bridge version fails and suggests the current APK", async () => {
+    const fake = startFakeBridge({ version: "0.2.9" });
+    bridges.push(fake);
+    const lines: string[] = [];
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(1);
+    expect(lines.join("\n")).toContain("protocol v3");
+  });
+
+  test("non-numeric version is treated as too old", async () => {
+    const fake = startFakeBridge({ version: "abc" });
+    bridges.push(fake);
+    const lines: string[] = [];
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(1);
+    expect(lines.join("\n")).toContain("FAIL version");
+  });
+
+  test("unconnected service exits 3 with a hint", async () => {
+    const fake = startFakeBridge();
+    bridges.push(fake);
+    const agent = {
+      connected: false,
+      ready: false,
+      pkg: fake.state.pkg,
+      sdk: 31,
+      model: "fake-2109119DG",
+      manufacturer: "Google",
+      brand: "google",
+      lastSeen: Date.now(),
+    };
+    const client = new AgentHealthClient({ url: fake.url, token: fake.token }, agent);
+    const lines: string[] = [];
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(3);
+    expect(lines.join("\n")).toContain("accessibility service is not connected");
+  });
+
+  test("overlay and foreground warnings do not fail a healthy service", async () => {
+    const fake = startFakeBridge();
+    bridges.push(fake);
+    const client = new FlagsHealthClient({ url: fake.url, token: fake.token });
+    const lines: string[] = [];
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(0);
+    expect(lines.join("\n")).toContain("warn overlay");
+    expect(lines.join("\n")).toContain("warn foreground");
+  });
+
+  test("rejected token exits 3 and offers pair without restarting the service", async () => {
+    const fake = startFakeBridge();
+    bridges.push(fake);
+    const client = new BridgeClient({ url: fake.url, token: "ffffffffffffffff" });
+    const lines: string[] = [];
+    const result = await runDoctor(client, { url: fake.url, token: "ffffffffffffffff" }, { line: (m) => lines.push(m) }, { fixCommands: true });
+    expect(result.code).toBe(3);
+    expect(result.fixCommands.map((c) => c.id)).toContain("pair");
+    expect(result.fixCommands.map((c) => c.id)).not.toContain("enable-service");
+    expect(JSON.stringify({ lines, result })).not.toContain("0123456789abcdef");
+  });
+
+  test("unreachable bridge exits 3 with reachability hints", async () => {
+    const fake = startFakeBridge();
+    fake.stop();
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const lines: string[] = [];
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(3);
+    expect(lines.join("\n")).toContain("is not reachable");
+  });
+
+  test("unexpected health failure exits 1", async () => {
+    const fake = startFakeBridge();
+    bridges.push(fake);
+    const client = new BoomHealthClient({ url: fake.url, token: fake.token });
+    const lines: string[] = [];
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(1);
+    expect(lines.join("\n")).toContain("boom");
+  });
+
+  test("failed ping fails the run without marking it unreachable", async () => {
+    const fake = startFakeBridge();
+    bridges.push(fake);
+    const client = new PingClient({ url: fake.url, token: fake.token }, async () => ({
+      ok: false,
+      code: "slow",
+      error: "nope",
+      ms: 1,
+    }));
+    const lines: string[] = [];
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(1);
+    expect(lines.join("\n")).toContain("FAIL ping");
+  });
+
+  test("ping exception fails the run without marking it unreachable", async () => {
+    const fake = startFakeBridge();
+    bridges.push(fake);
+    const client = new PingClient({ url: fake.url, token: fake.token }, async () => {
+      throw new Error("ping boom");
+    });
+    const lines: string[] = [];
+    const result = await runDoctor(client, { url: fake.url, token: fake.token }, { line: (m) => lines.push(m) }, {});
+    expect(result.code).toBe(1);
+    expect(lines.join("\n")).toContain("ping boom");
+  });
+
+  test("missing config and token are reported as warnings and failures", async () => {
+    const fake = startFakeBridge();
+    bridges.push(fake);
+    const prev = process.env.AX_CONFIG_DIR;
+    process.env.AX_CONFIG_DIR = mkdtempSync(join(tmpdir(), "axui-doctor-missing-"));
+    try {
+      const client = new BridgeClient({ url: fake.url, token: fake.token });
+      const lines: string[] = [];
+      const result = await runDoctor(client, { url: fake.url, token: "" }, { line: (m) => lines.push(m) }, {});
+      expect(result.code).toBe(1);
+      expect(lines.join("\n")).toContain("missing");
+    } finally {
+      if (prev === undefined) delete process.env.AX_CONFIG_DIR;
+      else process.env.AX_CONFIG_DIR = prev;
+    }
+  });
+
+  test("renderFixCommands groups device before adb and prints notes", async () => {
+    const lines: string[] = [];
+    const built = buildFixCommands(healthyState({ configPresent: false, tokenPresent: false, reachable: false }));
+    renderFixCommands({ line: (m) => lines.push(m) }, built.commands, ["keep this note"]);
+    const text = lines.join("\n");
+    expect(text).toContain("device");
+    expect(text).toContain("adb");
+    expect(text.indexOf("device")).toBeLessThan(text.indexOf("adb"));
+    expect(text).toContain("keep this note");
+    expect(text).toContain("am start");
+  });
+
+  test("unreachable state adds an AX_URL note", async () => {
+    const { notes } = buildFixCommands(healthyState({ reachable: false }));
+    expect(notes.join(" ")).toContain("AX_URL");
   });
 });
