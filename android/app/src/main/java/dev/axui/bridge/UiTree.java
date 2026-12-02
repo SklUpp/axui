@@ -118,9 +118,10 @@ final class UiTree {
         } catch (RuntimeException ignored) {
             root = null;
         }
-        // Prefer the active root only when it belongs to an application window.
-        // A transient system-UI window can be active while the app is focused.
-        if (root != null && !isAccessibilityOverlayRoot(root, windows)) {
+        // Prefer the active root unless it is an overlay window. A transient
+        // system-UI window can be active while the app is focused; the bridge's
+        // own HUD/lock overlay must never become the dump target.
+        if (root != null && !isExcludedRoot(root, windows, ownPkg)) {
             return root;
         }
         try {
@@ -175,7 +176,7 @@ final class UiTree {
 
     private static AccessibilityWindowInfo windowOf(AccessibilityNodeInfo root,
                                                 List<AccessibilityWindowInfo> windows) {
-        if (windows == null) {
+        if (root == null || windows == null) {
             return null;
         }
         int id;
@@ -193,12 +194,41 @@ final class UiTree {
         return null;
     }
 
-
     /** Third-party accessibility overlays must not become the dump root either. */
     private static boolean isAccessibilityOverlayRoot(AccessibilityNodeInfo root,
                                                       List<AccessibilityWindowInfo> windows) {
         AccessibilityWindowInfo window = windowOf(root, windows);
         return window != null && isAccessibilityOverlay(window);
+    }
+
+    /**
+     * Overlays must not become the dump root. Any window owned by the bridge
+     * that is not its normal TYPE_APPLICATION window is an overlay (HUD, lock)
+     * and is skipped; so are third-party accessibility overlays. Its normal
+     * application window stays eligible for self-inspection.
+     */
+    private static boolean isExcludedRoot(AccessibilityNodeInfo root,
+                                          List<AccessibilityWindowInfo> windows,
+                                          String ownPkg) {
+        AccessibilityWindowInfo window;
+        try {
+            window = root.getWindow();
+        } catch (RuntimeException ignored) {
+            window = null;
+        }
+        if (window == null) {
+            return isAccessibilityOverlayRoot(root, windows);
+        }
+        int type;
+        try {
+            type = window.getType();
+        } catch (RuntimeException ignored) {
+            return isAccessibilityOverlayRoot(root, windows);
+        }
+        if (!isForeignRoot(root, ownPkg)) {
+            return type != AccessibilityWindowInfo.TYPE_APPLICATION;
+        }
+        return type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY;
     }
 
     private static boolean isAccessibilityOverlay(AccessibilityWindowInfo window) {
