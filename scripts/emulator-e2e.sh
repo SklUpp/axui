@@ -67,7 +67,7 @@ ax status >/dev/null
 HEALTH=$(curl -s -H "x-ax-token: $TOKEN" "$BASE/health")
 echo "$HEALTH" | jq -e '(.overlay | type) == "boolean" and (.foreground | type) == "boolean"' >/dev/null \
   || fail "health lacks boolean overlay/foreground: $HEALTH"
-ax status 2>&1 | grep -q "overlay" || fail "status does not report overlay"
+ax status 2>&1 | grep "overlay" >/dev/null || fail "status does not report overlay"
 ok "status"
 
 echo "== tree of the bridge app"
@@ -236,7 +236,7 @@ await launch("dev.axui.bridge");
 await text("axbridge").waitFor(10000);
 log("device script ok");
 EOF
-ax script "$WORK/script.js" | grep -q "device script ok" || fail "ax script failed"
+ax script "$WORK/script.js" | grep "device script ok" >/dev/null || fail "ax script failed"
 ok "run"
 
 echo "== flow"

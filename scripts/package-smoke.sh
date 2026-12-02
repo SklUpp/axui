@@ -21,9 +21,9 @@ fail() { echo "package-smoke: FAIL: $*" >&2; exit 1; }
 
 echo "== packed files"
 dry="$(bun pm pack --dry-run 2>&1)"
-printf '%s\n' "$dry" | grep -q 'src/cli.ts' || fail "src/cli.ts missing from pack"
-printf '%s\n' "$dry" | grep -q 'src/mcp-bin.ts' || fail "src/mcp-bin.ts missing from pack"
-printf '%s\n' "$dry" | grep -q 'README.md' || fail "README.md missing from pack"
+printf '%s\n' "$dry" | grep 'src/cli.ts' >/dev/null || fail "src/cli.ts missing from pack"
+printf '%s\n' "$dry" | grep 'src/mcp-bin.ts' >/dev/null || fail "src/mcp-bin.ts missing from pack"
+printf '%s\n' "$dry" | grep 'README.md' >/dev/null || fail "README.md missing from pack"
 
 # Only the files allowlist may ship: no tests, app sources, bench, or CI.
 if printf '%s\n' "$dry" | grep -Eq '(^|[[:space:]])(tests|android|scripts|bench|examples|\.github)/'; then
