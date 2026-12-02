@@ -55,7 +55,7 @@ import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
 import { AmbiguousError, candidateViews, failureShotFile, resolveCandidates } from "./recover.ts";
 import { SCHEMA, canonicalCode, exitCodeFor } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
-import { AxSelect, parseSelectorInput, shorthandSelector, treeContainsText } from "./select.ts";
+import { AxSelect, shorthandSelector, treeContainsText } from "./select.ts";
 import type {
   ActAction,
   ActArgs,
@@ -159,16 +159,6 @@ function noExtra(parsed: ParsedArgv): void {
   assertFlags(parsed.flags, []);
   if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
 }
-
-function resolveSelector(
-  parsed: ParsedArgv,
-  allowedFlags: readonly string[],
-): { selector: Selector; flags: typeof parsed.flags } {
-  const result = parseSelectorInput(parsed.positionals, parsed.flags);
-  assertFlags(result.rest, allowedFlags);
-  return { selector: result.selector, flags: result.rest };
-}
-
 
 // --- commands -------------------------------------------------------------
 
@@ -598,27 +588,6 @@ async function cmdSchema(rest: string[]): Promise<number> {
   return 0;
 }
 
-/** Splits `--verify-gone` / `--verify-gone=<key>` out of argv before normal parsing.
- * Only the equals form carries a key; a bare flag never consumes the next token. */
-function splitVerifyGone(rest: string[]): { rest: string[]; gone: boolean; goneKey?: string } {
-  const kept: string[] = [];
-  let gone = false;
-  let goneKey: string | undefined;
-  for (const token of rest) {
-    if (token === "--verify-gone") {
-      gone = true;
-      continue;
-    }
-    if (token.startsWith("--verify-gone=")) {
-      gone = true;
-      goneKey = token.slice("--verify-gone=".length);
-      continue;
-    }
-    kept.push(token);
-  }
-  return { rest: kept, gone, goneKey };
-}
-
 function treeHasNode(tree: TreeInfo, key: string, sid: string): boolean {
   const stack = [tree.root];
   while (stack.length > 0) {
@@ -629,13 +598,6 @@ function treeHasNode(tree: TreeInfo, key: string, sid: string): boolean {
   }
   return false;
 }
-
-const SCROLL_DIRECTIONS: Readonly<Record<string, ScrollDirection>> = {
-  forward: "forward",
-  backward: "backward",
-  left: "left",
-  right: "right",
-};
 
 async function cmdClipboard(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
@@ -834,137 +796,57 @@ async function cmdRecord(rest: string[]): Promise<number> {
   return 0;
 }
 
-/** Selector already resolved by cmdAct; avoids re-dumping the tree here. */
-interface PresetTarget {
-  key: string;
-  expect: NonNullable<ActArgs["expect"]>;
+interface DeviceActOptions {
+  action: ActAction;
+  key?: string;
+  sid?: string;
+  expect?: ActArgs["expect"];
+  direction?: ScrollDirection;
+  checked?: boolean;
+  idempotencyKey?: string;
+  /** Absent = no --gone check; empty string = check the acted key after acting. */
+  gone?: string;
+  appear?: string;
+  pkg?: string;
+  timeoutMs: number;
+  json: boolean;
 }
 
-function presetOf(node: UiNode): PresetTarget {
-  return {
-    key: node.key,
-    expect: { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds },
-  };
-}
-
-async function cmdDeviceAct(rest: string[], preset?: PresetTarget): Promise<number> {
-  const pre = splitVerifyGone(rest);
-  const parsed = splitArgv(pre.rest);
-  const { selector, flags } = resolveSelector(parsed, [
-    "click",
-    "long",
-    "scroll",
-    "check",
-    "uncheck",
-    "ime-enter",
-    "paste",
-    "copy",
-    "cut",
-    "focus",
-    "key",
-    "sid",
-    "verify-text",
-    "verify-pkg",
-    "timeout",
-    "idem",
-    "json",
-  ]);
-  const json = hasFlag(flags, "json");
-  const key = flagValue(flags, "key");
-  const sid = flagValue(flags, "sid");
-  const idem = flagValue(flags, "idem");
-  const verifyText = flagValue(flags, "verify-text");
-  const verifyPkg = flagValue(flags, "verify-pkg");
-  const verifyTimeout = Math.min(numberFlag(flags, "timeout", 3000) ?? 3000, 55000);
-  if (verifyTimeout < 0) throw new UsageError("--timeout must be non-negative");
-
-  const picked: ActAction[] = [];
-  let checked: boolean | undefined;
-  if (hasFlag(flags, "click")) picked.push("click");
-  if (hasFlag(flags, "long")) picked.push("longClick");
-  if (hasFlag(flags, "check")) {
-    picked.push("check");
-    checked = true;
-  }
-  if (hasFlag(flags, "uncheck")) {
-    picked.push("check");
-    checked = false;
-  }
-  if (hasFlag(flags, "ime-enter")) picked.push("imeEnter");
-  if (hasFlag(flags, "paste")) picked.push("paste");
-  if (hasFlag(flags, "copy")) picked.push("copy");
-  if (hasFlag(flags, "cut")) picked.push("cut");
-  if (hasFlag(flags, "focus")) picked.push("focus");
-
-  let direction: ScrollDirection | undefined;
-  const scrollRaw = flagValue(flags, "scroll");
-  if (scrollRaw !== undefined) {
-    const mapped = SCROLL_DIRECTIONS[scrollRaw];
-    if (!mapped) throw new UsageError("--scroll expects forward, backward, left, or right");
-    direction = mapped;
-    picked.push("scroll");
-  }
-
-  if (picked.length === 0) throw new UsageError("act needs an action flag (--click, --scroll, ...)");
-  if (picked.length > 1) throw new UsageError("act needs exactly one action flag");
-  const action = picked[0];
-  if (action === undefined) throw new UsageError("act needs an action flag (--click, --scroll, ...)");
-  if (key !== undefined && sid !== undefined) throw new UsageError("use either --key or --sid");
-
+/** Runs one device-side act and emits the shared result document. */
+async function executeDeviceAct(opts: DeviceActOptions): Promise<number> {
   const client = clientFromEnv();
-  const args: ActArgs = { action };
-  if (key !== undefined || sid !== undefined) {
-    if (selector.length > 0) throw new UsageError("use either a selector or --key/--sid");
-    if (key !== undefined) args.key = key;
-    if (sid !== undefined) args.sid = sid;
-  } else if (selector.length > 0) {
-    if (preset !== undefined) {
-      args.key = preset.key;
-      args.expect = preset.expect;
-    } else {
-      const tree = await dumpTree(client);
-      const entry = AxSelect.first(tree.root, selector);
-      if (!entry) throw new OpError("not_found", "no matching node");
-      args.key = entry.node.key;
-      args.expect = {
-        text: entry.node.text,
-        id: entry.node.id,
-        cls: entry.node.cls,
-        bounds: entry.node.bounds,
-      };
-    }
-  } else {
-    throw new UsageError("act needs a selector, --key, or --sid");
-  }
-  if (direction !== undefined) args.direction = direction;
-  if (checked !== undefined) args.checked = checked;
-  if (idem !== undefined) args.idempotencyKey = idem;
+  const args: ActArgs = { action: opts.action };
+  if (opts.key !== undefined) args.key = opts.key;
+  if (opts.sid !== undefined) args.sid = opts.sid;
+  if (opts.expect !== undefined) args.expect = opts.expect;
+  if (opts.direction !== undefined) args.direction = opts.direction;
+  if (opts.checked !== undefined) args.checked = opts.checked;
+  if (opts.idempotencyKey !== undefined) args.idempotencyKey = opts.idempotencyKey;
 
   const verify: ActVerify = {};
   let verifyRequested = false;
-  if (pre.gone) {
+  if (opts.gone !== undefined) {
     verifyRequested = true;
-    const goneKey = pre.goneKey ?? args.key;
-    if (goneKey !== undefined && goneKey !== "") verify.goneKey = goneKey;
+    if (opts.gone !== "") verify.goneKey = opts.gone;
   }
-  if (verifyText !== undefined) {
-    verify.appearText = verifyText;
-    verifyRequested = true;
-  }
-  if (verifyPkg !== undefined) {
-    verify.pkg = verifyPkg;
+  if (opts.appear !== undefined) {
+    verify.appearText = opts.appear;
     verifyRequested = true;
   }
-  if (verifyRequested) verify.timeoutMs = verifyTimeout;
+  if (opts.pkg !== undefined) {
+    verify.pkg = opts.pkg;
+    verifyRequested = true;
+  }
+  if (verifyRequested) verify.timeoutMs = opts.timeoutMs;
   if (verifyRequested) args.verify = verify;
 
   const result: ActResult = await act(client, args);
   let verified = result.verified;
-  // --sid + bare --verify-gone: the acted key is only known after acting, and
-  // key paths are not identity, so check that the acted sid left the tree.
-  // This is an additional condition, never a replacement for the device verdict.
-  if (pre.gone && verify.goneKey === undefined) {
-    const deadline = Date.now() + verifyTimeout;
+  // Bare --gone: the acted key is only known after acting, and key paths are
+  // not identity, so check that the acted sid left the tree. This is an
+  // additional condition, never a replacement for the device verdict.
+  if (opts.gone !== undefined && verify.goneKey === undefined) {
+    const deadline = Date.now() + opts.timeoutMs;
     let sidGone = false;
     for (;;) {
       const tree = await dumpTree(client);
@@ -986,7 +868,7 @@ async function cmdDeviceAct(rest: string[], preset?: PresetTarget): Promise<numb
   }
 
   const asserted = verifyRequested && !verified;
-  if (json) {
+  if (opts.json) {
     out(
       JSON.stringify({
         ok: !asserted,
@@ -1042,15 +924,6 @@ const SCROLL_BY_DIRECTION: Readonly<Record<string, ScrollDirection>> = {
 };
 
 type RawFlag = { name: string; value: string | true };
-
-function selectorTokens(flags: RawFlag[]): string[] {
-  const tokens: string[] = [];
-  for (const name of ["text", "desc", "id", "cls"]) {
-    const value = flagValue(flags, name);
-    if (value !== undefined) tokens.push(`--${name}`, value);
-  }
-  return tokens;
-}
 
 function hasSelectorTarget(flags: RawFlag[]): boolean {
   return ["text", "desc", "id", "cls"].some((name) => flagValue(flags, name) !== undefined);
@@ -1187,22 +1060,21 @@ async function cmdAct(rest: string[]): Promise<number> {
   };
   const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 5000) ?? 5000, 55000);
   if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
-  const retryTimeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 5000) ?? 5000, 55000);
   const client = clientFromEnv();
 
-  const deviceAction: Readonly<Record<string, string>> = {
-    click: "--click",
-    long: "--long",
-    check: "--check",
-    uncheck: "--uncheck",
-    imeEnter: "--ime-enter",
-    paste: "--paste",
-    copy: "--copy",
-    cut: "--cut",
-    focus: "--focus",
+  const deviceAction: Readonly<Record<string, ActAction>> = {
+    click: "click",
+    long: "longClick",
+    check: "check",
+    uncheck: "check",
+    imeEnter: "imeEnter",
+    paste: "paste",
+    copy: "copy",
+    cut: "cut",
+    focus: "focus",
   };
-  const deviceFlag = deviceAction[action];
-  if (deviceFlag !== undefined) {
+  const deviceAct = deviceAction[action];
+  if (deviceAct !== undefined) {
     if (atRaw !== undefined) {
       if (action !== "click" && action !== "long") throw new UsageError(`--at is not valid for ${action}`);
       const xy = pairFlag(atRaw, "at");
@@ -1229,22 +1101,29 @@ async function cmdAct(rest: string[]): Promise<number> {
         `clicked ${clicked.key} ${JSON.stringify(clicked.text)} at [${clicked.bounds.join(",")}]${clicked.byCoord ? " (coordinate)" : ""}`,
       );
     }
-    const args = [deviceFlag];
-    let preset: PresetTarget | undefined;
-    if (nodeKey !== undefined) args.push("--key", nodeKey);
-    else if (sid !== undefined) args.push("--sid", sid);
+    let targetKey: string | undefined;
+    let targetSid: string | undefined;
+    let expect: ActArgs["expect"];
+    if (nodeKey !== undefined) targetKey = nodeKey;
+    else if (sid !== undefined) targetSid = sid;
     else if (hasSelectorTarget(parsed.flags)) {
-      const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, action === "long" ? "long" : "click", first);
-      preset = presetOf(node);
-      args.push(...selectorTokens(parsed.flags));
+      const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), timeoutMs, action === "long" ? "long" : "click", first);
+      targetKey = node.key;
+      expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
     } else throw new UsageError("act needs a target: --node, --sid, a selector, or --at");
-    if (gone !== undefined) args.push(`--verify-gone=${gone}`);
-    if (appear !== undefined) args.push("--verify-text", appear);
-    if (verifyPkg !== undefined) args.push("--verify-pkg", verifyPkg);
-    const idem = flagValue(parsed.flags, "idem");
-    if (idem !== undefined) args.push("--idem", idem);
-    args.push("--timeout", String(timeoutMs), ...jsonArg);
-    return cmdDeviceAct(args, preset);
+    return executeDeviceAct({
+      action: deviceAct,
+      key: targetKey,
+      sid: targetSid,
+      expect,
+      checked: action === "check" ? true : action === "uncheck" ? false : undefined,
+      idempotencyKey: flagValue(parsed.flags, "idem"),
+      gone,
+      appear,
+      pkg: verifyPkg,
+      timeoutMs,
+      json,
+    });
   }
 
   if (action === "scroll") {
@@ -1252,20 +1131,28 @@ async function cmdAct(rest: string[]): Promise<number> {
     if (directionRaw === undefined) throw new UsageError("scroll needs --direction up|down|left|right");
     const direction = SCROLL_BY_DIRECTION[directionRaw];
     if (!direction) throw new UsageError("--direction expects up, down, left, or right");
-    const args = ["--scroll", direction];
-    let preset: PresetTarget | undefined;
-    if (nodeKey !== undefined) args.push("--key", nodeKey);
-    else if (sid !== undefined) args.push("--sid", sid);
+    let targetKey: string | undefined;
+    let targetSid: string | undefined;
+    let expect: ActArgs["expect"];
+    if (nodeKey !== undefined) targetKey = nodeKey;
+    else if (sid !== undefined) targetSid = sid;
     else if (hasSelectorTarget(parsed.flags)) {
-      const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), retryTimeoutMs, "scroll", first);
-      preset = presetOf(node);
-      args.push(...selectorTokens(parsed.flags));
+      const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), timeoutMs, "scroll", first);
+      targetKey = node.key;
+      expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
     } else throw new UsageError("act needs a target: --node, --sid, or a selector");
-    if (gone !== undefined) args.push(`--verify-gone=${gone}`);
-    if (appear !== undefined) args.push("--verify-text", appear);
-    if (verifyPkg !== undefined) args.push("--verify-pkg", verifyPkg);
-    args.push("--timeout", String(timeoutMs), ...jsonArg);
-    return cmdDeviceAct(args, preset);
+    return executeDeviceAct({
+      action: "scroll",
+      direction,
+      key: targetKey,
+      sid: targetSid,
+      expect,
+      gone,
+      appear,
+      pkg: verifyPkg,
+      timeoutMs,
+      json,
+    });
   }
 
   if (action === "type") {
@@ -1277,7 +1164,7 @@ async function cmdAct(rest: string[]): Promise<number> {
     }
     if (selector !== undefined) {
       // Preflight only: typeText re-resolves and re-checks editability itself.
-      await resolveSelectorNode(client, selector, retryTimeoutMs, "type", first);
+      await resolveSelectorNode(client, selector, timeoutMs, "type", first);
     }
     let key = nodeKey;
     if (key === undefined && sid !== undefined) {
@@ -1290,7 +1177,7 @@ async function cmdAct(rest: string[]): Promise<number> {
       ...(selector === undefined ? {} : { selector }),
       text: value,
       clear: hasFlag(parsed.flags, "clear"),
-      timeoutMs: retryTimeoutMs,
+      timeoutMs: timeoutMs,
     });
     const human = result.target === "focused" || result.key === null ? "typed into focused input" : `typed into ${result.key}`;
     return emitAction(
@@ -1404,7 +1291,7 @@ async function cmdAct(rest: string[]): Promise<number> {
     const selector = selectorFromFlags(parsed.flags);
     if (selector.length === 0 && appear !== undefined) selector.push({ text: appear });
     if (selector.length === 0) throw new UsageError("wait needs a target selector or --gone");
-    const result = await waitForSelector(client, selector, { timeoutMs: retryTimeoutMs, intervalMs: 250 });
+    const result = await waitForSelector(client, selector, { timeoutMs: timeoutMs, intervalMs: 250 });
     if (!result.found) {
       if (json) out(JSON.stringify({ found: false, ms: result.ms }) + "\n");
       else log(`timeout: no match after ${result.ms}ms`);
