@@ -21,7 +21,7 @@ Use `ax inspect --full --interactive --json` for a pruned action map, `ax inspec
 for `unchanged:true` or a sid delta, and `ax act --json --steps '<steps>'` to run ordered
 `act`/`idle`/`swipe`/`key`/`tree` steps (or `click`/`longClick`/`setText`/`scroll`/`check`/
 `uncheck`/`focus`/`imeEnter`/`paste`/`copy`/`cut` aliases) in one round trip. `ax inspect`
-reports the foreground pkg/activity, `ax clipboard [get|set <text>]` moves clipboard text,
+reports the foreground pkg/activity, `ax clipboard [get|set <text>]` moves clipboard text (`get` is best effort on Android 10+; it can return an empty clip),
 `ax act gesture --path "x,y;x,y;..."` draws one stroke, and `ax flow record [-o flow.json]` turns
 live clicks and typing into a runnable flow.
 

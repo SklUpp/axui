@@ -176,7 +176,7 @@ keys/text used below.
 | 8 | `ax act key --name back` / `ax act key --name home` | navigation works |
 | 9 | `ax open com.android.settings` | settings window becomes active, `ax inspect --full --json` pkg matches |
 | 10 | `ax screenshot -o /sdcard/Download/shot.png` | PNG file, correct screen (API 30+ only) |
-| 11 | `ax watch --json --count 3` (interact/rotate meanwhile) | JSONL `ui`/`app`/`configuration` events |
+| 11 | `ax watch --json --count 3` (interact/rotate meanwhile) | JSONL `ui`/`app`/`click`/`longClick`/`text`/`configuration` events |
 | 12 | `ax apps` | launchable packages with labels |
 | 13 | `ax script script.js` | script's `await text(...).click()` acts on the device |
 | 14 | `ax flow run flow.json --json` | one JSON line per step, all `ok:true` |

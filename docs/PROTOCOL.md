@@ -346,9 +346,10 @@ Protocol v3 additionally uses the `device_error` detail `unsupported_action` (AP
   "Input: not locked".
 
 `ax lock` exits 0 with one JSON document (`--json`) or a stderr note; a device refusal is
-exit 1 and an unreachable bridge exit 3. `ax auto --lock` and `ax flow run --lock` lock before
-the first action and unlock in a `finally`, including errors and SIGINT/SIGTERM (exit
-130/143 after unlocking); `--dry-run` never locks.
+exit 1 and an unreachable bridge exit 3. `ax auto` and `ax flow run` lock by default before the first action and unlock in a
+`finally`, including errors and SIGINT/SIGTERM (exit 130/143 after unlocking); `--no-lock`
+skips the overlay, and `--dry-run` never locks. An explicit `--lock` fails when the overlay
+is unavailable, while the default lock falls back with a warning.
 
 ### 4.4 `hud` and `abort` (v3.3, axbridge 0.3.0+)
 
@@ -387,10 +388,10 @@ ax status [--json]                       /health summary
 ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
 ax act <action> [target flags] [--json]  one verified action; actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
 ax act --steps <json|@file|-> [--json]   ordered device-side steps in one round trip
-ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
           [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
           [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
-ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
+ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
 ax script <file.js> [args...]
@@ -479,8 +480,8 @@ without one, only the primary selector is attempted. Limits are `--max-actions` 
 unless the goal says so, and never presses back/home. It will change device settings when the goal
 explicitly asks.
 
-`--dry-run` prints the planned flow without acting; `--lock` locks
-input before the first action and unlocks in a `finally`, including errors and SIGINT/SIGTERM.
+`--dry-run` prints the planned flow without acting; runs lock
+input before the first action by default and unlock in a `finally`, including errors and SIGINT/SIGTERM.
 `--hud` shows the persistent status bar; plain runs do not show the HUD and
 `--no-hud` disables it. `auto`/`flow run` lock input by default; `--no-lock` opts out. With `--app` the app is launched first; when the HUD is enabled it appears after
 the launch, and its text follows each step (`step i/n: action target`). Before every step and every ~300 ms

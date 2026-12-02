@@ -11,7 +11,7 @@ ax flow run login.json --app com.example.app --hud   # launch first, HUD on
 
 `--app <pkg|label>` launches the app (or resolves a label) before the first step, so the
 flow can start from a cold screen without a `launch` step. Plain `--app` does not show an overlay; runs lock input by default (`--no-lock` opts out). `--hud` shows the floating
-`ax: <status>` bar with **Abort**; it defaults on with `--app` or `--lock` and is disabled
+`ax: <status>` bar with **Abort**; it is opt-in with `--hud` and is disabled
 by `--no-hud`. The bar is removed after every run, including failures and SIGINT/SIGTERM.
 
 This page documents the step set and flow-level fields; the TypeScript shape is
