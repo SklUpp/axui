@@ -72,8 +72,10 @@ and typing work without them — but `launch` reliability depends on both.
 ongoing notification to "Input locked — automation running" with an **Unlock** action.
 The overlay prefers the accessibility-overlay window type (no extra permission) and falls
 back to the `SYSTEM_ALERT_WINDOW` application overlay; if neither is accepted the op fails
-with `unsupported`. `ax auto --lock` and `ax flow run --lock` wrap a run the same way and
-unlock in a `finally` (including errors and SIGINT/SIGTERM).
+with `unsupported`. `ax auto` and `ax flow run` lock input by default and unlock in a `finally`
+(including errors and SIGINT/SIGTERM); `--no-lock` runs without the overlay. If the
+overlay is unavailable, the default lock is skipped with a warning, while an explicit
+`--lock` fails the run.
 
 - **Immediate.** `lock` is answered off the device-op queue, like `disable`: the response
   is written only after the window manager has accepted the overlay, so `locked:true` in
@@ -109,8 +111,7 @@ unlock in a `finally` (including errors and SIGINT/SIGTERM).
 `ax auto --app` and `ax flow run --app` show a small floating bar at the top of the
 screen: `ax: <status>` plus an **Abort** button. It appears after the app launch, follows
 each step (`step i/n: action target`), and is removed when the run ends, fails, is
-aborted, or the service stops. `--hud` enables it for a run; plain `--app` runs do not show an overlay.
-`--no-hud` turns it off. `--lock` implies the HUD.
+aborted, or the service stops. `--hud` enables it for a run; plain runs do not show the HUD. `--no-hud` turns it off.
 
 The HUD is separate from the input lock: it occupies only its own wrapped bounds, so taps
 outside it reach the app normally, and it can coexist with the full-screen lock. It is

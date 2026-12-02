@@ -478,8 +478,8 @@ explicitly asks.
 
 `--dry-run` prints the planned flow without acting; `--lock` locks
 input before the first action and unlocks in a `finally`, including errors and SIGINT/SIGTERM.
-`--hud` shows the persistent status bar; `--lock` implies it. Plain `--app` does not show
-the HUD; `--no-hud` disables it. With `--app` the app is launched first; when the HUD is enabled it appears after
+`--hud` shows the persistent status bar; plain runs do not show the HUD and
+`--no-hud` disables it. `auto`/`flow run` lock input by default; `--no-lock` opts out. With `--app` the app is launched first; when the HUD is enabled it appears after
 the launch, and its text follows each step (`step i/n: action target`). Before every step and every ~300 ms
 while waiting, the client polls `abort`; local wait loops (selector waits, sleep, retries) stop within one poll, while a bridge call already in flight (launch, `act` verification) finishes before the abort is observed. An abort stops the run, prints `aborted by user`
 to stderr, exits `1` with `code:"aborted"`, and still removes the HUD, clears the abort

@@ -101,8 +101,8 @@ with `--no-back`). Exit 0 means every segment verified; 1 unverified/not found/a
 exhausted/scope_not_found; 2 usage/unsupported; 3 bridge unreachable; 4 timeout. The audit flow is written
 under the OS temp dir and removed unless `--keep`.
 
-When a run needs a human escape hatch, use the HUD: `ax auto --hud` / `ax flow run --hud` (`--lock` implies it)
-(default with `--lock` too) shows a small `ax: <status>` bar with **Abort**. It occupies only
+When a run needs a human escape hatch, use the HUD: `ax auto --hud` / `ax flow run --hud`
+shows a small `ax: <status>` bar with **Abort**. It occupies only
 its own bounds and never blocks the app. Abort stops the loop, prints `aborted by user`, exits
 1 with `code:"aborted"`, removes the HUD, clears the flag, and unlocks input if the run held
 the lock. The client polls the abort flag before every step and about every 300 ms while the
@@ -197,8 +197,8 @@ Call `ax_inspect` once (optionally with a `query`), then `ax_auto` with a schema
 - Stop automation with `ax disable` (or the `ax_service {op:"disable"}` MCP tool), the **Stop** action on the
   `axbridge` notification, or Accessibility settings. `ax disable` exits 0 once the bridge
   stops answering, including when it was already off.
-- Block user input only when the user explicitly asks for it (`ax lock on`, or
-  `ax auto --lock` / `ax flow run --lock` for one run). Always unlock afterwards: the CLI
+- `auto`/`flow run` lock input by default (`--no-lock` opts out); `ax lock on` locks
+  outside a run only when the user asks for it. Always unlock afterwards: the CLI
   wrappers do it in a `finally`, MCP callers must use `ax_service {op:"unlock"}`. The overlay
   auto-expires, and its Unlock button, the notification Unlock action, and hardware
   Back/Home all remain available. Node actions and node `scroll` keep working; `swipe`,

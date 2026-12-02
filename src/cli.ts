@@ -87,11 +87,11 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
                                            --depth/--interactive/--since require --full
   ax act <action> [target flags] [--json]  one verified action
   ax act --steps '<json|@file|->' [--json] ordered device-side steps in one round trip
-  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+  ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
             [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
-  ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
+  ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
   ax script <file.js> [args...]
@@ -312,14 +312,14 @@ function describeLock(state: LockState): string {
 }
 
 /** stderr note used by `do/flow --lock`; also reports an unlock failure. */
-function lockNotes(): {
+function lockNotes(quiet = false): {
   onLocked: (state: LockState) => void;
   onUnlocked: () => void;
   onUnlockError: (err: unknown) => void;
 } {
   return {
-    onLocked: (state) => log(`lock: ${describeLock(state)}`),
-    onUnlocked: () => log("lock: input unlocked"),
+    onLocked: (state) => { if (!quiet) log(`lock: ${describeLock(state)}`); },
+    onUnlocked: () => { if (!quiet) log("lock: input unlocked"); },
     onUnlockError: (err) => log(`lock: unlock failed: ${err instanceof Error ? err.message : String(err)}`),
   };
 }
@@ -1054,6 +1054,7 @@ function selectorFromFlags(flags: RawFlag[]): Selector {
   const selector: Selector = [];
   for (const name of ["text", "desc", "id", "cls"] as const) {
     const value = flagValue(flags, name);
+    if (value === "") throw new UsageError(`--${name} needs a value`);
     if (value !== undefined) selector.push({ [name]: value });
   }
   return selector;
@@ -1603,7 +1604,7 @@ async function cmdScript(rest: string[]): Promise<number> {
 
 async function cmdFlow(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within"]);
   const sub = parsed.positionals[0];
   const selected = (allowed: readonly string[]): string[] => {
     const tokens: string[] = [];
@@ -1622,12 +1623,12 @@ async function cmdFlow(rest: string[]): Promise<number> {
     }
   };
   if (sub === "run") {
-    accept(["json", "var", "lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
+    accept(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
     if (parsed.positionals.length < 2) throw new UsageError("flow run needs a flow file");
     if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument ${parsed.positionals[2]}`);
     const file = parsed.positionals[1];
     if (file === undefined) throw new UsageError("flow run needs a flow file");
-    return cmdFlowRun([file, ...selected(["json", "var", "lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"])]);
+    return cmdFlowRun([file, ...selected(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"])]);
   }
   if (sub === "record") {
     accept(["json", "o", "output", "duration"]);
@@ -1645,7 +1646,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
 
 async function cmdFlowRun(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
   const file = positionals[0];
   if (!file) throw new UsageError("flow needs a flow file");
@@ -1670,9 +1671,10 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   if (withinRaw === "") throw new UsageError("--within needs a selector");
   const app = flagValue(parsed.flags, "app");
   if (app === "") throw new UsageError("--app needs a package or label");
-  const lock = hasFlag(parsed.flags, "lock");
-  // The HUD is opt-in: a short --app run must not flash an overlay.
-  const hud = !hasFlag(parsed.flags, "no-hud") && (hasFlag(parsed.flags, "hud") || lock);
+  const explicitLock = hasFlag(parsed.flags, "lock");
+  // Input lock is on by default; --no-lock opts out for runs that need the screen.
+  const lock = !hasFlag(parsed.flags, "no-lock");
+  const hud = !hasFlag(parsed.flags, "no-hud") && hasFlag(parsed.flags, "hud");
   const opts: FlowOptions = {
     json: hasFlag(parsed.flags, "json"),
     vars,
@@ -1686,7 +1688,16 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   };
   const run = (): Promise<number> => mod.runFlow(client, file, opts);
   const code = lock
-    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
+    ? await withLock(
+        client,
+        {
+          ...lockNotes(!explicitLock),
+          signals: !hud,
+          fallbackUnlocked: !explicitLock,
+          onLockSkipped: (err) => log(`lock unavailable (${String(err)}); continuing unlocked`),
+        },
+        run,
+      )
     : await run();
   return Number.isInteger(code) ? code : 0;
 }
@@ -1756,6 +1767,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     "max-recover",
     "max-back",
     "lock",
+    "no-lock",
     "hud",
     "no-hud",
     "shot-on-fail",
@@ -1793,11 +1805,13 @@ async function cmdAuto(rest: string[]): Promise<number> {
   if (journal === "") throw new UsageError("--journal needs a path");
   const sid = flagValue(parsed.flags, "sid");
   const nodeKey = flagValue(parsed.flags, "node");
-  const lock = hasFlag(parsed.flags, "lock");
+  const explicitLock = hasFlag(parsed.flags, "lock");
   const dryRun = hasFlag(parsed.flags, "dry-run");
-  if (lock && dryRun) log("lock: skipped during --dry-run");
-  // The HUD is opt-in: a short --app run must not flash an overlay.
-  const hud = !dryRun && !hasFlag(parsed.flags, "no-hud") && (hasFlag(parsed.flags, "hud") || lock);
+  // Input lock is on by default; --no-lock opts out for runs that need the screen.
+  const lock = !hasFlag(parsed.flags, "no-lock") && !dryRun;
+  if (dryRun && hasFlag(parsed.flags, "lock")) log("lock: skipped during --dry-run");
+  // The HUD is opt-in: a short run must not flash a second overlay.
+  const hud = !dryRun && !hasFlag(parsed.flags, "no-hud") && hasFlag(parsed.flags, "hud");
   const client = clientFromEnv();
   const run = (): Promise<DoResult> => runDo(client, {
     goal,
@@ -1823,7 +1837,16 @@ async function cmdAuto(rest: string[]): Promise<number> {
     ...(nodeKey === undefined ? {} : { node: nodeKey }),
   });
   const result = lock && !dryRun
-    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
+    ? await withLock(
+        client,
+        {
+          ...lockNotes(!explicitLock),
+          signals: !hud,
+          fallbackUnlocked: !explicitLock,
+          onLockSkipped: (err) => log(`lock unavailable (${String(err)}); continuing unlocked`),
+        },
+        run,
+      )
     : await run();
   if (result.code === "aborted" && hasFlag(parsed.flags, "json")) log("aborted by user");
   let shotPath: string | undefined;

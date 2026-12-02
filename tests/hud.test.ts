@@ -90,6 +90,36 @@ describe("ax HUD", () => {
     expect(fake.state.aborted).toBe(false);
   });
 
+  test("auto locks input by default and releases it", async () => {
+    const fake = await bridge();
+    const result = await runCli(["auto", "open com.example.app", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.lockSets).toBeGreaterThan(0);
+    expect(fake.state.lock).toBeNull();
+  });
+
+  test("--no-lock skips the input lock", async () => {
+    const fake = await bridge();
+    const result = await runCli(["auto", "open com.example.app", "--no-lock", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(fake.state.lockSets).toBe(0);
+  });
+
+  test("default lock falls back unlocked when the overlay is unavailable", async () => {
+    const fake = await bridge();
+    fake.state.lockFails = true;
+    const result = await runCli(["auto", "open com.example.app", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain("lock unavailable");
+  });
+
+  test("explicit --lock fails when the overlay is unavailable", async () => {
+    const fake = await bridge();
+    fake.state.lockFails = true;
+    const result = await runCli(["auto", "open com.example.app", "--lock", "--json"], envFor(fake));
+    expect(result.code).toBe(1);
+  });
+
   test("--no-hud never shows the HUD", async () => {
     const fake = await bridge();
     const result = await runCli(
@@ -105,7 +135,7 @@ describe("ax HUD", () => {
     const fake = await bridge();
     fake.state.abortAfterMs = 150;
     const result = await runCli(
-      ["auto", "open com.example.app; click Login", "--app", "com.example.app", "--lock", "--json"],
+      ["auto", "open com.example.app; click Login", "--app", "com.example.app", "--lock", "--hud", "--json"],
       envFor(fake),
     );
     expect(result.code).toBe(1);
@@ -157,7 +187,7 @@ describe("ax HUD", () => {
     const file = join(String(env.AX_CONFIG_DIR), "signal-flow.json");
     writeFileSync(file, JSON.stringify({ steps: [{ sleep: 10000 }] }));
     const proc = Bun.spawn(
-      [process.execPath, CLI, "flow", "run", file, "--app", "com.example.app", "--lock", "--json"],
+      [process.execPath, CLI, "flow", "run", file, "--app", "com.example.app", "--lock", "--hud", "--json"],
       { env, stdout: "pipe", stderr: "pipe" },
     );
     const [stdout, stderr, code] = await Promise.all([
@@ -284,7 +314,7 @@ describe("ax HUD", () => {
     const env = envFor(fake);
     const file = flowFile(env, "double-signal.json", [{ sleep: 10000 }]);
     const proc = Bun.spawn(
-      [process.execPath, CLI, "flow", "run", file, "--app", "com.example.app", "--lock", "--json"],
+      [process.execPath, CLI, "flow", "run", file, "--app", "com.example.app", "--lock", "--hud", "--json"],
       { env, stdout: "pipe", stderr: "pipe" },
     );
     const exited = (async (): Promise<number> => {

@@ -161,6 +161,14 @@ describe("ax CLI", () => {
     expect(matches.some((match) => match.text === "Welcome, bob")).toBe(true);
   });
 
+  test("act rejects an empty selector value without acting", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const result = await runCli(["act", "click", "--text", "", "--json"], env);
+    expect(result.code).toBe(2);
+    expect(fake.state.lastAction).toBeNull();
+  });
+
   test("type --key targets an editable node directly", async () => {
     const fake = await bridge();
     const env = envFor(fake);

@@ -56,6 +56,7 @@ export interface FakeState {
   featureOn: boolean;
   off: boolean;
   lock: { message: string; expiresAt: number; overlay: "accessibility" | "application" } | null;
+  lockSets: number;
   lockFails: boolean;
   hud: { text: string; expiresAt: number } | null;
   hudFails: boolean;
@@ -102,6 +103,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     featureOn: false,
     off: false,
     lock: null,
+    lockSets: 0,
     lockFails: false,
     hud: null,
     hudFails: false,
@@ -796,6 +798,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
           return { ok: false, code: "unsupported", error: "no overlay type available" };
         }
         const timeoutMs = Math.min(Math.max(numOf(args, "timeoutMs") ?? 300000, 1), 600000);
+        state.lockSets += 1;
         state.lock = {
           message: textOf(args, "message") ?? "",
           expiresAt: Date.now() + timeoutMs,
