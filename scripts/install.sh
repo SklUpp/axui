@@ -144,7 +144,8 @@ path_ok=0
 case ":$PATH:" in
   *":$bun_bin_dir:"*) path_ok=1 ;;
 esac
-export PATH="$bun_bin_dir:$PATH"
+# Append: a stale bun binary in the global bin dir must not shadow a working system Bun.
+export PATH="$PATH:$bun_bin_dir"
 if [ -x "$bun_bin_dir/ax" ]; then
   say "replacing existing axui install in $bun_bin_dir"
 fi
