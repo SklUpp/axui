@@ -90,14 +90,15 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax act --steps '<json|@file|->' [--json] ordered device-side steps in one round trip
   ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
-            [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
+            [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
-  ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
+  ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
   ax script <file.js> [args...]
   ax screenshot [-o file.png] [--scale 0<s<=1] [--crop x,y,w,h] [--json]
-  ax open <pkg|label> [--timeout 10000] [--json]  start app and wait until its window is active
+  ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000] [--json]
+                                           start app/URI and wait until its window is active
   ax apps [--json]                         launchable packages
   ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
   ax disable [--json]                      stop the bridge and disable the accessibility service
@@ -108,14 +109,14 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax mcp                                   MCP stdio server (JSON-RPC, one object per line)
   ax help                                  this text
 
-Act targets: --node <tree key> | --sid <sid> | --text S | --desc S | --id S | --cls S | --at x,y
+Act targets: --node <tree key> | --sid <sid> | --gid G | --text S | --desc S | --id S | --cls S | --at x,y
 Act actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
   type: --value S [--clear]; key: --name K
   scroll: --direction up|down|left|right
   swipe: --direction up|down|left|right | --from x,y --to x,y
   gesture: --path "x,y;x,y;..." [--ms N]
-  wait: target selector (waits until it appears)
-Act verify: --gone <key> --appear S --verify-pkg P [--timeout 5000]; failure exits 5
+  wait: target selector or --gid (waits until it appears)
+Act verify: --gone <key> --gone-gid G --appear S --verify-pkg P [--timeout 5000]; failure exits 5
 Key names: back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown
 Exit codes: 0 ok, 1 device/op error, 2 usage, 3 bridge unreachable/service off, 4 timeout, 5 assertion failed`;
 
