@@ -597,13 +597,16 @@ async function cmdBatch(rest: string[]): Promise<number> {
       throw new UsageError(`step ${index + 1} must be an object`);
     }
     const rec = raw as Record<string, unknown>;
-    if (typeof rec.op !== "string" || rec.op === "") {
-      throw new UsageError(`step ${index + 1} needs an op`);
+    // `action` is the do/flow spelling; accept it here too.
+    const op = typeof rec.op === "string" ? rec.op : rec.action;
+    if (typeof op !== "string" || op === "") {
+      throw new UsageError(`step ${index + 1} needs an op (or action)`);
     }
-    if (rec.args !== undefined && (!rec.args || typeof rec.args !== "object" || Array.isArray(rec.args))) {
+    const args = rec.args ?? rec.params;
+    if (args !== undefined && (!args || typeof args !== "object" || Array.isArray(args))) {
       throw new UsageError(`step ${index + 1} args must be an object`);
     }
-    return { op: rec.op as BatchStep["op"], args: rec.args as Record<string, unknown> | undefined };
+    return { op: op as BatchStep["op"], args: args as Record<string, unknown> | undefined };
   });
 
   const result = await batch(clientFromEnv(), { steps, continueOnError, timeoutMs });
@@ -1168,7 +1171,10 @@ async function cmdAct(rest: string[]): Promise<number> {
   const action = parsed.positionals[0];
   if (action === undefined) throw new UsageError("act needs an action");
   const first = hasFlag(parsed.flags, "first");
-  if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
+  // `key` takes its name positionally (`ax act key back`); everything else takes no extra argument.
+  if (parsed.positionals.length > 2 || (parsed.positionals.length === 2 && action !== "key")) {
+    throw new UsageError(`unexpected argument ${parsed.positionals[2] ?? parsed.positionals[1]}`);
+  }
 
   const nodeKey = flagValue(parsed.flags, "node");
   const sid = flagValue(parsed.flags, "sid");
@@ -1288,7 +1294,20 @@ async function cmdAct(rest: string[]): Promise<number> {
       const node = await resolveSelectorNode(client, selectorFromFlags(parsed.flags), timeoutMs, "scroll", first);
       targetKey = node.key;
       expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
-    } else throw new UsageError("act needs a target: --node, --sid, --gid, or a selector");
+    } else {
+      // No explicit target: scroll the first visible scrollable node.
+      let node: UiNode;
+      try {
+        node = await resolveSelectorNode(client, [{ scrollable: true }], timeoutMs, "scroll", true);
+      } catch (err) {
+        if (err instanceof OpError && err.code === "not_found") {
+          throw new OpError("not_found", "no visible scrollable node; pass --node, --sid, --gid, or a selector");
+        }
+        throw err;
+      }
+      targetKey = node.key;
+      expect = { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
+    }
     return executeDeviceAct({
       action: "scroll",
       direction,
@@ -1389,8 +1408,8 @@ async function cmdAct(rest: string[]): Promise<number> {
   }
 
   if (action === "key") {
-    const name = flagValue(parsed.flags, "name");
-    if (name === undefined) throw new UsageError("key needs --name K");
+    const name = flagValue(parsed.flags, "name") ?? parsed.positionals[1];
+    if (name === undefined) throw new UsageError("key needs --name K or a positional key");
     const keyName = KEY_NAMES[name];
     if (!keyName) throw new UsageError(`unknown key ${JSON.stringify(name)}`);
     const result = await pressKey(client, keyName);
@@ -1702,7 +1721,8 @@ function moduleError(label: string, err: unknown): OpError {
 
 async function cmdScript(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, []);
+  // Scripts own stdout; `--json` is accepted for CLI symmetry and changes nothing.
+  assertFlags(parsed.flags, ["json"]);
   const file = parsed.positionals[0];
   if (!file) throw new UsageError("script needs a script file");
   const args = parsed.positionals.slice(1);

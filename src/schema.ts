@@ -198,6 +198,7 @@ export const SCHEMA: SchemaDoc = {
       summary: "Perform one action on a target, or run an ordered step batch.",
       usage:
         'ax act <action> [--node K | --sid S | --gid G | --text/--desc/--id/--cls S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--gone-gid G] [--appear S] [--verify-pkg P] [--first] [--timeout 5000] [--json]\n' +
+        "ax act key <name> [--json]\n" +
         "ax act --steps '<json|@file|->' [--json]",
       mutates: true,
       flags: [
@@ -305,9 +306,9 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "script",
       summary: "Run a JavaScript automation script.",
-      usage: "ax script <file.js> [args...]",
+      usage: "ax script <file.js> [args...] [--json]",
       mutates: true,
-      flags: [],
+      flags: [JSON_FLAG],
       output: "both",
     },
     {

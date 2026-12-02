@@ -213,7 +213,7 @@ keys/text used below.
 | 5 | `ax act long --text "…"` | long-press opens the context menu |
 | 6 | `ax act type --desc selftest-input --value hello` | the app's "Test input" field shows `hello` (`ax inspect --full --json` + jq by desc) |
 | 7 | `ax act swipe --from 540,1800 --to 540,600 --ms 300` | list scrolls |
-| 8 | `ax act key --name back` / `ax act key --name home` | navigation works |
+| 8 | `ax act key back` / `ax act key home` | navigation works |
 | 9 | `ax open com.android.settings` | settings window becomes active, `ax inspect --full --json` pkg matches |
 | 10 | `ax screenshot -o /sdcard/Download/shot.png` | PNG file, correct screen (API 30+ only) |
 | 11 | `ax watch --json --count 3` (interact/rotate/toast meanwhile) | JSONL `ui`/`app`/`click`/`longClick`/`text`/`notification`/`configuration` events |
@@ -221,7 +221,7 @@ keys/text used below.
 | 13 | `ax script script.js` | script's `await text(...).click()` acts on the device |
 | 14 | `ax flow run flow.json --json` | one JSON line per step, all `ok:true` |
 | 15 | `ax lock on --timeout 30000` | full-screen overlay, `lock` status reports `locked:true`; `lock off` removes it |
-| 16 | `ax shell` → `tree`, `find`, `click <n>` | REPL drives the device |
+| 16 | `ax shell` → `tree`, `find`, `click <n>`, `status`, `apps` | REPL drives the device |
 
 A ready-made script/flow pair:
 

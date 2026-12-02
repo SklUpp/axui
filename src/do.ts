@@ -47,7 +47,7 @@ import {
 } from "./recover.ts";
 import type { Bounds, Condition, Flow, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
 
-export type DoAction = "open" | "click" | "long" | "type" | "wait" | "swipe";
+export type DoAction = "open" | "click" | "long" | "type" | "wait" | "swipe" | "sleep";
 export type SwipeDirection = "up" | "down" | "left" | "right";
 
 export interface DoSegment {
@@ -56,6 +56,8 @@ export interface DoSegment {
   target?: string;
   text?: string;
   direction?: SwipeDirection;
+  /** Milliseconds for a bare `wait <ms>` pause. */
+  ms?: number;
 }
 
 export interface DoOptions {
@@ -251,6 +253,11 @@ export function parseGoal(goal: string): DoSegment[] {
     if (click) return { action: "click", target: unquote(click[1] ?? "") };
     const long = /^long\s+(.+)$/i.exec(part);
     if (long) return { action: "long", target: unquote(long[1] ?? "") };
+    const pause = /^(?:wait|подожди)\s+(\d+)\s*(?:ms|мс)?$/i.exec(part);
+    if (pause) {
+      const ms = Number(pause[1]);
+      return { action: "sleep", ms: Math.min(ms, 600_000) };
+    }
     const wait = /^wait\s+(.+)$/i.exec(part);
     if (wait) return { action: "wait", target: unquote(wait[1] ?? "") };
     const swipeSeg = /^swipe\s+(up|down|left|right)$/i.exec(part);
@@ -854,6 +861,12 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             steps.push({ action: "open", target: pkg, ok: true, ms: Date.now() - started, verified: false, warnings: stepWarnings });
             break;
           }
+          case "sleep": {
+            const ms = segment.ms ?? 0;
+            flowSteps.push({ sleep: ms });
+            steps.push({ action: "sleep", target: `${ms}ms`, ok: true, ms: Date.now() - started, verified: true, warnings: stepWarnings });
+            break;
+          }
           case "swipe": {
             if (!segment.direction) throw new UsageError(`segment ${index + 1}: swipe needs a direction`);
             tree = tree ?? (await dumpTree(client));
@@ -993,6 +1006,15 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           flowSteps.push({ launch: { app: pkg } });
           steps.push({ action: "open", target: pkg, ok: verified, ms: Date.now() - started, verified, warnings: stepWarnings });
           if (!verified) throw new DoAbort(1, `open ${JSON.stringify(segment.app)} landed on ${tree.pkg}`);
+          break;
+        }
+        case "sleep": {
+          const ms = segment.ms ?? 0;
+          const remaining = Math.max(0, deadline - Date.now());
+          if (ms > remaining) throw new DoAbort(4, `timeout during ${ms}ms wait`, "timeout");
+          await sleep(ms);
+          flowSteps.push({ sleep: ms });
+          steps.push({ action: "sleep", target: `${ms}ms`, ok: true, ms: Date.now() - started, verified: true, warnings: stepWarnings });
           break;
         }
         case "click":

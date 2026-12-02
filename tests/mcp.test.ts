@@ -645,7 +645,9 @@ describe("ax mcp server", () => {
     const badFlowFile = join(mkdtempSync(join(tmpdir(), "axui-mcp-flow-")), "bad.json");
     writeFileSync(badFlowFile, "{ not json");
     const badFlow = await failureResult(40, "ax_flow", { file: badFlowFile });
-    expect(obj(badFlow.structuredContent).exitCode).toBe(2);
+    const badFlowBody = obj(badFlow.structuredContent);
+    expect(badFlowBody.exitCode).toBe(2);
+    expect(String(badFlowBody.error)).toContain("invalid JSON");
 
     // --- protocol errors ---------------------------------------------------
     const unknown = await request(41, "tools/call", { name: "nope", arguments: {} });

@@ -476,7 +476,7 @@ ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30
 ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout 300000] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
-ax script <file.js> [args...]
+ax script <file.js> [args...] [--json]
 ax screenshot [-o file.png] [--scale 1] [--crop x,y,w,h] [--json]
 ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000]  start app/URI and wait until its window is active
 ax apps [--json]                         launchable packages
@@ -487,7 +487,7 @@ ax clipboard [get | set <text>] [--json]
 
 On Android 10+ a background accessibility service may read an empty clip; `get`
 returns `""` and `set` still writes (best effort, no error).
-ax shell
+ax shell                                 REPL: tree find click type tap swipe key launch open app status apps inspect act exec watch
 ax schema
 ax mcp
 ax help
@@ -517,10 +517,13 @@ and 1 on a pre-v3 bridge that answers `unknown op` (the error says which APK ver
 `ax act` takes one action positional: `click`, `long`, `type`, `swipe`, `key`, `scroll`, `check`,
 `uncheck`, `imeEnter`, `paste`, `copy`, `cut`, `focus`, `wait`, or `gesture`. Targets: `--node K`
 (tree key), `--sid S`, `--gid G` (12-hex structural id), `--text S`/`--desc S`/`--id S`/`--cls S`, or `--at x,y` for clicks. Action
-values: `--value S` (type, with optional `--clear`), `--name K` (key), `--direction up|down|left|right`
+values: `--value S` (type, with optional `--clear`), `--name K` or a positional name (key), `--direction up|down|left|right`
 (scroll/swipe), `--from x,y --to x,y` (swipe), `--path "x,y;..."` (gesture), `--ms N` (swipe/gesture).
 A selector target with one match resolves to its `key` plus an `expect` guard; more than one match
 exits `1` with `code:"ambiguous"` and the candidate payload unless `--first` takes the first match.
+`scroll` without a target uses the first visible scrollable node. `ax act key back` and
+`ax act key --name back` are equivalent.
+`--steps` accepts `action`/`params` as aliases for `op`/`args`.
 `--gid` resolves against a fresh tree; repeated structural ids are ambiguous unless `--first`, and a
 stale `act` re-resolves the gid within `--timeout`.
 
@@ -633,6 +636,7 @@ click <word> | tap <word>       Russian: открой <word>, нажми <word>
 long <word>
 type <text> into <word>         Russian: введи <text> в <word>
 wait <word>                     wait up to 10 s (or the global --timeout)
+wait <ms>                       pause for that many milliseconds
 swipe up|down|left|right
 scroll up|down                  scroll down = finger up
 ```

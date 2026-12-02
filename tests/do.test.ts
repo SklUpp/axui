@@ -176,6 +176,13 @@ describe("ax auto", () => {
     expect(obj(JSON.parse(ok.stdout)).shotPath).toBeUndefined();
   });
 
+  test("wait <ms> is a pause, not a text target", async () => {
+    const fake = await bridge();
+    const result = await runCli(["auto", "wait 100", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(list(JSON.parse(result.stdout).steps).map((step) => obj(step).action)).toEqual(["sleep"]);
+  });
+
   test("wait polls for the timeout without scrolling", async () => {
     const fake = await bridge();
     const started = Date.now();

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { createInterface } from "node:readline/promises";
 import type { BridgeClient } from "./client.ts";
 import {
@@ -7,6 +8,7 @@ import {
   selectorBuilder,
   type NodeHandle,
 } from "./api.ts";
+import { appsFromValue } from "./ops.ts";
 import type { KeyName, TreeInfo, UiNode } from "./types.ts";
 
 const KEY_NAMES: readonly KeyName[] = [
@@ -31,7 +33,13 @@ const HELP = [
   "  swipe <x1> <y1> <x2> <y2> [ms]",
   "  key <name>              back|home|recents|notifications|quickSettings|powerDialog|splitScreen|volumeUp|volumeDown",
   "  launch <app>            start a package and wait for its window",
+  "  open <app>              alias for launch",
   "  app                     print current package and activity",
+  "  status                  bridge/device health",
+  "  apps                    list launchable packages",
+  "  inspect                 alias for tree",
+  "  act <args...>           run one ax act command",
+  "  exec <args...>          run any ax command (e.g. exec flow run f.json)",
   "  watch on|off            stream bridge events",
   "  help                    this text",
   "  quit                    leave the shell",
@@ -96,6 +104,12 @@ export async function startRepl(client: BridgeClient): Promise<void> {
     process.stdout.write("watch on\n");
   };
 
+  const runAx = (args: string[]): void => {
+    const res = spawnSync("ax", args, { stdio: "inherit" });
+    if (res.error) process.stderr.write(`exec: ${errorText(res.error)}\n`);
+    else if (res.status !== 0) process.stderr.write(`exec: exit ${res.status ?? "signal"}\n`);
+  };
+
   const stopWatch = (): void => {
     watching = false;
     watcher?.catch(() => {});
@@ -119,6 +133,7 @@ export async function startRepl(client: BridgeClient): Promise<void> {
 
       try {
         switch (cmd) {
+          case "inspect":
           case "tree": {
             lastTree = await dumpTree(client);
             matches = [];
@@ -228,6 +243,48 @@ export async function startRepl(client: BridgeClient): Promise<void> {
             const pkg = await api.currentPackage();
             const activity = await api.currentActivity();
             process.stdout.write(`${pkg} ${activity}\n`);
+            break;
+          }
+          case "open": {
+            if (!arg) {
+              process.stdout.write("usage: open <app>\n");
+              break;
+            }
+            await api.launch(arg);
+            lastTree = await dumpTree(client);
+            process.stdout.write(`opened ${lastTree.pkg} ${lastTree.activity}\n`);
+            break;
+          }
+          case "status": {
+            const health = await client.health();
+            process.stdout.write(
+              `${health.ok ? "ok" : "down"} bridge ${health.version} ` +
+                `sdk=${health.agent.sdk} pkg=${health.agent.pkg} ` +
+                `ready=${health.agent.ready}\n`,
+            );
+            break;
+          }
+          case "apps": {
+            const res = await client.call("apps");
+            const apps = appsFromValue(res.value);
+            for (const app of apps) process.stdout.write(`${app.pkg}\t${app.label}\n`);
+            break;
+          }
+          case "act": {
+            if (!arg) {
+              process.stdout.write("usage: act <args...>\n");
+              break;
+            }
+            runAx(["act", ...words]);
+            break;
+          }
+          case "exec":
+          case "ax": {
+            if (!arg) {
+              process.stdout.write("usage: exec <ax args...>\n");
+              break;
+            }
+            runAx(words);
             break;
           }
           case "watch": {

@@ -432,7 +432,17 @@ const CONTROL_SCHEMA = objectSchema(
   ["op"],
 );
 
-const FLOW_SCHEMA = objectSchema({ ok: BOOLEAN, exitCode: INTEGER }, ["ok", "exitCode"]);
+const FLOW_SCHEMA = objectSchema(
+  {
+    ok: BOOLEAN,
+    exitCode: INTEGER,
+    error: STRING,
+    warnings: { type: "array", items: STRING },
+    diagnostics: { type: "array", items: STRING },
+    observed: objectSchema({ pkg: STRING, hash: STRING, activity: STRING }, ["pkg", "hash"]),
+  },
+  ["ok", "exitCode"],
+);
 
 const TOOLS: ToolDef[] = [
   {
@@ -2018,6 +2028,14 @@ async function callTool(
       const allowPermissions = boolArg(args, "allowPermissions") === true;
       const timeoutMs = boundedArg(args, "timeoutMs", MAX_TIMEOUT_MS);
       if (timeoutMs === 0) throw new OpError("bad_request", "timeoutMs must be at least 1");
+      // runFlow reports step failures on stderr; capture them so MCP clients see why.
+      const diagnostics: string[] = [];
+      const stderrWrite = process.stderr.write;
+      process.stderr.write = ((chunk: unknown, ...rest: unknown[]): boolean => {
+        diagnostics.push(String(chunk).replace(/\n$/, ""));
+        if (diagnostics.length > 200) diagnostics.shift();
+        return (stderrWrite as (...args: unknown[]) => boolean).call(process.stderr, chunk, ...rest);
+      }) as typeof process.stderr.write;
       const runFlowLocked = () => runFlow(client, file, {
         json: false,
         vars,
@@ -2028,9 +2046,36 @@ async function callTool(
           process.stderr.write(parts.map((part) => String(part)).join(" ") + "\n");
         },
       });
-      const exitCode = lock ? await withLocked(client, runFlowLocked) : await runFlowLocked();
+      let exitCode: number;
+      try {
+        exitCode = lock ? await withLocked(client, runFlowLocked) : await runFlowLocked();
+      } finally {
+        process.stderr.write = stderrWrite;
+      }
+      const clean = diagnostics.map((line) => sanitizeDeviceText(line));
+      let observed: { pkg: string; hash: string; activity: string } | undefined;
+      if (exitCode !== 0) {
+        try {
+          const tree = await dumpTree(client);
+          observed = { pkg: sanitizeDeviceText(tree.pkg), hash: tree.hash, activity: sanitizeDeviceText(tree.activity) };
+        } catch {
+          // The bridge may be the reason the flow failed; diagnostics still explain it.
+        }
+      }
+      const warnings = clean.filter((line) => /warning:/i.test(line));
+      const error = exitCode === 0
+        ? undefined
+        : [...clean].reverse().find((line) => /fail|error|timeout|aborted|invalid|unsupported/i.test(line)) ??
+          clean.at(-1);
       return {
-        value: { ok: exitCode === 0, exitCode },
+        value: {
+          ok: exitCode === 0,
+          exitCode,
+          ...(error === undefined ? {} : { error }),
+          ...(warnings.length === 0 ? {} : { warnings }),
+          ...(observed === undefined ? {} : { observed }),
+          diagnostics: clean.slice(-20),
+        },
         isError: exitCode !== 0,
       };
     }

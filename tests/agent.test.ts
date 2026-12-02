@@ -398,18 +398,28 @@ describe("schema", () => {
     expect(Object.fromEntries(documented)).toEqual(exits);
   });
 
-  test("key accepts a positional name and rejects --name", async () => {
+  test("key accepts positional and --name forms", async () => {
     const fake = await bridge();
     const env = envFor(fake);
-    const ok = await runCli(["act", "key", "--name", "back", "--json"], env);
-    expect(ok.code).toBe(0);
-    expect(ok.stderr).toBe("");
-    expect(jsonDoc(ok.stdout)).toEqual({ ok: true, action: "key", name: "back" });
+    const flag = await runCli(["act", "key", "--name", "back", "--json"], env);
+    expect(flag.code).toBe(0);
+    expect(flag.stderr).toBe("");
+    expect(jsonDoc(flag.stdout)).toEqual({ ok: true, action: "key", name: "back" });
 
-    const bad = await runCli(["act", "key", "back"], env);
-    expect(bad.code).toBe(2);
-    expect(bad.stdout).toBe("");
-    expect(bad.stderr).toContain("unexpected argument back");
+    const positional = await runCli(["act", "key", "back", "--json"], env);
+    expect(positional.code).toBe(0);
+    expect(jsonDoc(positional.stdout)).toEqual({ ok: true, action: "key", name: "back" });
+
+    const extra = await runCli(["act", "key", "back", "home"], env);
+    expect(extra.code).toBe(2);
+    expect(extra.stderr).toContain("unexpected argument home");
+  });
+
+  test("scroll defaults to the first scrollable node without a target", async () => {
+    const fake = await bridge();
+    const result = await runCli(["act", "scroll", "--direction", "down", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(jsonDoc(result.stdout).action).toBe("scroll");
   });
 });
 
@@ -907,6 +917,14 @@ describe("batch", () => {
 
     const empty = await runCli(["act", "--json", "--steps", "[]"], env);
     expect(empty.code).toBe(2);
+  });
+
+  test("accepts action/params aliases for a step", async () => {
+    const fake = await bridge();
+    const input = JSON.stringify([{ action: "idle", params: { timeoutMs: 50 } }]);
+    const result = await runCli(["act", "--json", "--steps", input], envFor(fake));
+    expect(result.code).toBe(0);
+    expect(obj(list(jsonDoc(result.stdout).results)[0]).op).toBe("idle");
   });
 
   test("accepts steps from stdin with -", async () => {
