@@ -18,6 +18,12 @@ export interface EventPage {
   next: number;
 }
 
+/** A 503 answer means the bridge rejected the request before running it (connection
+ * pool saturation), so any /cmd op can be retried. Delays are 50 ms then 150 ms,
+ * plus up to 40 ms of jitter. */
+const BUSY_RETRY_DELAYS_MS = [50, 150];
+const BUSY_RETRY_JITTER_MS = 40;
+
 export interface StreamEventsOptions {
   signal?: AbortSignal;
   /** Called after a working stream drops, before the backoff retry. */
@@ -43,12 +49,19 @@ export class BridgeClient {
     opts: { signal?: AbortSignal } = {},
   ): Promise<CommandResult> {
     const started = Date.now();
-    const res = await this.request(
-      "/cmd",
-      { method: "POST", body: JSON.stringify({ op, args: args ?? {}, timeoutMs }) },
-      timeoutMs + 2000,
-      opts.signal,
-    );
+    const payload = JSON.stringify({ op, args: args ?? {}, timeoutMs });
+    let res: Response;
+    for (let attempt = 0; ; attempt++) {
+      res = await this.request(
+        "/cmd",
+        { method: "POST", body: payload },
+        timeoutMs + 2000,
+        opts.signal,
+      );
+      if (res.status !== 503 || attempt >= BUSY_RETRY_DELAYS_MS.length) break;
+      const delay = BUSY_RETRY_DELAYS_MS[attempt] + Math.random() * BUSY_RETRY_JITTER_MS;
+      await this.backoff(delay, opts.signal);
+    }
     const body = await this.readJson(res);
     if (res.status === 401) {
       throw new BridgeError("bridge rejected the token", "unauthorized", 401);
@@ -228,6 +241,22 @@ export class BridgeClient {
       });
       if (!slept) return;
     }
+  }
+
+  /** Waits between busy retries; aborts like `request` so no retry is issued. */
+  private async backoff(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw new BridgeError("cancelled", "cancelled", 0);
+    const { promise, resolve } = Promise.withResolvers<boolean>();
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (!(await promise)) throw new BridgeError("cancelled", "cancelled", 0);
   }
 
   private async request(
