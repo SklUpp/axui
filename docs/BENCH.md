@@ -31,7 +31,7 @@ planner would rely on.
 | `ambiguous-ok` | Opens the test app's **Ambiguity fixture** (two identical `OK` buttons), runs `ax auto "click OK"`, and requires exit 1 with `code:"ambiguous"`, at least two candidates with distinct tree keys and accessibility ids, and no recorded click. |
 | `compose-lazy-reveal` | Opens the test app's **Compose fixture**, proves `Compose target 27` is absent before scrolling, then scrolls the 220dp `LazyColumn` through its scrollable node until item 27 is composed. |
 | `webview-semantics` | Opens the test app's **WebView fixture** and requires `Web fixture page`, `Web submit`, the `Web note field` input, and the `Waiting` status in the accessibility tree; no OCR or screenshot fallback. |
-| `testapp-dialog` | Opens the test app's **Dialog fixture**, checks `inspect --windows` reports the base window plus the dialog window, dismisses with `Got it`, and proves the base screen survives after dismissal. |
+| `testapp-dialog` | Opens the test app's **Dialog fixture**, checks `inspect --windows` reports a focused test-app window smaller than the screen (the dialog is the only interactive window while it covers the base), dismisses with `Got it`, and proves the base screen survives after dismissal. |
 
 The bridge app's **Test fixtures** header and its `Show/Hide test fixtures` toggle
 are always visible at the bottom of the page; only the fixture controls start

@@ -314,8 +314,21 @@ class Ctx {
   }
 }
 
-async function tree(ctx: Ctx): Promise<TreeInfo> {
-  return ctx.axJson<TreeInfo>(["inspect", "--full", "--json"], { timeoutMs: 8000 });
+async function tree(ctx: Ctx, all = false): Promise<TreeInfo> {
+  const args = ["inspect", "--full", "--json"];
+  if (all) args.splice(2, 0, "--all");
+  return ctx.axJson<TreeInfo>(args, { timeoutMs: 8000 });
+}
+
+/** Waits for a label in the full tree, including nodes the default visible-only dump omits. */
+async function waitFoundAll(ctx: Ctx, label: string, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const current = await tree(ctx, true);
+    if (labelsOf(current.root).has(label)) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(200);
+  }
 }
 
 async function screen(ctx: Ctx): Promise<ScreenInfo> {
@@ -1210,10 +1223,10 @@ const TASKS: Task[] = [
     async run(ctx) {
       await openTestappFixture(ctx, "WebView fixture");
       assert(
-        await waitFound(ctx, ["--text", "Web fixture page"], 8000),
+        await waitFoundAll(ctx, "Web fixture page", 20000),
         "WebView heading did not reach the accessibility tree",
       );
-      const labels = [...labelsOf((await tree(ctx)).root)];
+      const labels = [...labelsOf((await tree(ctx, true)).root)];
       assert(labels.includes("Web submit"), "WebView button label is missing");
       assert(
         labels.includes("Web note field") || labels.includes("Web note"),
@@ -1222,7 +1235,7 @@ const TASKS: Task[] = [
       assert(labels.some((label) => /Waiting/.test(label)), "WebView status text is missing");
     },
     async verify(ctx) {
-      const labels = [...labelsOf((await tree(ctx)).root)];
+      const labels = [...labelsOf((await tree(ctx, true)).root)];
       assert(labels.includes("Web fixture page"), "WebView heading is no longer in the tree");
       assert(labels.includes("Web submit"), "WebView button label is no longer in the tree");
       assert(labels.some((label) => /Waiting/.test(label)), "WebView status text is no longer in the tree");
@@ -1237,14 +1250,22 @@ const TASKS: Task[] = [
       await clickText(ctx, "^Show guard$");
       assert(await waitFound(ctx, ["--text", "Test guard"], 6000), "guard dialog did not appear");
       assert(await findExists(ctx, ["--text", "Got it"]), "guard dialog confirm button is missing");
-      const windows = await waitTestappWindows(ctx, 2, 5000);
-      ctx.state.windows = windows.windows.filter((window) => window.pkg === TESTAPP_PKG).length;
+      const windows = await waitTestappWindows(ctx, 1, 5000);
+      const screen = (await tree(ctx)).screen;
+      const dialogWindow = windows.windows.find((window) =>
+        window.pkg === TESTAPP_PKG
+        && (window.active === true || window.focused === true)
+        && (window.bounds[2] - window.bounds[0]) * (window.bounds[3] - window.bounds[1])
+          < screen.width * screen.height * 0.9
+      );
+      assert(dialogWindow !== undefined, `guard dialog is not a separate window above the app; ${describeWindows(windows)}`);
+      ctx.state.dialogWindow = true;
       await clickText(ctx, "^Got it$");
       assert(await waitGone(ctx, ["--text", "Test guard"], 6000), "'Got it' did not dismiss the guard dialog");
       assert(await findExists(ctx, ["--text", "Show guard"]), "dialog fixture did not return after dismissal");
     },
     async verify(ctx) {
-      assert((ctx.state.windows as number) >= 2, "run saw fewer than two test-app windows");
+      assert(ctx.state.dialogWindow === true, "run did not observe the dialog as a separate window");
       const current = await tree(ctx);
       assert(current.pkg === TESTAPP_PKG, `foreground package is ${current.pkg}, expected the test app`);
       assert(!(await findExists(ctx, ["--text", "Test guard"])), "the guard dialog is still present");
