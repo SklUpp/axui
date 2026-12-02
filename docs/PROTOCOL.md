@@ -115,7 +115,7 @@ activity configuration changes:
 ```json
 {"pkg":"com.example.app","activity":"com.example.app/.Main","screen":{"width":1080,"height":2400},
  "rotation":0,"density":2.75,"ts":1700000000000,"hash":"a1b2c3d4e5f60718",
- "root":{"key":"0","idx":0,"depth":0,"sid":"a1b2c3d4e5f6","cls":"android.widget.FrameLayout","id":"","text":"","desc":"",
+ "root":{"key":"0","idx":0,"depth":0,"sid":"a1b2c3d4e5f6","gid":"0f1e2d3c4b5a","cls":"android.widget.FrameLayout","id":"","text":"","desc":"",
          "pkg":"com.example.app","bounds":[0,0,1080,2400],"clickable":false,"longClickable":false,
          "scrollable":false,"editable":false,"checkable":false,"checked":false,"selected":false,
          "enabled":true,"visible":true,"focused":false,"children":[]}}
@@ -124,6 +124,15 @@ activity configuration changes:
 - `key` = dot-joined `idx` path from the root ("0.2.1"). Re-resolved on the device before acting.
 - `sid` = first 12 hex chars of SHA-1 over `pkg|cls|id|text|desc|left|top|right|bottom`. Stable
   across dumps while those fields match, so an agent can act on the same node after the tree shifts.
+- `gid` = structural id: first 12 hex chars of SHA-1 over the path of level signatures.
+  Each level encodes `(cls,id,role)` as length-prefixed `len:value` components, and the
+  whole signature is length-prefixed before concatenation, so separator characters in
+  class/id cannot collide. A level is suffixed `[n]` only when several siblings share the
+  same signature. Bounds, text, desc, checked/selected and other state are excluded, so
+  `gid` is stable across scroll, keyboard, bounds and text changes and moves when an
+  ancestor path or a same-signature sibling order changes. Role uses the class name, with
+  an id-word fallback only for `android.view.view`; desc is never consulted. `sid`, `key`
+  and `hash` are unchanged by this field.
 - `screen` comes from `WindowManager.getCurrentWindowMetrics()` on API 30+ and `DisplayMetrics`
   before that (or when the window manager cannot answer). `density` is the display density scale.
 - `hash` (tree root) = first 16 hex chars of SHA-1 over the display key plus a canonical pre-order
@@ -150,6 +159,8 @@ activity configuration changes:
   payload entirely.
 - `activity` is the latest window/class hint (`pkg/.Class` when known, else `pkg`).
 - Traversal: active window first, then other windows of the same package if reachable.
+  `windowId` dumps exactly that window's root (from `getWindows()`); an absent or unknown id
+  falls back to the active root. Windows are never merged.
 - `depth` (default unlimited) truncates the dump.
 - A `/cmd` `tree` op reads the platform tree once: `hash` and the display view (depth/visibleOnly/
   interactiveOnly) come from the same full dump; only `includeActions:true`, or a dump truncated at
@@ -202,7 +213,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | op | args | value |
 |---|---|---|
 | `ping` | `{}` | `{ready, sdk, model, manufacturer, brand, version}` |
-| `tree` | `{depth?, visibleOnly?, includeActions?, interactiveOnly?, since?}` | `TreeInfo` (§2) or `{unchanged:true, hash}` |
+| `tree` | `{depth?, visibleOnly?, includeActions?, interactiveOnly?, since?, windowId?}` | `TreeInfo` (§2) or `{unchanged:true, hash}` |
 | `click` | `{key? | x?, y?, long?, expect?}` | `{clicked:{key,text,bounds,byCoord}, ms}` |
 | `setText` | `{key?, expect?, text, clear?}` | `{key, text}` |
 | `swipe` | `{x1,y1,x2,y2,ms?}` | `{ms}` |
@@ -276,11 +287,15 @@ across two samples separated by `max(quietMs, 80)` ms **and** for no accessibili
 {"key?":"0.3","sid?":"a1b2c3d4e5f6","expect?":{...},
  "action":"click|longClick|setText|scroll|check|imeEnter|paste|copy|cut|focus",
  "direction?":"forward|backward|left|right","checked?":true,
+ "windowId?":2,
  "verify?":{"goneKey?":"0.3","appearText?":"Welcome","pkg?":"com.example.app","timeoutMs?":3000},
  "idempotencyKey?":"op-1"}
 ```
 - Exactly one of `key`/`sid`. `key` uses the normal `expect` guard (`stale_key`); `sid` is looked up in the
   active root, first match in pre-order (`not_found` when absent). `expect` with `sid` → `bad_request`.
+- `windowId` resolves `key`/`sid` against that accessibility window's root instead of the active
+  root; an absent or unknown id falls back to the active root. `verify` and `observed` keep using
+  the active root.
 - `verify.timeoutMs` is capped at 55000 and `idle.timeoutMs` at 58000 so the result still fits the
   server's 60 s command cap; a long verify yields `verified:false`, not a `504`.
 - `click`/`longClick` follow the existing click semantics (action, coordinate fallback).

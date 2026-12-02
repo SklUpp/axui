@@ -191,13 +191,18 @@ final class Actions {
 
     JSONObject tree(int maxDepth, boolean visibleOnly, boolean interactiveOnly,
                     boolean includeActions) {
-        return tree(maxDepth, visibleOnly, interactiveOnly, includeActions, null);
+        return tree(maxDepth, visibleOnly, interactiveOnly, includeActions, null, null);
     }
 
     private JSONObject tree(int maxDepth, boolean visibleOnly, boolean interactiveOnly,
                             boolean includeActions, String knownHash) {
+        return tree(maxDepth, visibleOnly, interactiveOnly, includeActions, knownHash, null);
+    }
+
+    private JSONObject tree(int maxDepth, boolean visibleOnly, boolean interactiveOnly,
+                            boolean includeActions, String knownHash, Integer windowId) {
         return UiTree.dump(service, maxDepth, visibleOnly, interactiveOnly, includeActions,
-                service.lastPkg(), service.lastEventClass(), knownHash);
+                service.lastPkg(), service.lastEventClass(), knownHash, windowId);
     }
 
     private Result ping() {
@@ -284,9 +289,13 @@ final class Actions {
         boolean includeActions = Boolean.TRUE.equals(Json.optBool(a, "includeActions"));
         boolean interactiveOnly = Boolean.TRUE.equals(Json.optBool(a, "interactiveOnly"));
         String since = Json.optString(a, "since");
+        Integer windowId = Json.optInt(a, "windowId");
+        if (a.has("windowId") && windowId == null) {
+            return Result.fail("bad_request", "windowId must be an integer", 400);
+        }
 
         // The hash and sid labels always come from the full, unpruned tree.
-        JSONObject full = tree(-1, false, false, false);
+        JSONObject full = tree(-1, false, false, false, null, windowId);
         if (full == null) {
             return Result.fail("device_error", "no active window");
         }
@@ -314,7 +323,8 @@ final class Actions {
             // dump was truncated by MAX_NODES.
             display = includeActions ? null : UiTree.prune(full, depth, visibleOnly, interactiveOnly);
             if (display == null) {
-                display = tree(depth, visibleOnly, interactiveOnly, includeActions, currentHash);
+                display = tree(depth, visibleOnly, interactiveOnly, includeActions,
+                        currentHash, windowId);
                 if (display == null) {
                     return Result.fail("device_error", "no active window");
                 }
@@ -1236,8 +1246,13 @@ final class Actions {
         if (hasSid && Json.optObj(a, "expect") != null) {
             return Result.fail("bad_request", "expect is only valid with key", 400);
         }
+        Integer windowId = Json.optInt(a, "windowId");
+        if (a.has("windowId") && windowId == null) {
+            return Result.fail("bad_request", "windowId must be an integer", 400);
+        }
 
-        AccessibilityNodeInfo root = activeRoot();
+        AccessibilityNodeInfo root = windowId == null
+                ? activeRoot() : UiTree.rootForWindow(service, windowId.intValue());
         if (root == null) {
             return Result.fail("device_error", "no active window");
         }
@@ -1356,7 +1371,7 @@ final class Actions {
                 if (node.isChecked() != desired) {
                     if (!node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                         failure = "check_failed";
-                    } else if (!awaitChecked(outSid, outKey, desired, 1000L)) {
+                    } else if (!awaitChecked(outSid, outKey, desired, 1000L, windowId)) {
                         failure = "check_failed";
                     }
                 }
@@ -1578,6 +1593,9 @@ final class Actions {
         java.util.Iterator<String> keys = args.keys();
         while (keys.hasNext()) {
             String name = keys.next();
+            if ("windowId".equals(name) && Json.optInt(args, name) == null) {
+                return "step op " + op + " windowId must be an integer";
+            }
             if (!batchAliasArgAllowed(op, name)) {
                 return "step op " + op + " does not accept arg " + name;
             }
@@ -1586,6 +1604,9 @@ final class Actions {
     }
 
     private static boolean batchAliasArgAllowed(String op, String name) {
+        if ("windowId".equals(name)) {
+            return true;
+        }
         if ("click".equals(op) || "longClick".equals(op)) {
             return "key".equals(name) || "sid".equals(name) || "expect".equals(name)
                     || "verify".equals(name) || "idempotencyKey".equals(name);
@@ -1639,6 +1660,10 @@ final class Actions {
         if (idem != null) {
             Json.put(act, "idempotencyKey", idem);
         }
+        Integer windowId = Json.optInt(args, "windowId");
+        if (windowId != null) {
+            Json.put(act, "windowId", windowId.intValue());
+        }
         String action;
         if ("longClick".equals(op)) {
             action = "longClick";
@@ -1691,10 +1716,12 @@ final class Actions {
         return out;
     }
 
-    private boolean awaitChecked(String sid, String key, boolean desired, long limitMs) {
+    private boolean awaitChecked(String sid, String key, boolean desired, long limitMs,
+                                 Integer windowId) {
         long deadline = System.currentTimeMillis() + limitMs;
         for (;;) {
-            AccessibilityNodeInfo root = activeRoot();
+            AccessibilityNodeInfo root = windowId == null
+                    ? activeRoot() : UiTree.rootForWindow(service, windowId.intValue());
             AccessibilityNodeInfo node = sid != null && !sid.isEmpty()
                     ? UiTree.findBySid(root, sid)
                     : UiTree.resolve(root, key);

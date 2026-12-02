@@ -7,6 +7,8 @@ export interface UiNode {
   idx: number; // indexInParent
   depth: number;
   sid: string; // stable 12-hex node id derived from identity fields
+  /** 12-hex structural id: sha1 over (cls,id,role) per ancestor level; ignores bounds/text/desc/state. */
+  gid: string;
   cls: string;
   id: string;
   text: string;
@@ -55,6 +57,8 @@ export interface TreeArgs {
   includeActions?: boolean;
   interactiveOnly?: boolean;
   since?: string;
+  /** Accessibility window id to dump; absent/unknown uses the active root. */
+  windowId?: number;
 }
 
 export interface TreeUnchanged {
@@ -280,6 +284,8 @@ export interface ActArgs {
   checked?: boolean;
   verify?: ActVerify;
   idempotencyKey?: string;
+  /** Accessibility window id for key/sid resolution; absent/unknown uses the active root. */
+  windowId?: number;
 }
 
 export interface Acted {

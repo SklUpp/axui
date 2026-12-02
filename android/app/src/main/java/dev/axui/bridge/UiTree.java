@@ -13,7 +13,10 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 /** Dumps the platform accessibility tree into the wire format of src/types.ts. */
 final class UiTree {
@@ -32,7 +35,7 @@ final class UiTree {
                            boolean interactiveOnly, boolean includeActions,
                            String hintPkg, String hintCls) {
         return dump(service, maxDepth, visibleOnly, interactiveOnly, includeActions,
-                hintPkg, hintCls, null);
+                hintPkg, hintCls, null, null);
     }
 
     /**
@@ -42,7 +45,19 @@ final class UiTree {
     static JSONObject dump(AccessibilityService service, int maxDepth, boolean visibleOnly,
                            boolean interactiveOnly, boolean includeActions,
                            String hintPkg, String hintCls, String knownHash) {
-        AccessibilityNodeInfo root = activeRoot(service);
+        return dump(service, maxDepth, visibleOnly, interactiveOnly, includeActions,
+                hintPkg, hintCls, knownHash, null);
+    }
+
+    /**
+     * windowId restricts the dump to that accessibility window's root; absent or
+     * unknown ids fall back to the active root. Windows are never merged.
+     */
+    static JSONObject dump(AccessibilityService service, int maxDepth, boolean visibleOnly,
+                           boolean interactiveOnly, boolean includeActions,
+                           String hintPkg, String hintCls, String knownHash, Integer windowId) {
+        AccessibilityNodeInfo root = windowId == null
+                ? activeRoot(service) : rootForWindow(service, windowId.intValue());
         if (root == null) {
             return null;
         }
@@ -70,7 +85,7 @@ final class UiTree {
 
         int limit = maxDepth < 0 ? Integer.MAX_VALUE : maxDepth;
         JSONObject rootJson = node(root, "0", 0, 0, limit, visibleOnly, includeActions,
-                new int[]{MAX_NODES}, true);
+                new int[]{MAX_NODES}, true, "", 0, 1);
         if (rootJson == null) {
             rootJson = Json.obj();
         }
@@ -237,6 +252,43 @@ final class UiTree {
         return null;
     }
 
+    /** The requested window's own root, or the active root when the id is absent or unreadable. */
+    static AccessibilityNodeInfo rootForWindow(AccessibilityService service, int windowId) {
+        List<AccessibilityWindowInfo> windows = null;
+        try {
+            windows = service.getWindows();
+        } catch (RuntimeException ignored) {
+            windows = null;
+        }
+        if (windows != null) {
+            for (int i = 0; i < windows.size(); i++) {
+                AccessibilityWindowInfo window = windows.get(i);
+                if (window == null) {
+                    continue;
+                }
+                int id;
+                try {
+                    id = window.getId();
+                } catch (RuntimeException ignored) {
+                    continue;
+                }
+                if (id != windowId) {
+                    continue;
+                }
+                try {
+                    AccessibilityNodeInfo root = window.getRoot();
+                    if (root != null) {
+                        return root;
+                    }
+                } catch (RuntimeException ignored) {
+                    // Fall through to the active root.
+                }
+                break;
+            }
+        }
+        return activeRoot(service);
+    }
+
     /** The bridge package owns lock/HUD windows that must never become the dump. */
     private static String ownPackage(AccessibilityService service) {
         String pkg = service.getPackageName();
@@ -354,7 +406,8 @@ final class UiTree {
 
     private static JSONObject node(AccessibilityNodeInfo n, String key, int idx, int depth,
                                    int maxDepth, boolean visibleOnly, boolean includeActions,
-                                   int[] budget, boolean force) {
+                                   int[] budget, boolean force, String parentPath,
+                                   int ordinal, int sameSigSiblings) {
         boolean visible = n.isVisibleToUser();
         if (visibleOnly && !visible && !force) {
             return null;
@@ -372,11 +425,19 @@ final class UiTree {
         Rect bounds = new Rect();
         n.getBoundsInScreen(bounds);
 
+        String signature = gidSignature(cls, viewId);
+        if (sameSigSiblings > 1) {
+            signature = signature + "[" + ordinal + "]";
+        }
+        String gidPath = parentPath + lengthPrefix(signature);
+        String gid = sha1(gidPath, 12);
+
         JSONObject out = Json.obj();
         Json.put(out, "key", key);
         Json.put(out, "idx", idx);
         Json.put(out, "depth", depth);
         Json.put(out, "sid", sid(pkg, cls, viewId, textValue, desc, bounds));
+        Json.put(out, "gid", gid);
         Json.put(out, "cls", cls);
         Json.put(out, "id", viewId);
         Json.put(out, "text", textValue);
@@ -398,22 +459,58 @@ final class UiTree {
         }
 
         JSONArray children = Json.arr();
-        if (depth < maxDepth && depth < MAX_DEPTH) {
+        if (budget[0] > 0 && depth < maxDepth && depth < MAX_DEPTH) {
             int count = n.getChildCount();
-            for (int i = 0; i < count; i++) {
+            if (count == 1) {
                 AccessibilityNodeInfo child;
                 try {
-                    child = n.getChild(i);
+                    child = n.getChild(0);
                 } catch (RuntimeException e) {
                     child = null;
                 }
-                if (child == null) {
-                    continue;
+                if (child != null) {
+                    JSONObject childJson = node(child, key + ".0", 0, depth + 1, maxDepth,
+                            visibleOnly, includeActions, budget, false, gidPath, 0, 1);
+                    if (childJson != null) {
+                        Json.add(children, childJson);
+                    }
                 }
-                JSONObject childJson = node(child, key + "." + i, i, depth + 1, maxDepth,
-                        visibleOnly, includeActions, budget, false);
-                if (childJson != null) {
-                    Json.add(children, childJson);
+            } else if (count > 1) {
+                List<AccessibilityNodeInfo> childNodes = new ArrayList<AccessibilityNodeInfo>(count);
+                List<Integer> childIndexes = new ArrayList<Integer>(count);
+                List<String> childSignatures = new ArrayList<String>(count);
+                Map<String, Integer> totals = new HashMap<String, Integer>();
+                for (int i = 0; i < count; i++) {
+                    AccessibilityNodeInfo child;
+                    try {
+                        child = n.getChild(i);
+                    } catch (RuntimeException e) {
+                        child = null;
+                    }
+                    if (child == null) {
+                        continue;
+                    }
+                    String childSignature = gidSignatureOf(child);
+                    childNodes.add(child);
+                    childIndexes.add(Integer.valueOf(i));
+                    childSignatures.add(childSignature);
+                    Integer seen = totals.get(childSignature);
+                    totals.put(childSignature, seen == null ? 1 : seen.intValue() + 1);
+                }
+                Map<String, Integer> used = new HashMap<String, Integer>();
+                for (int j = 0; j < childNodes.size(); j++) {
+                    String childSignature = childSignatures.get(j);
+                    Integer seen = used.get(childSignature);
+                    int childOrdinal = seen == null ? 0 : seen.intValue();
+                    used.put(childSignature, childOrdinal + 1);
+                    Integer total = totals.get(childSignature);
+                    int index = childIndexes.get(j).intValue();
+                    JSONObject childJson = node(childNodes.get(j), key + "." + index, index,
+                            depth + 1, maxDepth, visibleOnly, includeActions, budget, false,
+                            gidPath, childOrdinal, total == null ? 1 : total.intValue());
+                    if (childJson != null) {
+                        Json.add(children, childJson);
+                    }
                 }
             }
         }
@@ -560,6 +657,168 @@ final class UiTree {
             }
         }
         return null;
+    }
+
+    // Mirrors shared/selector.js ROLE_CLASS/ROLE_WORD, minus the desc fallback:
+    // gid must not depend on text/desc, so only class and id feed the role.
+    private static final Map<String, String> ROLE_CLASS = new HashMap<String, String>();
+    private static final Map<String, String> ROLE_WORD = new HashMap<String, String>();
+
+    static {
+        ROLE_CLASS.put("radiobutton", "radio");
+        ROLE_CLASS.put("appcompatradiobutton", "radio");
+        ROLE_CLASS.put("checkbox", "check");
+        ROLE_CLASS.put("appcompatcheckbox", "check");
+        ROLE_CLASS.put("materialcheckbox", "check");
+        ROLE_CLASS.put("switch", "switch");
+        ROLE_CLASS.put("switchcompat", "switch");
+        ROLE_CLASS.put("switchmaterial", "switch");
+        ROLE_CLASS.put("materialswitch", "switch");
+        ROLE_CLASS.put("button", "button");
+        ROLE_CLASS.put("imagebutton", "button");
+        ROLE_CLASS.put("appcompatbutton", "button");
+        ROLE_CLASS.put("materialbutton", "button");
+        ROLE_CLASS.put("edittext", "edit");
+        ROLE_CLASS.put("appcompatedittext", "edit");
+        ROLE_CLASS.put("textinputedittext", "edit");
+        ROLE_CLASS.put("autocompletetextview", "edit");
+        ROLE_CLASS.put("multiautocompletetextview", "edit");
+        ROLE_CLASS.put("textview", "text");
+        ROLE_CLASS.put("appcompattextview", "text");
+        ROLE_CLASS.put("materialtextview", "text");
+        ROLE_CLASS.put("imageview", "image");
+        ROLE_CLASS.put("appcompatimageview", "image");
+        ROLE_CLASS.put("tabwidget", "tab");
+        ROLE_CLASS.put("tablayout", "tab");
+        ROLE_CLASS.put("tabitem", "tab");
+        ROLE_CLASS.put("listview", "list");
+        ROLE_CLASS.put("gridview", "list");
+        ROLE_CLASS.put("recyclerview", "list");
+        ROLE_CLASS.put("expandablelistview", "list");
+        ROLE_CLASS.put("dialog", "dialog");
+        ROLE_CLASS.put("toolbar", "toolbar");
+        ROLE_CLASS.put("webview", "webview");
+
+        ROLE_WORD.put("button", "button");
+        ROLE_WORD.put("btn", "button");
+        ROLE_WORD.put("edit", "edit");
+        ROLE_WORD.put("edittext", "edit");
+        ROLE_WORD.put("input", "edit");
+        ROLE_WORD.put("textfield", "edit");
+        ROLE_WORD.put("check", "check");
+        ROLE_WORD.put("checkbox", "check");
+        ROLE_WORD.put("radio", "radio");
+        ROLE_WORD.put("radiobutton", "radio");
+        ROLE_WORD.put("switch", "switch");
+        ROLE_WORD.put("toggle", "switch");
+        ROLE_WORD.put("tab", "tab");
+        ROLE_WORD.put("list", "list");
+        ROLE_WORD.put("listitem", "listitem");
+        ROLE_WORD.put("text", "text");
+        ROLE_WORD.put("label", "text");
+        ROLE_WORD.put("image", "image");
+        ROLE_WORD.put("icon", "image");
+        ROLE_WORD.put("dialog", "dialog");
+        ROLE_WORD.put("toolbar", "toolbar");
+        ROLE_WORD.put("webview", "webview");
+    }
+
+    private static String gidSignatureOf(AccessibilityNodeInfo node) {
+        return gidSignature(text(node.getClassName()), text(node.getViewIdResourceName()));
+    }
+
+    private static String gidSignature(String cls, String id) {
+        String role = gidRole(cls, id);
+        return lengthPrefix(cls) + lengthPrefix(id) + lengthPrefix(role);
+    }
+
+    /** Length framing keeps adjacent fields and path levels unambiguous. */
+    private static String lengthPrefix(String value) {
+        String text = value == null ? "" : value;
+        return text.length() + ":" + text;
+    }
+
+    private static String gidRole(String cls, String id) {
+        if (cls == null) {
+            cls = "";
+        }
+        String simple = simpleName(cls);
+        String role = ROLE_CLASS.get(simple);
+        if (role == null) {
+            role = roleFromSuffix(simple);
+        }
+        if (role != null) {
+            return role;
+        }
+        if (!cls.trim().toLowerCase(Locale.US).equals("android.view.view")) {
+            return "unknown";
+        }
+        String fromId = roleFromWords(id);
+        return fromId.isEmpty() ? "unknown" : fromId;
+    }
+
+    private static String simpleName(String cls) {
+        String name = cls == null ? "" : cls.trim();
+        int dot = name.lastIndexOf('.');
+        return (dot >= 0 ? name.substring(dot + 1) : name).toLowerCase(Locale.US);
+    }
+
+    private static String roleFromSuffix(String name) {
+        if (name.isEmpty()) {
+            return null;
+        }
+        if (name.endsWith("listitem")) {
+            return "listitem";
+        }
+        if (name.endsWith("dialog")) {
+            return "dialog";
+        }
+        if (name.endsWith("toolbar")) {
+            return "toolbar";
+        }
+        if (name.endsWith("webview")) {
+            return "webview";
+        }
+        if (name.endsWith("radiobutton")) {
+            return "radio";
+        }
+        if (name.endsWith("checkbox")) {
+            return "check";
+        }
+        if (name.endsWith("autocompletetextview")) {
+            return "edit";
+        }
+        if (name.endsWith("edittext")) {
+            return "edit";
+        }
+        if (name.endsWith("textview")) {
+            return "text";
+        }
+        if (name.endsWith("imageview")) {
+            return "image";
+        }
+        if (name.endsWith("tablayout")) {
+            return "tab";
+        }
+        if (name.endsWith("button")) {
+            return "button";
+        }
+        if (name.endsWith("switch")) {
+            return "switch";
+        }
+        return null;
+    }
+
+    private static String roleFromWords(String id) {
+        String lower = id == null ? "" : id.toLowerCase(Locale.US);
+        String[] tokens = lower.split("[^a-z0-9]+");
+        for (int i = tokens.length - 1; i >= 0; i--) {
+            String role = ROLE_WORD.get(tokens[i]);
+            if (role != null) {
+                return role;
+            }
+        }
+        return "";
     }
 
     /** Stable node id: first 12 hex chars of SHA-1 over the node's visible identity. */

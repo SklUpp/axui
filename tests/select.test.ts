@@ -9,6 +9,7 @@ function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): Ui
     idx: p.idx ?? 0,
     depth: p.depth ?? 0,
     sid: p.sid ?? "",
+    gid: p.gid ?? "",
     cls: p.cls,
     id: p.id ?? "",
     text: p.text ?? "",
@@ -290,6 +291,7 @@ describe("tree normalization", () => {
     const tree = treeFromValue(v2);
     expect(tree.hash).toBe("");
     expect(tree.root.sid).toBe("");
+    expect(tree.root.gid).toBe("");
     expect(tree.root.focused).toBe(false);
   });
 });

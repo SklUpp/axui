@@ -23,15 +23,19 @@ enough for cross-snapshot navigation: `sid` includes bounds, and `hash` includes
 Each accessibility node keeps today's fields plus two structural identities:
 
 - `sid` — existing per-snapshot identity for actions (`pkg|cls|id|text|desc|bounds`).
-- `gid` — graph identity, stable across dumps and scrolling:
-  `sha1(pkg | screenClass | structuralPath)` where `structuralPath` is the chain of
-  `role/cls/id` segments from the root, with `index` only when siblings are indistinguishable
-  (`button[2]`). Text and desc are attributes, never part of `gid`; they can change without
-  invalidating the node.
+- `gid` — structural identity: first 12 hex chars of SHA-1 over the chain of level
+  signatures. Each level encodes `(cls,id,role)` as length-prefixed `len:value` components,
+  and the whole level signature is length-prefixed before concatenation, so arbitrary
+  characters in class/id cannot collide. A level gets `[ordinal]` only when siblings share
+  the same signature, so `button[0]`/`button[1]` disambiguate identical siblings. Role is
+  derived from class and (for Compose `android.view.View`) id words only. Bounds, text,
+  desc, checked and selected are never part of `gid`: it survives scroll, keyboard, bounds
+  and text changes, and shifts when an ancestor path or a same-signature sibling order
+  changes. `sid`, `key` and `hash` are unchanged.
 
 Roles are a small deterministic mapping from class + flags:
-`button`, `input`, `switch`, `checkbox`, `tab`, `list`, `listitem`, `text`, `image`,
-`scroll`, `container`, `unknown`.
+`button`, `edit`, `check`, `radio`, `switch`, `tab`, `list`, `listitem`, `text`, `image`,
+`dialog`, `toolbar`, `webview`, `unknown`.
 
 ### Screens
 

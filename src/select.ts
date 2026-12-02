@@ -58,6 +58,7 @@ export function treeFromValue(value: unknown): TreeInfo {
   }
   const normalize = (node: UiNode): void => {
     if (typeof node.sid !== "string") node.sid = "";
+    if (typeof node.gid !== "string") node.gid = "";
     if (typeof node.focused !== "boolean") node.focused = false;
     const children = Array.isArray(node.children) ? node.children : [];
     node.children = children;

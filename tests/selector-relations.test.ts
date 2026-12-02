@@ -19,6 +19,7 @@ function node(p: Partial<UiNode> & { cls: string; key: string }, children: UiNod
     idx: p.idx ?? 0,
     depth: p.depth ?? 0,
     sid: p.sid ?? "",
+    gid: p.gid ?? "",
     cls: p.cls,
     id: p.id ?? "",
     text: p.text ?? "",

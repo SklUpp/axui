@@ -1184,6 +1184,7 @@ function emptyTree(): TreeInfo {
       idx: 0,
       depth: 0,
       sid: "",
+      gid: "",
       cls: "",
       id: "",
       text: "",

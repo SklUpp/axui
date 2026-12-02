@@ -51,6 +51,7 @@ function textNode(key: string, idx: number, text: string): UiNode {
     idx,
     depth: 1,
     sid: `sid-${idx}`,
+    gid: `gid-${key}`,
     cls: "android.widget.TextView",
     id: "",
     text,
@@ -433,7 +434,7 @@ describe("R1 recovery ladder", () => {
 
   test("within excludes the scope node itself", () => {
     const node = (key: string, id: string, children: UiNode[] = []): UiNode => ({
-      key, idx: children.length, depth: key.split(".").length - 1, sid: key, cls: "view", id, text: "", desc: "",
+      key, idx: children.length, depth: key.split(".").length - 1, sid: key, gid: key, cls: "view", id, text: "", desc: "",
       pkg: "p", bounds: [0, 0, 10, 10], clickable: false, longClickable: false, scrollable: false, editable: false,
       checkable: false, checked: false, selected: false, enabled: true, visible: true, focused: false, children,
     });

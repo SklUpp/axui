@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { BridgeClient } from "../src/client.ts";
 import { dumpTree } from "../src/ops.ts";
+import { buildScreen } from "../src/screen.ts";
 import type { UiNode } from "../src/types.ts";
 import {
   OPS,
+  SERVICE_PKG,
+  assignGids,
+  buildTree,
+  byKey,
+  createFakeState,
   startFakeBridge,
   type FakeBridge,
   type FakeBridgeOptions,
@@ -198,5 +205,145 @@ describe("fake bridge contract: busy retry", () => {
     } finally {
       await stream.return();
     }
+  });
+});
+
+describe("fake bridge contract: structural gid", () => {
+  test("gid ignores text/bounds and is emitted on compact nodes", () => {
+    const first = buildTree(createFakeState());
+    const second = buildTree(createFakeState({ fields: { username: "bob", password: "" } }));
+    const firstUser = byKey(first.root, "0.1");
+    const secondUser = byKey(second.root, "0.1");
+    expect(firstUser).not.toBeNull();
+    expect(secondUser).not.toBeNull();
+    expect(firstUser?.gid).toBe(secondUser?.gid);
+    expect(firstUser?.sid).not.toBe(secondUser?.sid);
+
+    const mutated = buildTree(createFakeState());
+    const target = byKey(mutated.root, "0.1");
+    if (target === null) throw new Error("username node missing");
+    target.bounds = [1, 2, 3, 4];
+    target.text = "changed";
+    assignGids(mutated.root);
+    expect(target.gid).toBe(firstUser?.gid);
+
+    const walk = (n: UiNode): void => {
+      expect(n.gid).toMatch(/^[0-9a-f]{12}$/);
+      n.children.forEach(walk);
+    };
+    walk(first.root);
+    for (const node of buildScreen(first, { all: true }).nodes) {
+      expect(node.gid).toBe(byKey(first.root, node.key)?.gid);
+    }
+  });
+
+  test("gid shifts when identical siblings reorder", () => {
+    const tree = buildTree(createFakeState({ screen: "dupes" }));
+    const ghosts = tree.root.children.filter((child) => child.text === "Ghost");
+    expect(ghosts).toHaveLength(2);
+    const [firstGhost, secondGhost] = ghosts;
+    if (firstGhost === undefined || secondGhost === undefined) throw new Error("ghosts missing");
+    const firstIndex = tree.root.children.indexOf(firstGhost);
+    const secondIndex = tree.root.children.indexOf(secondGhost);
+    const before = [firstGhost.gid, secondGhost.gid];
+    expect(before[0]).not.toBe(before[1]);
+
+    tree.root.children[firstIndex] = secondGhost;
+    tree.root.children[secondIndex] = firstGhost;
+    assignGids(tree.root);
+    // Same-signature ordinals follow position, so each instance's gid moves.
+    expect(secondGhost.gid).toBe(before[0]);
+    expect(firstGhost.gid).toBe(before[1]);
+  });
+
+  test("gid matches the length-framed Java formula", () => {
+    const tree = buildTree(createFakeState());
+    const lp = (value: string): string => `${value.length}:${value}`;
+    const sha = (input: string): string => createHash("sha1").update(input).digest("hex").slice(0, 12);
+    const rootSig = `${lp("android.widget.FrameLayout")}${lp("")}${lp("unknown")}`;
+    const childSig = `${lp("android.widget.EditText")}${lp("username")}${lp("edit")}`;
+    const child = tree.root.children[1];
+    if (child === undefined) throw new Error("fixture child missing");
+    expect(tree.root.gid).toBe(sha(lp(rootSig)));
+    expect(child.cls).toBe("android.widget.EditText");
+    expect(child.id).toBe("username");
+    expect(child.gid).toBe(sha(`${lp(rootSig)}${lp(childSig)}`));
+  });
+
+  test("gid path framing separates levels", () => {
+    const tree = buildTree(createFakeState());
+    const root = tree.root;
+    const [first, second, third] = root.children;
+    if (first === undefined || second === undefined || third === undefined) {
+      throw new Error("fixture children missing");
+    }
+    // A is a root child whose class text forges C's signature plus D's level.
+    root.children = [first, second];
+    first.cls = "C\u0001\u0001unknown\u0002D";
+    first.id = "";
+    first.children = [];
+    second.cls = "C";
+    second.id = "";
+    third.cls = "D";
+    third.id = "";
+    third.children = [];
+    second.children = [third];
+    assignGids(root);
+
+    // Old scheme (bare \u0001 fields, \u0002 levels) made A and D collide.
+    const oldSig = (cls: string, id: string, role: string): string => `${cls}\u0001${id}\u0001${role}`;
+    const sha = (input: string): string => createHash("sha1").update(input).digest("hex").slice(0, 12);
+    const oldRoot = oldSig(root.cls, root.id, "unknown");
+    const oldA = `${oldRoot}\u0002${oldSig(first.cls, "", "unknown")}`;
+    const oldD = `${oldRoot}\u0002${oldSig("C", "", "unknown")}\u0002${oldSig("D", "", "unknown")}`;
+    expect(oldA).toBe(oldD);
+    expect(sha(oldA)).toBe(sha(oldD));
+
+    const lp = (value: string): string => `${value.length}:${value}`;
+    const newSig = (cls: string, id: string, role: string): string =>
+      `${lp(cls)}${lp(id)}${lp(role)}`;
+    const rootPath = lp(newSig(root.cls, root.id, "unknown"));
+    const firstPath = `${rootPath}${lp(newSig(first.cls, "", "unknown"))}`;
+    const thirdPath = `${rootPath}${lp(newSig("C", "", "unknown"))}${lp(newSig("D", "", "unknown"))}`;
+    expect(firstPath).not.toBe(thirdPath);
+    expect(first.gid).toBe(sha(firstPath));
+    expect(third.gid).toBe(sha(thirdPath));
+  });
+
+  test("windowId selects that window's root and falls back when absent", async () => {
+    const bridge = fake();
+    const client = clientFor(bridge);
+    const locked = await client.call("lock", { on: true });
+    expect(locked.ok).toBe(true);
+
+    const overlay = await client.call("tree", { windowId: 2 });
+    expect(overlay.ok).toBe(true);
+    expect(obj(overlay.value).pkg).toBe(SERVICE_PKG);
+
+    const fallback = await client.call("tree", { windowId: 99 });
+    expect(fallback.ok).toBe(true);
+    expect(obj(fallback.value).pkg).toBe("com.example.app");
+
+    const acted = await client.call("act", { windowId: 2, key: "0.1", action: "click" });
+    expect(acted.ok).toBe(true);
+    expect(obj(obj(acted.value).acted).text).toBe("Unlock");
+
+    const checked = await client.call("act", { windowId: 2, key: "0.2", action: "check" });
+    expect(checked.ok).toBe(true);
+    const overlayAfter = await client.call("tree", { windowId: 2 });
+    const switchNode = byKey(obj(overlayAfter.value).root as UiNode, "0.2");
+    expect(switchNode?.checked).toBe(true);
+
+    const batched = await client.call("batch", {
+      steps: [{ op: "click", args: { windowId: 2, key: "0.1" } }],
+    });
+    expect(batched.ok).toBe(true);
+    const results = obj(batched.value).results;
+    if (!Array.isArray(results)) throw new Error("batch results missing");
+    expect(obj(results[0]).ok).toBe(true);
+
+    const invalid = await client.call("tree", { windowId: "two" });
+    expect(invalid.ok).toBe(false);
+    expect(invalid.code).toBe("bad_request");
   });
 });

@@ -20,6 +20,7 @@ export function roleOf(node: UiNode): Role {
 export interface BriefNode {
   key: string;
   sid: string;
+  gid: string;
   cls: string;
   role: Role;
   text: string;
@@ -66,6 +67,7 @@ export function toBriefNode(node: UiNode): BriefNode {
   return {
     key: node.key,
     sid: node.sid,
+    gid: node.gid,
     cls: node.cls,
     role: roleOf(node),
     text: node.text,

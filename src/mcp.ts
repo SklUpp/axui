@@ -187,6 +187,7 @@ const OBSERVE_NODE_SCHEMA = objectSchema(
   {
     key: STRING,
     sid: STRING,
+    gid: STRING,
     cls: STRING,
     role: STRING,
     label: STRING,
@@ -195,7 +196,7 @@ const OBSERVE_NODE_SCHEMA = objectSchema(
     editable: BOOLEAN,
     clickable: BOOLEAN,
   },
-  ["key", "sid", "cls", "role", "label", "bounds", "flags", "editable", "clickable"],
+  ["key", "sid", "gid", "cls", "role", "label", "bounds", "flags", "editable", "clickable"],
 );
 
 const OBSERVE_MATCH_SCHEMA = objectSchema(
@@ -802,6 +803,7 @@ function observeNode(node: BriefNode): Record<string, unknown> {
   return {
     key: sanitizeDeviceText(node.key),
     sid: sanitizeDeviceText(node.sid),
+    gid: sanitizeDeviceText(node.gid),
     cls: sanitizeDeviceText(node.cls),
     role: sanitizeDeviceText(node.role),
     label: sanitizeDeviceText(node.label),

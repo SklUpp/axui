@@ -3,6 +3,7 @@
  */
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
+import { roleOf } from "../src/screen.ts";
 import type {
   Bounds,
   Event,
@@ -167,6 +168,7 @@ function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): Ui
     idx: 0,
     depth: 0,
     sid: "",
+    gid: p.gid ?? "",
     cls: p.cls,
     id: p.id ?? "",
     text: p.text ?? "",
@@ -469,6 +471,44 @@ function nodeSid(n: UiNode): string {
   return sha1(`${n.pkg}|${n.cls}|${n.id}|${n.text}|${n.desc}|${b[0]}|${b[1]}|${b[2]}|${b[3]}`, 12);
 }
 
+function structuralRole(n: UiNode): string {
+  // roleOf's desc fallback is deliberately excluded: gid must not track text.
+  return roleOf({ cls: n.cls, id: n.id } as unknown as UiNode);
+}
+
+function gidSignature(n: UiNode): string {
+  return lengthPrefix(n.cls) + lengthPrefix(n.id) + lengthPrefix(structuralRole(n));
+}
+
+function lengthPrefix(value: string): string {
+  return `${value.length}:${value}`;
+}
+
+/** Mirrors UiTree.node(): sha1 over (cls,id,role) segments plus same-signature ordinals. */
+export function assignGids(root: UiNode): void {
+  const rootSignature = gidSignature(root);
+  const rootPath = lengthPrefix(rootSignature);
+  root.gid = sha1(rootPath, 12);
+  const walk = (n: UiNode, parentPath: string): void => {
+    const totals = new Map<string, number>();
+    for (const child of n.children) {
+      const signature = gidSignature(child);
+      totals.set(signature, (totals.get(signature) ?? 0) + 1);
+    }
+    const used = new Map<string, number>();
+    for (const child of n.children) {
+      const signature = gidSignature(child);
+      const ordinal = used.get(signature) ?? 0;
+      used.set(signature, ordinal + 1);
+      const segment = (totals.get(signature) ?? 1) > 1 ? `${signature}[${ordinal}]` : signature;
+      const path = `${parentPath}${lengthPrefix(segment)}`;
+      child.gid = sha1(path, 12);
+      walk(child, path);
+    }
+  };
+  walk(root, rootPath);
+}
+
 function displayKey(display: FakeState["display"]): string {
   return `${display.width}x${display.height}@${display.rotation}:${display.density}`;
 }
@@ -545,7 +585,47 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
       node({ cls: "android.widget.Button", text: state.delayedNode.text, clickable: true, bounds: [100, 1200, 980, 1300] }),
     );
   }
-  indexNode(root, state.pkg, "0", 0);
+  return finishTree(state, root, state.pkg, visibleOnly, includeActions);
+}
+
+function overlayScreen(state: FakeState): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, state.display.width, state.display.height] }, [
+    node({ cls: "android.widget.TextView", text: "Locked", bounds: [100, 200, 980, 320] }),
+    node({ cls: "android.widget.Button", text: "Unlock", clickable: true, bounds: [100, 400, 980, 520] }),
+    node({
+      cls: "android.widget.Switch",
+      id: "lock-switch",
+      text: "Locked",
+      clickable: true,
+      checkable: true,
+      checked: state.checks["lock-switch"] ?? false,
+      bounds: [100, 600, 980, 720],
+    }),
+  ]);
+}
+
+/** Mirrors UiTree.dump(windowId): the chosen window's own tree, else the active tree. */
+export function buildWindowTree(
+  state: FakeState,
+  windowId: number,
+  visibleOnly = true,
+  includeActions = false,
+): TreeInfo {
+  if (state.lock !== null && state.lock.expiresAt <= Date.now()) state.lock = null;
+  if (windowId === 2 && state.lock !== null) {
+    return finishTree(state, overlayScreen(state), SERVICE_PKG, visibleOnly, includeActions);
+  }
+  return buildTree(state, visibleOnly, includeActions);
+}
+
+function finishTree(
+  state: FakeState,
+  root: UiNode,
+  pkg: string,
+  visibleOnly: boolean,
+  includeActions: boolean,
+): TreeInfo {
+  indexNode(root, pkg, "0", 0);
   const mark = (n: UiNode): void => {
     n.sid = nodeSid(n);
     n.focused = state.focusedKey !== "" && n.key === state.focusedKey;
@@ -553,11 +633,12 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
     n.children.forEach(mark);
   };
   mark(root);
+  assignGids(root);
   const hash = state.emptyHash ? "" : treeHash(state.display, root);
   if (visibleOnly) prune(root);
   return {
-    pkg: state.pkg,
-    activity: `${state.pkg}/.Main`,
+    pkg,
+    activity: `${pkg}/.Main`,
     screen: { width: state.display.width, height: state.display.height },
     rotation: state.display.rotation,
     density: state.display.density,
@@ -806,9 +887,35 @@ function expireHud(state: FakeState): void {
   }
 }
 
+function treeForArgs(
+  state: FakeState,
+  args: Record<string, unknown>,
+  visibleOnly: boolean,
+  includeActions: boolean,
+): TreeInfo {
+  const windowId = numOf(args, "windowId");
+  return windowId === undefined
+    ? buildTree(state, visibleOnly, includeActions)
+    : buildWindowTree(state, windowId, visibleOnly, includeActions);
+}
+
+function badWindowId(args: Record<string, unknown>): OpResult | null {
+  if (!Object.hasOwn(args, "windowId")) return null;
+  const id = args.windowId;
+  if (typeof id !== "number" || !Number.isInteger(id)) {
+    return { ok: false, code: "bad_request", error: "windowId must be an integer" };
+  }
+  return null;
+}
+
 export function handleOp(state: FakeState, op: OpName, args: Record<string, unknown> = {}): OpResult {
   state.opLog.push(op);
-  const tree = buildTree(state, boolOf(args, "visibleOnly") !== false, boolOf(args, "includeActions") === true);
+  const tree = treeForArgs(
+    state,
+    args,
+    boolOf(args, "visibleOnly") !== false,
+    boolOf(args, "includeActions") === true,
+  );
   switch (op) {
     case "ping":
       return {
@@ -894,6 +1001,8 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
     }
     case "tree": {
       if (state.abortOnTree) state.aborted = true;
+      const invalidWindow = badWindowId(args);
+      if (invalidWindow) return invalidWindow;
       const visibleOnly = boolOf(args, "visibleOnly") !== false;
       const interactiveOnly = boolOf(args, "interactiveOnly") === true;
       const includeActions = boolOf(args, "includeActions") === true;
@@ -902,7 +1011,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       if (depth !== undefined && (!Number.isInteger(depth) || depth < 0)) {
         return { ok: false, code: "bad_request", error: "depth must be >= 0" };
       }
-      const full = buildTree(state, false, false);
+      const full = treeForArgs(state, args, false, false);
       if (since !== undefined && since === full.hash) {
         rememberSnapshot(state, full.hash, labelMap(full.root));
         return { ok: true, value: { unchanged: true, hash: full.hash } };
@@ -911,7 +1020,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       if (!visibleOnly && !interactiveOnly && !includeActions && depth === undefined) {
         display = full;
       } else {
-        display = buildTree(state, visibleOnly, includeActions);
+        display = treeForArgs(state, args, visibleOnly, includeActions);
       }
       const hash = full.hash;
       let delta: { prevHash: string; added: { sid: string; label: string }[]; removed: string[] } | undefined;
@@ -1148,6 +1257,8 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       };
     }
     case "act": {
+      const invalidWindow = badWindowId(args);
+      if (invalidWindow) return invalidWindow;
       const action = textOf(args, "action");
       if (!action) return { ok: false, code: "bad_request", error: "action required" };
       const idem = textOf(args, "idempotencyKey");
@@ -1212,7 +1323,16 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
           if (node.checked !== desired) {
             state.checks[node.id] = desired;
             state.lastAction = `check:${node.id}=${desired}`;
-            performed = true;
+            // Mirrors awaitChecked: poll the same window the node came from,
+            // never the active root.
+            const pollRoot = treeForArgs(state, args, true, false).root;
+            const after = sid !== undefined ? findBySid(pollRoot, sid) : byKey(pollRoot, node.key);
+            if (after === null || after.checked !== desired) {
+              failure = "check_failed";
+              failureCode = "device_error";
+            } else {
+              performed = true;
+            }
           }
         }
       } else if (action === "setText") {
@@ -1790,6 +1910,7 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
 }
 
 function aliasArgAllowed(op: string, name: string): boolean {
+  if (name === "windowId") return true;
   const nodeOnly = name === "key" || name === "sid" || name === "verify" || name === "idempotencyKey";
   if (op === "click" || op === "longClick") return nodeOnly || name === "expect";
   if (op === "setText") return nodeOnly || name === "expect" || name === "text" || name === "clear";

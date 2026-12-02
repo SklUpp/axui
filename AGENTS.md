@@ -34,7 +34,7 @@ ax act click --node 0.3                     # act on the exact node you just saw
 ```
 
 `ax inspect --json` returns `{pkg, activity, screen, rotation, ts, nodes, truncated}`.
-Each node has `key`, `cls`, `text`, `desc`, `label`, `bounds`, and state flags. The
+Each node has `key`, `sid`, `gid`, `cls`, `text`, `desc`, `label`, `bounds`, and state flags. The
 `label` is the first non-empty text/desc among the node and its descendants, so a
 container reports the most useful child label. `truncated` means the map hit the
 `--max` cap (default 80); raise `--max` or narrow with `ax inspect --query`.

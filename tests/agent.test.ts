@@ -82,6 +82,7 @@ function makeNode(partial: Partial<UiNode> & { cls: string }): UiNode {
     idx: 0,
     depth: 0,
     sid: "",
+    gid: partial.gid ?? "",
     cls: partial.cls,
     id: "",
     text: "",
