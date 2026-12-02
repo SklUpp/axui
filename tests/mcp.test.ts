@@ -1075,4 +1075,100 @@ describe("ax mcp server", () => {
 
     expect(await session.end()).toBe(0);
   }, 30000);
+
+  test("ax_service hud updates the overlay and abort cleans up then reports aborted", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const tools = obj(await session.request(1, "tools/list"));
+    const service = list(obj(tools.result).tools)
+      .map(obj)
+      .find((tool) => tool.name === "ax_service");
+    const controlSchema = obj(service?.outputSchema);
+
+    const hud = await session.callTool(2, "ax_service", { op: "hud", message: "run 1", timeoutMs: 60000 });
+    expect(hud.isError).toBe(false);
+    const hudDoc = obj(hud.structuredContent);
+    expect(hudDoc.op).toBe("hud");
+    expect(hudDoc.shown).toBe(true);
+    expect(validateAgainst(hudDoc, controlSchema, controlSchema)).toBeNull();
+    expect(typeof hudDoc.expiresAt).toBe("number");
+    expect(fake.state.hud?.text).toBe("run 1");
+
+    const updated = await session.callTool(3, "ax_service", { op: "hud", message: "step 2" });
+    expect(updated.isError).toBe(false);
+    expect(fake.state.hud?.text).toBe("step 2");
+
+    await session.callTool(4, "ax_service", { op: "lock" });
+    const idle = await session.callTool(5, "ax_service", { op: "abort" });
+    expect(idle.isError).toBe(false);
+    expect(obj(idle.structuredContent)).toEqual({ op: "abort", ok: true, aborted: false });
+    expect(validateAgainst(obj(idle.structuredContent), controlSchema, controlSchema)).toBeNull();
+    expect(fake.state.aborted).toBe(false);
+    expect(fake.state.lock).toBeNull();
+    expect(fake.state.hud).toBeNull();
+
+    await session.callTool(6, "ax_service", { op: "lock" });
+    await session.callTool(7, "ax_service", { op: "hud", message: "running" });
+    fake.state.aborted = true;
+    const aborted = await session.callTool(8, "ax_service", { op: "abort" });
+    expect(aborted.isError).toBe(true);
+    expect(aborted.structuredContent).toBeUndefined();
+    expect(errorBody(aborted)).toMatchObject({
+      ok: false,
+      code: "aborted",
+      exitCode: 1,
+      error: "aborted by user",
+    });
+    expect(fake.state.lock).toBeNull();
+    expect(fake.state.hud).toBeNull();
+    expect(fake.state.aborted).toBe(false);
+
+    const cleared = await session.callTool(9, "ax_service", { op: "abort" });
+    expect(cleared.isError).toBe(false);
+
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("abort still cleans up the HUD, lock and flag when the probe fails", async () => {
+    const calls: string[] = [];
+    const token = "stub-token";
+    const json = (body: unknown, status = 200): Response =>
+      new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (req.headers.get("x-ax-token") !== token) {
+          return json({ ok: false, code: "unauthorized", error: "bad token" }, 401);
+        }
+        if (url.pathname !== "/cmd" || req.method !== "POST") {
+          return json({ ok: false, code: "not_found", error: "not found" }, 404);
+        }
+        const body = obj(await req.json());
+        const op = String(body.op);
+        calls.push(op);
+        if (op === "abort") return json({ ok: false, code: "device_error", error: "probe failed" }, 500);
+        if (op === "hud") return json({ ok: true, value: { shown: false } });
+        if (op === "lock") return json({ ok: true, value: { locked: false, overlay: null } });
+        return json({ ok: false, code: "bad_request", error: `unexpected ${op}` }, 400);
+      },
+    });
+    const fake = {
+      url: `http://127.0.0.1:${server.port}`,
+      token,
+      stop: () => {
+        server.stop(true);
+      },
+    } as unknown as FakeBridge;
+    bridges.push(fake);
+    const session = await initialized(fake);
+
+    const failed = await session.callTool(1, "ax_service", { op: "abort" });
+    expect(failed.isError).toBe(true);
+    expect(errorBody(failed).code).toBe("device_error");
+    expect(calls).toEqual(["abort", "hud", "lock", "abort"]);
+
+    expect(await session.end()).toBe(0);
+  }, 20000);
 });

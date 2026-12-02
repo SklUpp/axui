@@ -183,7 +183,7 @@ stdout, diagnostics on stderr, EOF exits 0. It reads `AX_URL`/`AX_TOKEN` like th
 Call `ax_inspect` once (optionally with a `query`), then `ax_auto` with a schema-validated
 `steps` array (`open`, `click`/`long`, `type`, `wait`, `swipe`) — or a `goal` string. Use
 `ax_act` for a single verified action, `ax_screenshot` only when an image is needed, and
-`ax_service` for status/lock/unlock/disable.
+`ax_service` for status/lock/unlock/disable/hud/abort.
 
 ## 8. Safety
 

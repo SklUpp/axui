@@ -42,7 +42,7 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch`, `list`, or `current`                                 | state-changing on launch, not idempotent | `op`, `app` |
-| `ax_service` | `status`, `lock`, `unlock`, `disable`                           | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
+| `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
 | `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm` |
 
 Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
@@ -151,6 +151,16 @@ lock and leaves it in place instead of unlocking it.
 - `lock` / `unlock` — full-screen input overlay. `lock` accepts `message` and
   `timeoutMs` (1..600000). Use it only when the user asked to block input, and always
   unlock when the run ends. `unlock` requires `confirm: true`.
+- `hud` — show or update the small floating `ax: <message>` bar with an **Abort**
+  button; `message` and `timeoutMs` (1..600000, default 600000) are optional.
+  Returns `{op:"hud", shown:true, expiresAt}`. Each call refreshes the text and
+  re-arms the timeout; it occupies only its own bounds and never becomes the tree root.
+- `abort` — read the device abort flag, then remove the HUD, release the input lock,
+  and clear the flag. With no abort pending it returns `{op:"abort", ok:true,
+  aborted:false}`. Once the user tapped **Abort** it instead returns `isError: true`
+  with `{ok:false, code:"aborted", exitCode:1, error:"aborted by user"}`. `aborted`
+  means the user stopped the run: do not retry it, report it to the user, and start
+  over only if they ask.
 - `disable` — the stop switch: close the bridge port and disable the accessibility
   service. Returns `{op:"disable", off:true, disabled:true, ok:true}`. It requires
   `confirm: true`.
@@ -181,13 +191,15 @@ Success sets `isError: false` and returns:
 human summary backed by the structured `{ok, steps, warnings, errors?}` payload.
 
 Tool failures set `isError: true`. Structural failures (bad arguments, unknown tools)
-carry only `{ok:false, code, error}` text. Action/executor failures carry the full
+carry only `{ok:false, code, exitCode, error}` text; `exitCode` mirrors the CLI
+[exit-code mapping](PROTOCOL.md#6-exit-codes) (`aborted` is 1). Action/executor failures carry the full
 partial document in `structuredContent` so the caller can see what happened, plus an
 optional screenshot. A destructive-looking call without confirmation returns
-`{ok:false, code:"confirmation_required", error, retry}` as text; `retry` is the exact
-argument object with `confirm: true`. Codes: `bad_request`, `confirmation_required`,
+`{ok:false, code:"confirmation_required", exitCode:1, error, retry}` as text; `retry` is the exact
+argument object with `confirm: true`. Codes: `aborted`, `bad_request`, `confirmation_required`,
 `not_found`, `stale_key`, `bad_response`, `timeout`, `unauthorized`, `no_bridge`,
-`unreachable`, `device_error`, `internal`.
+`unreachable`, `device_error`, `internal`. `aborted` is a user abort via the HUD (or a
+cancelled request); it is never retried.
 Cancellation does not produce a response, and an unknown tool name is a JSON-RPC
 `-32602` error rather than a tool result.
 
