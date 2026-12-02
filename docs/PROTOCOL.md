@@ -150,6 +150,9 @@ activity configuration changes:
 - `activity` is the latest window/class hint (`pkg/.Class` when known, else `pkg`).
 - Traversal: active window first, then other windows of the same package if reachable.
 - `depth` (default unlimited) truncates the dump.
+- A `/cmd` `tree` op reads the platform tree once: `hash` and the display view (depth/visibleOnly/
+  interactiveOnly) come from the same full dump; only `includeActions:true`, or a dump truncated at
+  the node cap, needs a second platform read. The `/tree` endpoint always reads once.
 
 ## 3. Selectors — evaluated in Termux, never on the device
 

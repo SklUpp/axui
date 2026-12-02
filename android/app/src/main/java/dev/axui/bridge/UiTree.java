@@ -31,6 +31,17 @@ final class UiTree {
     static JSONObject dump(AccessibilityService service, int maxDepth, boolean visibleOnly,
                            boolean interactiveOnly, boolean includeActions,
                            String hintPkg, String hintCls) {
+        return dump(service, maxDepth, visibleOnly, interactiveOnly, includeActions,
+                hintPkg, hintCls, null);
+    }
+
+    /**
+     * knownHash reuses a hash already computed from the same root, so a display
+     * pass does not walk the Android tree a second time for it. Null computes it.
+     */
+    static JSONObject dump(AccessibilityService service, int maxDepth, boolean visibleOnly,
+                           boolean interactiveOnly, boolean includeActions,
+                           String hintPkg, String hintCls, String knownHash) {
         AccessibilityNodeInfo root = activeRoot(service);
         if (root == null) {
             return null;
@@ -70,8 +81,70 @@ final class UiTree {
             }
         }
         Json.put(tree, "root", rootJson);
-        Json.put(tree, "hash", hash(root, display));
+        Json.put(tree, "hash", knownHash != null ? knownHash : hash(root, display));
         return tree;
+    }
+
+    /**
+     * Display view of an unpruned, action-free dump. Applies depth, visibleOnly
+     * and interactiveOnly in memory instead of a second Android traversal.
+     * Returns null when the source hit MAX_NODES: the display pass has its own
+     * node budget, so a truncated source cannot be pruned to the same node set.
+     * Mutates and returns the given tree (its root is replaced).
+     */
+    static JSONObject prune(JSONObject tree, int maxDepth, boolean visibleOnly,
+                            boolean interactiveOnly) {
+        JSONObject root = tree.optJSONObject("root");
+        if (root == null || countNodes(root) >= MAX_NODES) {
+            return null;
+        }
+        pruneNode(root, maxDepth, visibleOnly);
+        if (interactiveOnly) {
+            JSONObject filtered = filterInteractive(root, true);
+            if (filtered != null) {
+                root = filtered;
+            }
+        }
+        Json.put(tree, "root", root);
+        return tree;
+    }
+
+    private static int countNodes(JSONObject node) {
+        int count = 1;
+        JSONArray children = node.optJSONArray("children");
+        if (children != null) {
+            for (int i = 0; i < children.length(); i++) {
+                JSONObject child = children.optJSONObject(i);
+                if (child != null) {
+                    count += countNodes(child);
+                    if (count >= MAX_NODES) {
+                        return count;
+                    }
+                }
+            }
+        }
+        return count;
+    }
+
+    /** Mirrors node(): the root is forced, descendants follow visibleOnly. */
+    private static void pruneNode(JSONObject node, int maxDepth, boolean visibleOnly) {
+        int depth = node.optInt("depth", 0);
+        JSONArray kept = Json.arr();
+        JSONArray children = node.optJSONArray("children");
+        if (children != null && depth < MAX_DEPTH && (maxDepth < 0 || depth < maxDepth)) {
+            for (int i = 0; i < children.length(); i++) {
+                JSONObject child = children.optJSONObject(i);
+                if (child == null) {
+                    continue;
+                }
+                if (visibleOnly && !child.optBoolean("visible")) {
+                    continue;
+                }
+                pruneNode(child, maxDepth, visibleOnly);
+                Json.add(kept, child);
+            }
+        }
+        Json.put(node, "children", kept);
     }
 
     /**

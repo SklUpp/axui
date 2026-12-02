@@ -191,8 +191,13 @@ final class Actions {
 
     JSONObject tree(int maxDepth, boolean visibleOnly, boolean interactiveOnly,
                     boolean includeActions) {
+        return tree(maxDepth, visibleOnly, interactiveOnly, includeActions, null);
+    }
+
+    private JSONObject tree(int maxDepth, boolean visibleOnly, boolean interactiveOnly,
+                            boolean includeActions, String knownHash) {
         return UiTree.dump(service, maxDepth, visibleOnly, interactiveOnly, includeActions,
-                service.lastPkg(), service.lastEventClass());
+                service.lastPkg(), service.lastEventClass(), knownHash);
     }
 
     private Result ping() {
@@ -304,9 +309,15 @@ final class Actions {
         if (!visibleOnly && !interactiveOnly && depth < 0 && !includeActions) {
             display = full;
         } else {
-            display = tree(depth, visibleOnly, interactiveOnly, includeActions);
+            // One Android read serves the hash and the display view; the second
+            // traversal is only needed when actions must be read or the full
+            // dump was truncated by MAX_NODES.
+            display = includeActions ? null : UiTree.prune(full, depth, visibleOnly, interactiveOnly);
             if (display == null) {
-                return Result.fail("device_error", "no active window");
+                display = tree(depth, visibleOnly, interactiveOnly, includeActions, currentHash);
+                if (display == null) {
+                    return Result.fail("device_error", "no active window");
+                }
             }
         }
         Json.put(display, "hash", currentHash);
