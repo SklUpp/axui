@@ -35,7 +35,7 @@ ax auto "open com.android.settings; click Wi-Fi" --json
 ax screenshot --scale 0.5 -o shot.png
 ```
 
-`ax auto` is deterministic: it locates targets in the tree, scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; input is locked for the run by default (`--no-lock` opts out); `--shot-on-fail` saves a PNG on failure. `--app` launches first; `--hud` adds a small floating `ax: …` HUD with **Abort**; plain runs show no HUD. Abort stops the run with exit 1 and `code:"aborted"`, removes the HUD, and releases the lock.
+`ax auto` is deterministic: it locates targets in the tree, scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; `--lock` blocks user input for the run; `--shot-on-fail` saves a PNG on failure. `--app` launches first; `--hud` adds a small floating `ax: …` HUD with **Abort**; plain runs show no HUD. Abort stops the run with exit 1 and `code:"aborted"`, removes the HUD, and releases the lock.
 
 ## Agents (MCP)
 

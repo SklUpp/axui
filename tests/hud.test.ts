@@ -90,27 +90,26 @@ describe("ax HUD", () => {
     expect(fake.state.aborted).toBe(false);
   });
 
-  test("auto locks input by default and releases it", async () => {
+  test("auto --lock locks input and releases it", async () => {
     const fake = await bridge();
-    const result = await runCli(["auto", "open com.example.app", "--json"], envFor(fake));
+    const result = await runCli(["auto", "open com.example.app", "--lock", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     expect(fake.state.lockSets).toBeGreaterThan(0);
     expect(fake.state.lock).toBeNull();
   });
 
-  test("--no-lock skips the input lock", async () => {
+  test("auto without --lock does not lock", async () => {
     const fake = await bridge();
-    const result = await runCli(["auto", "open com.example.app", "--no-lock", "--json"], envFor(fake));
+    const result = await runCli(["auto", "open com.example.app", "--json"], envFor(fake));
     expect(result.code).toBe(0);
     expect(fake.state.lockSets).toBe(0);
   });
 
-  test("default lock falls back unlocked when the overlay is unavailable", async () => {
+  test("--no-lock wins over --lock", async () => {
     const fake = await bridge();
-    fake.state.lockFails = true;
-    const result = await runCli(["auto", "open com.example.app", "--json"], envFor(fake));
+    const result = await runCli(["auto", "open com.example.app", "--lock", "--no-lock", "--json"], envFor(fake));
     expect(result.code).toBe(0);
-    expect(result.stderr).toContain("lock unavailable");
+    expect(fake.state.lockSets).toBe(0);
   });
 
   test("explicit --lock fails when the overlay is unavailable", async () => {

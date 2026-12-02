@@ -105,10 +105,6 @@ export interface LockedRunOptions {
   /** Unlock handler on SIGINT/SIGTERM before the process exits. */
   signals?: boolean;
   onLocked?: (state: LockState) => void;
-  /** Continue unlocked when the lock cannot be acquired (default-on runs). */
-  fallbackUnlocked?: boolean;
-  /** Called with the acquisition error when fallbackUnlocked takes over. */
-  onLockSkipped?: (err: unknown) => void;
   onUnlocked?: () => void;
   onUnlockError?: (err: unknown) => void;
 }
@@ -141,18 +137,11 @@ export async function withLock<T>(
     process.on("SIGTERM", onTerm);
   }
   try {
-    let state: LockState;
-    try {
-      state = await inputLock(client, {
-        on: true,
-        ...(opts.message === undefined ? {} : { message: opts.message }),
-        ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
-      });
-    } catch (err) {
-      if (opts.fallbackUnlocked !== true) throw err;
-      opts.onLockSkipped?.(err);
-      return await fn();
-    }
+    const state = await inputLock(client, {
+      on: true,
+      ...(opts.message === undefined ? {} : { message: opts.message }),
+      ...(opts.timeoutMs === undefined ? {} : { timeoutMs: opts.timeoutMs }),
+    });
     try {
       opts.onLocked?.(state);
       return await fn();

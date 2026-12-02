@@ -72,10 +72,9 @@ and typing work without them — but `launch` reliability depends on both.
 ongoing notification to "Input locked — automation running" with an **Unlock** action.
 The overlay prefers the accessibility-overlay window type (no extra permission) and falls
 back to the `SYSTEM_ALERT_WINDOW` application overlay; if neither is accepted the op fails
-with `unsupported`. `ax auto` and `ax flow run` lock input by default and unlock in a `finally`
-(including errors and SIGINT/SIGTERM); `--no-lock` runs without the overlay. If the
-overlay is unavailable, the default lock is skipped with a warning, while an explicit
-`--lock` fails the run.
+with `unsupported`. `ax auto --lock` and `ax flow run --lock` wrap a run the same way and
+unlock in a `finally` (including errors and SIGINT/SIGTERM). `--no-lock` wins over
+`--lock`; a refused lock fails the run.
 
 - **Immediate.** `lock` is answered off the device-op queue, like `disable`: the response
   is written only after the window manager has accepted the overlay, so `locked:true` in

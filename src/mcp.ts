@@ -441,7 +441,7 @@ const TOOLS: ToolDef[] = [
         maxActions: INTEGER,
         timeoutMs: INTEGER,
         keep: BOOLEAN,
-        lock: { type: "boolean", description: "Lock input for the run (default true; pass false for gestures)." },
+        lock: BOOLEAN,
         captureOnFail: BOOLEAN,
         confirm: BOOLEAN,
       },
@@ -508,7 +508,7 @@ const TOOLS: ToolDef[] = [
         file: STRING,
         vars: { type: "object", additionalProperties: STRING },
         confirm: BOOLEAN,
-        lock: { type: "boolean", description: "Lock input for the run (default true)." },
+        lock: BOOLEAN,
       },
       ["file"],
     ),
@@ -1351,8 +1351,7 @@ async function callTool(
           );
         }
       }
-      // Lock input by default; agents that need gestures pass lock:false.
-      const lock = boolArg(args, "lock") !== false && !dryRun;
+      const lock = boolArg(args, "lock") === true && !dryRun;
       const captureOnFail = boolArg(args, "captureOnFail") !== false;
       const run = (): Promise<DoResult> => runDo(client, {
         ...(goal === undefined ? {} : { goal }),
@@ -1564,7 +1563,7 @@ async function callTool(
           );
         }
       }
-      const lock = boolArg(args, "lock") !== false;
+      const lock = boolArg(args, "lock") === true;
       const runFlowLocked = () => runFlow(client, file, {
         json: false,
         vars,

@@ -160,8 +160,8 @@ export const SCHEMA: SchemaDoc = {
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
-        { name: "lock", type: "boolean", note: "block user input until the run ends (default); --no-lock opts out" },
-        { name: "no-lock", type: "boolean", note: "run without blocking user input" },
+        { name: "lock", type: "boolean", note: "block user input until the run ends" },
+        { name: "no-lock", type: "boolean", note: "do not block user input (wins over --lock)" },
         { name: "hud", type: "boolean", note: "show the Abort HUD for this run" },
         { name: "no-hud", type: "boolean", note: "never show the HUD" },
         { name: "timeout", type: "number", default: 30000 },
@@ -193,8 +193,8 @@ export const SCHEMA: SchemaDoc = {
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
       flags: [
-        { name: "lock", type: "boolean", note: "run: block user input until the run ends (default); --no-lock opts out" },
-        { name: "no-lock", type: "boolean", note: "run: do not block user input" },
+        { name: "lock", type: "boolean", note: "run: block user input until the run ends" },
+        { name: "no-lock", type: "boolean", note: "run: do not block user input (wins over --lock)" },
         { name: "hud", type: "boolean", note: "run: show the Abort HUD" },
         { name: "no-hud", type: "boolean", note: "run: never show the HUD" },
         { name: "app", type: "string", note: "run: launch this package or label first" },

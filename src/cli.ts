@@ -87,11 +87,11 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
                                            --depth/--interactive/--since require --full
   ax act <action> [target flags] [--json]  one verified action
   ax act --steps '<json|@file|->' [--json] ordered device-side steps in one round trip
-  ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
             [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
-  ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
+  ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
   ax script <file.js> [args...]
@@ -312,14 +312,14 @@ function describeLock(state: LockState): string {
 }
 
 /** stderr note used by `do/flow --lock`; also reports an unlock failure. */
-function lockNotes(quiet = false): {
+function lockNotes(): {
   onLocked: (state: LockState) => void;
   onUnlocked: () => void;
   onUnlockError: (err: unknown) => void;
 } {
   return {
-    onLocked: (state) => { if (!quiet) log(`lock: ${describeLock(state)}`); },
-    onUnlocked: () => { if (!quiet) log("lock: input unlocked"); },
+    onLocked: (state) => log(`lock: ${describeLock(state)}`),
+    onUnlocked: () => log("lock: input unlocked"),
     onUnlockError: (err) => log(`lock: unlock failed: ${err instanceof Error ? err.message : String(err)}`),
   };
 }
@@ -1671,9 +1671,8 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   if (withinRaw === "") throw new UsageError("--within needs a selector");
   const app = flagValue(parsed.flags, "app");
   if (app === "") throw new UsageError("--app needs a package or label");
-  const explicitLock = hasFlag(parsed.flags, "lock");
-  // Input lock is on by default; --no-lock opts out for runs that need the screen.
-  const lock = !hasFlag(parsed.flags, "no-lock");
+  // Input lock is opt-in: --lock blocks user touches for the run.
+  const lock = hasFlag(parsed.flags, "lock") && !hasFlag(parsed.flags, "no-lock");
   const hud = !hasFlag(parsed.flags, "no-hud") && hasFlag(parsed.flags, "hud");
   const opts: FlowOptions = {
     json: hasFlag(parsed.flags, "json"),
@@ -1688,16 +1687,7 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   };
   const run = (): Promise<number> => mod.runFlow(client, file, opts);
   const code = lock
-    ? await withLock(
-        client,
-        {
-          ...lockNotes(!explicitLock),
-          signals: !hud,
-          fallbackUnlocked: !explicitLock,
-          onLockSkipped: (err) => log(`lock unavailable (${String(err)}); continuing unlocked`),
-        },
-        run,
-      )
+    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
     : await run();
   return Number.isInteger(code) ? code : 0;
 }
@@ -1805,10 +1795,9 @@ async function cmdAuto(rest: string[]): Promise<number> {
   if (journal === "") throw new UsageError("--journal needs a path");
   const sid = flagValue(parsed.flags, "sid");
   const nodeKey = flagValue(parsed.flags, "node");
-  const explicitLock = hasFlag(parsed.flags, "lock");
   const dryRun = hasFlag(parsed.flags, "dry-run");
-  // Input lock is on by default; --no-lock opts out for runs that need the screen.
-  const lock = !hasFlag(parsed.flags, "no-lock") && !dryRun;
+  // Input lock is opt-in: --lock blocks user touches for the run.
+  const lock = !dryRun && hasFlag(parsed.flags, "lock") && !hasFlag(parsed.flags, "no-lock");
   if (dryRun && hasFlag(parsed.flags, "lock")) log("lock: skipped during --dry-run");
   // The HUD is opt-in: a short run must not flash a second overlay.
   const hud = !dryRun && !hasFlag(parsed.flags, "no-hud") && hasFlag(parsed.flags, "hud");
@@ -1837,16 +1826,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     ...(nodeKey === undefined ? {} : { node: nodeKey }),
   });
   const result = lock && !dryRun
-    ? await withLock(
-        client,
-        {
-          ...lockNotes(!explicitLock),
-          signals: !hud,
-          fallbackUnlocked: !explicitLock,
-          onLockSkipped: (err) => log(`lock unavailable (${String(err)}); continuing unlocked`),
-        },
-        run,
-      )
+    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
     : await run();
   if (result.code === "aborted" && hasFlag(parsed.flags, "json")) log("aborted by user");
   let shotPath: string | undefined;

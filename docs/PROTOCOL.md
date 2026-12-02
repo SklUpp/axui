@@ -346,10 +346,9 @@ Protocol v3 additionally uses the `device_error` detail `unsupported_action` (AP
   "Input: not locked".
 
 `ax lock` exits 0 with one JSON document (`--json`) or a stderr note; a device refusal is
-exit 1 and an unreachable bridge exit 3. `ax auto` and `ax flow run` lock by default before the first action and unlock in a
-`finally`, including errors and SIGINT/SIGTERM (exit 130/143 after unlocking); `--no-lock`
-skips the overlay, and `--dry-run` never locks. An explicit `--lock` fails when the overlay
-is unavailable, while the default lock falls back with a warning.
+exit 1 and an unreachable bridge exit 3. `ax auto --lock` and `ax flow run --lock` lock before the first action and unlock in a
+`finally`, including errors and SIGINT/SIGTERM (exit 130/143 after unlocking); `--dry-run`
+never locks. A refused lock fails the run.
 
 ### 4.4 `hud` and `abort` (v3.3, axbridge 0.3.0+)
 
@@ -480,10 +479,10 @@ without one, only the primary selector is attempted. Limits are `--max-actions` 
 unless the goal says so, and never presses back/home. It will change device settings when the goal
 explicitly asks.
 
-`--dry-run` prints the planned flow without acting; runs lock
-input before the first action by default and unlock in a `finally`, including errors and SIGINT/SIGTERM.
+`--dry-run` prints the planned flow without acting; `--lock` locks
+input before the first action and unlocks in a `finally`, including errors and SIGINT/SIGTERM.
 `--hud` shows the persistent status bar; plain runs do not show the HUD and
-`--no-hud` disables it. `auto`/`flow run` lock input by default; `--no-lock` opts out. With `--app` the app is launched first; when the HUD is enabled it appears after
+`--no-hud` disables it. With `--app` the app is launched first; when the HUD is enabled it appears after
 the launch, and its text follows each step (`step i/n: action target`). Before every step and every ~300 ms
 while waiting, the client polls `abort`; local wait loops (selector waits, sleep, retries) stop within one poll, while a bridge call already in flight (launch, `act` verification) finishes before the abort is observed. An abort stops the run, prints `aborted by user`
 to stderr, exits `1` with `code:"aborted"`, and still removes the HUD, clears the abort
