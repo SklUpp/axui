@@ -19,6 +19,30 @@ export const SETTINGS = "com.android.settings";
 export const SERVICE_PKG = "dev.axui.bridge";
 export const TOKEN = "0123456789abcdef";
 
+/** Op list advertised by the real bridge (Actions.OPS). */
+export const OPS: OpName[] = [
+  "ping",
+  "tree",
+  "click",
+  "setText",
+  "swipe",
+  "gesture",
+  "key",
+  "launch",
+  "currentApp",
+  "screenshot",
+  "clipboard",
+  "apps",
+  "idle",
+  "act",
+  "windows",
+  "batch",
+  "disable",
+  "lock",
+  "hud",
+  "abort",
+];
+
 export interface FakeState {
   pkg: string;
   screen:
@@ -538,6 +562,12 @@ function isInteractive(n: UiNode): boolean {
   return n.clickable || n.longClickable || n.scrollable || n.editable;
 }
 
+/** Mirrors UiTree.dump: depth counts from the root, depth 0 keeps only the root. */
+function pruneDepth(n: UiNode, maxDepth: number): UiNode {
+  if (n.depth >= maxDepth) return { ...n, children: [] };
+  return { ...n, children: n.children.map((child) => pruneDepth(child, maxDepth)) };
+}
+
 function filterInteractive(n: UiNode, keepSelf: boolean): UiNode | null {
   const children: UiNode[] = [];
   for (const child of n.children) {
@@ -858,13 +888,17 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       const interactiveOnly = boolOf(args, "interactiveOnly") === true;
       const includeActions = boolOf(args, "includeActions") === true;
       const since = textOf(args, "since");
+      const depth = numOf(args, "depth");
+      if (depth !== undefined && (!Number.isInteger(depth) || depth < 0)) {
+        return { ok: false, code: "bad_request", error: "depth must be >= 0" };
+      }
       const full = buildTree(state, false, false);
       if (since !== undefined && since === full.hash) {
         rememberSnapshot(state, full.hash, labelMap(full.root));
         return { ok: true, value: { unchanged: true, hash: full.hash } };
       }
       let display: TreeInfo;
-      if (!visibleOnly && !interactiveOnly && !includeActions) {
+      if (!visibleOnly && !interactiveOnly && !includeActions && depth === undefined) {
         display = full;
       } else {
         display = buildTree(state, visibleOnly, includeActions);
@@ -875,6 +909,7 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
         const previous = state.treeSnapshots.get(since);
         if (previous) delta = treeDelta(previous, labelMap(full.root), since);
       }
+      if (depth !== undefined) display = { ...display, root: pruneDepth(display.root, depth) };
       if (interactiveOnly) {
         const filtered = filterInteractive(display.root, true);
         display = { ...display, root: filtered ?? display.root, hash };
@@ -1328,6 +1363,8 @@ export interface FakeBridge {
   events: Event[];
   /** Total `/events/stream` connections accepted (test observable). */
   streamConnections: number;
+  /** Total `/events/stream` requests answered 503 busy (test observable). */
+  busyStreamAnswers: number;
   emit(kind: Event["kind"], data: Record<string, unknown>): Event;
   /** Simulates a rotation/resize and emits the matching configuration event. */
   rotate(width: number, height: number, rotation: number, density?: number, fold?: string): Event;
@@ -1344,6 +1381,10 @@ export interface FakeBridgeOptions {
   sseHeartbeatMs?: number;
   /** Close a stream after this many data frames (reconnect test hook). */
   sseDropAfter?: number;
+  /** Answer the first `/events/stream` request with 503 busy (client retry test hook). */
+  sseBusyOnce?: boolean;
+  /** Delay this op before answering so `/cmd` timeoutMs can be exercised. */
+  slowOp?: { op: OpName; ms: number };
   manufacturer?: string;
   brand?: string;
 }
@@ -1363,8 +1404,11 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
   const sseDisabled = opts.sseDisabled === true;
   const sseHeartbeatMs = Math.max(10, opts.sseHeartbeatMs ?? 15000);
   const sseDropAfter = opts.sseDropAfter ?? 0;
+  const slowOp = opts.slowOp;
+  let sseBusyOnce = opts.sseBusyOnce === true;
   let activeStreams = 0;
   let streamConnections = 0;
+  let busyStreamAnswers = 0;
   const events: Event[] = [];
   const waiters = new Set<() => void>();
   let nextId = 1;
@@ -1479,10 +1523,10 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
     idleTimeout: 60,
     async fetch(req) {
       const url = new URL(req.url);
-      if (url.pathname === "/") return json({ name: "axbridge", version, ops: [] });
       if (req.headers.get("x-ax-token") !== token) {
         return json({ ok: false, code: "unauthorized", error: "bad token" }, 401);
       }
+      if (url.pathname === "/") return json({ name: "axbridge", version, ops: OPS });
       if (url.pathname === "/health" && req.method === "GET") {
         const health: Health = {
           ok: true,
@@ -1506,14 +1550,40 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
         return json(health);
       }
       if (url.pathname === "/tree" && req.method === "GET") {
+        const rawDepth = url.searchParams.get("depth");
+        let depth: number | undefined;
+        if (rawDepth !== null && rawDepth !== "") {
+          const parsed = Number(rawDepth);
+          if (!Number.isInteger(parsed)) {
+            return json({ ok: false, code: "bad_request", error: "depth must be an integer" }, 400);
+          }
+          if (parsed < 0) {
+            return json({ ok: false, code: "bad_request", error: "depth must be >= 0" }, 400);
+          }
+          depth = parsed;
+        }
         const visibleOnly = url.searchParams.get("visibleOnly") !== "false";
-        return json({ ok: true, value: buildTree(state, visibleOnly), ms: 1 });
+        const includeActions = url.searchParams.get("includeActions") === "true";
+        const interactiveOnly = url.searchParams.get("interactiveOnly") === "true";
+        let value = buildTree(state, visibleOnly, includeActions);
+        if (depth !== undefined) value = { ...value, root: pruneDepth(value.root, depth) };
+        if (interactiveOnly) {
+          const filtered = filterInteractive(value.root, true);
+          value = { ...value, root: filtered ?? value.root };
+        }
+        return json({ ok: true, value, ms: 1 });
       }
       if (url.pathname === "/events/stream" && req.method === "GET") {
         if (sseDisabled) {
           return json({ ok: false, code: "not_found", error: "no event stream" }, 404);
         }
+        if (sseBusyOnce) {
+          sseBusyOnce = false;
+          busyStreamAnswers++;
+          return json({ ok: false, code: "busy", error: "too many event streams" }, 503);
+        }
         if (activeStreams >= 8) {
+          busyStreamAnswers++;
           return json({ ok: false, code: "busy", error: "too many event streams" }, 503);
         }
         activeStreams++;
@@ -1622,6 +1692,21 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
         }
         const args =
           cmd.args && typeof cmd.args === "object" ? (cmd.args as Record<string, unknown>) : {};
+        // Real /cmd clamps timeoutMs to 1..60000 and answers 504 on overrun. Only
+        // explicitly hooked ops are delayed; synchronous fake ops always finish.
+        const requestedTimeout = numOf(cmd, "timeoutMs");
+        const timeoutMs = Math.min(Math.max(requestedTimeout ?? 10000, 1), 60000);
+        if (slowOp !== undefined && op === slowOp.op) {
+          const { promise, resolve } = Promise.withResolvers<void>();
+          setTimeout(resolve, Math.min(slowOp.ms, timeoutMs));
+          await promise;
+          if (timeoutMs < slowOp.ms) {
+            return json(
+              { ok: false, code: "timeout", error: "command timed out", ms: Date.now() - started },
+              504,
+            );
+          }
+        }
         if (op === "launch" && typeof args.pkg !== "string") {
           return json({ ok: false, code: "not_found", error: "package not launchable" }, 200);
         }
@@ -1652,6 +1737,9 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
     events,
     get streamConnections() {
       return streamConnections;
+    },
+    get busyStreamAnswers() {
+      return busyStreamAnswers;
     },
     emit,
     rotate(width: number, height: number, rotation: number, density?: number, fold?: string) {
