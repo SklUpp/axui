@@ -611,7 +611,10 @@ public final class MainActivity extends Activity {
 
     private void openAccessibilitySettings() {
         try {
-            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            // Separate task: returning from Settings must not strand MainActivity under it,
+            // and later `launch` calls bring the bridge task forward normally.
+            startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } catch (ActivityNotFoundException e) {
             Toast.makeText(this, R.string.status_hint, Toast.LENGTH_LONG).show();
         }
