@@ -46,7 +46,7 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
-| `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm`, `allowPermissions` |
+| `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm`, `allowPermissions`, `timeoutMs` |
 
 Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) and an `outputSchema`. Every `outputSchema` root is
@@ -186,7 +186,9 @@ Obtain explicit user approval before setting it.
 
 ### `ax_service`
 
-- `status` — bridge/service health.
+- `status` — bridge/service health, including `overlay`, `foreground`, and
+  `notifications` (`enabled`, `channel`, `importance`, `importanceName`). Use it to
+  diagnose why `ax_app` does not bring an app forward.
 - `lock` / `unlock` — full-screen input overlay. `lock` accepts `message` and
   `timeoutMs` (1..600000). Use it only when the user asked to block input, and always
   unlock when the run ends. `unlock` requires `confirm: true`.
