@@ -9,6 +9,7 @@ import { buildScreen, renderScreen } from "../src/screen.ts";
 import type { TreeInfo, UiNode } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
+const PACKAGE_VERSION = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
 const BASE_ENV = process.env as Record<string, string | undefined>;
 
 interface CliResult {
@@ -263,7 +264,7 @@ describe("schema", () => {
     expect(result.stderr).toBe("");
     const doc = jsonDoc(result.stdout);
     expect(doc.name).toBe("ax");
-    expect(doc.version).toBe("0.1.0");
+    expect(doc.version).toBe(PACKAGE_VERSION);
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
     expect(names).toHaveLength(21);

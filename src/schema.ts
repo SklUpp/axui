@@ -99,9 +99,11 @@ const ACT_TARGET_FLAGS: SchemaFlag[] = [
   { name: "at", type: "string", note: "x,y screen coordinates" },
 ];
 
+import { VERSION } from "./version.ts";
+
 export const SCHEMA: SchemaDoc = {
   name: "ax",
-  version: "0.1.0",
+  version: VERSION,
   exitCodes: {
     "0": "ok",
     "1": "device or operation error or user abort (aborted); never retried when aborted",
