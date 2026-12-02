@@ -401,6 +401,9 @@ ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock use
 ax disable [--json]                      shut the bridge down (stop switch)
 ax watch [--interval 400] [--count N] [--json]   stream events (falls back to long-poll)
 ax clipboard [get | set <text>] [--json]
+
+On Android 10+ a background accessibility service may read an empty clip; `get`
+returns `""` and `set` still writes (best effort, no error).
 ax shell
 ax schema
 ax mcp
