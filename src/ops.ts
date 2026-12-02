@@ -2,6 +2,7 @@
 // Functions here return data; they never print. Human/JSON rendering is the
 // caller's job so `--json` stays pure.
 import { BridgeClient } from "./client.ts";
+import { expectOf } from "./api.ts";
 import { AxSelect, treeFromValue } from "./select.ts";
 import type {
   ActArgs,
@@ -338,10 +339,6 @@ export class HudSession {
   }
 }
 
-function expectOf(node: UiNode): Expect {
-  return { text: node.text, id: node.id, cls: node.cls, bounds: node.bounds };
-}
-
 function boundsFromValue(value: unknown): Bounds | null {
   if (!Array.isArray(value) || value.length !== 4) return null;
   const [l, t, r, b] = value;
@@ -626,6 +623,34 @@ export async function swipe(
   const res = await client.call("swipe", { x1, y1, x2, y2, ms });
   checkResult(res);
   return { ms: res.ms };
+}
+
+/**
+ * Swipe endpoints along one axis: offset = span/divisor from the center.
+ * `minOffset` clamps the (normally non-negative) offset; omit it for no clamp.
+ */
+export function swipePoints(
+  bounds: Bounds,
+  direction: "up" | "down" | "left" | "right",
+  divisor: number,
+  minOffset?: number,
+): { x1: number; y1: number; x2: number; y2: number } {
+  const [left, top, right, bottom] = bounds;
+  const cx = Math.round((left + right) / 2);
+  const cy = Math.round((top + bottom) / 2);
+  const horizontal = direction === "left" || direction === "right";
+  const raw = Math.round((horizontal ? right - left : bottom - top) / divisor);
+  const offset = minOffset === undefined ? raw : Math.max(minOffset, raw);
+  switch (direction) {
+    case "up":
+      return { x1: cx, y1: cy + offset, x2: cx, y2: cy - offset };
+    case "down":
+      return { x1: cx, y1: cy - offset, x2: cx, y2: cy + offset };
+    case "left":
+      return { x1: cx + offset, y1: cy, x2: cx - offset, y2: cy };
+    case "right":
+      return { x1: cx - offset, y1: cy, x2: cx + offset, y2: cy };
+  }
 }
 
 export async function pressKey(client: BridgeClient, name: KeyName): Promise<{ name: KeyName }> {

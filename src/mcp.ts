@@ -15,6 +15,7 @@ import {
   currentApp,
   disableBridge,
   dumpTree,
+  findBySid,
   idle,
   inputLock,
   launchApp,
@@ -22,17 +23,18 @@ import {
   screenshot,
   sleep,
   swipe,
+  swipePoints,
   treeQuery,
   typeText,
   waitForSelector,
   type CropRect,
   type TypedResult,
 } from "./ops.ts";
-import { AxSelect, type SelectorEntry } from "./select.ts";
+import { AxSelect, treeContainsText, type SelectorEntry } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
 import { runFlow } from "./flow.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
-import { AmbiguousError, candidateViews, resolveCandidates } from "./recover.ts";
+import { AmbiguousError, candidateViews, findByKey, resolveCandidates } from "./recover.ts";
 import { UsageError } from "./args.ts";
 import { buildScreen, type BriefNode } from "./screen.ts";
 import type {
@@ -40,7 +42,6 @@ import type {
   ActArgs,
   ActResult,
   ActVerify,
-  Bounds,
   Condition,
   Expect,
   KeyName,
@@ -48,7 +49,6 @@ import type {
   ScrollDirection,
   Selector,
   TreeInfo,
-  UiNode,
 } from "./types.ts";
 
 const PROTOCOL_VERSION = "2025-06-18";
@@ -923,24 +923,6 @@ function verifyFromArgs(args: Record<string, unknown>): ActVerify | undefined {
   return verify;
 }
 
-function findByKey(node: UiNode, key: string): UiNode | null {
-  if (node.key === key) return node;
-  for (const child of node.children) {
-    const found = findByKey(child, key);
-    if (found) return found;
-  }
-  return null;
-}
-
-function treeContainsText(node: UiNode, needle: string): boolean {
-  const haystack = `${node.text}\n${node.desc}`;
-  if (haystack.includes(needle)) return true;
-  for (const child of node.children) {
-    if (treeContainsText(child, needle)) return true;
-  }
-  return false;
-}
-
 function verifyHolds(tree: TreeInfo, verify: ActVerify): boolean {
   if (verify.goneKey !== undefined && findByKey(tree.root, verify.goneKey) !== null) return false;
   if (verify.appearText !== undefined && !treeContainsText(tree.root, verify.appearText)) return false;
@@ -1055,24 +1037,6 @@ async function actOnSelector(
   );
 }
 
-function swipePoints(bounds: Bounds, direction: SwipeDirection): { x1: number; y1: number; x2: number; y2: number } {
-  const [left, top, right, bottom] = bounds;
-  const cx = Math.round((left + right) / 2);
-  const cy = Math.round((top + bottom) / 2);
-  const dx = Math.round((right - left) / 3);
-  const dy = Math.round((bottom - top) / 3);
-  switch (direction) {
-    case "up":
-      return { x1: cx, y1: cy + dy, x2: cx, y2: cy - dy };
-    case "down":
-      return { x1: cx, y1: cy - dy, x2: cx, y2: cy + dy };
-    case "left":
-      return { x1: cx + dx, y1: cy, x2: cx - dx, y2: cy };
-    case "right":
-      return { x1: cx - dx, y1: cy, x2: cx + dx, y2: cy };
-  }
-}
-
 function requireSwipeDirection(raw: string | undefined): SwipeDirection {
   const found = SWIPE_DIRECTIONS.find((candidate) => candidate === raw);
   if (!found) throw new OpError("bad_request", `direction must be one of ${SWIPE_DIRECTIONS.join(", ")}`);
@@ -1148,7 +1112,7 @@ async function performAct(
   if (action === "swipe") {
     const direction = requireSwipeDirection(strArg(args, "direction"));
     const tree = await dumpTree(client);
-    const points = swipePoints(tree.root.bounds, direction);
+    const points = swipePoints(tree.root.bounds, direction, 3);
     const result = await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
     detail.direction = direction;
     detail.ms = result.ms;
@@ -1273,17 +1237,6 @@ async function performAct(
   detail.ms = result.ms;
   if (result.deduped === true) detail.deduped = true;
   return { detail, observed: result.observed };
-}
-
-function findBySid(tree: TreeInfo, sid: string): UiNode | null {
-  const stack: UiNode[] = [tree.root];
-  while (stack.length > 0) {
-    const node = stack.pop();
-    if (!node) continue;
-    if (node.sid === sid) return node;
-    for (const child of node.children) stack.push(child);
-  }
-  return null;
 }
 
 function captureScaleArg(raw: unknown): number | undefined {

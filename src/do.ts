@@ -16,6 +16,7 @@ import {
   launchApp,
   scroll,
   swipe,
+  swipePoints,
   typeText,
   waitForSelector,
 } from "./ops.ts";
@@ -338,18 +339,6 @@ function findFocusedEditable(node: UiNode): UiNode | null {
   return null;
 }
 
-function swipePoints(bounds: Bounds, direction: SwipeDirection): { x1: number; y1: number; x2: number; y2: number } {
-  const [l, t, r, b] = bounds;
-  const cx = Math.round((l + r) / 2);
-  const cy = Math.round((t + b) / 2);
-  const wide = Math.max(1, Math.round((r - l) * 0.25));
-  const tall = Math.max(1, Math.round((b - t) * 0.25));
-  if (direction === "up") return { x1: cx, y1: cy + tall, x2: cx, y2: cy - tall };
-  if (direction === "down") return { x1: cx, y1: cy - tall, x2: cx, y2: cy + tall };
-  if (direction === "left") return { x1: cx + wide, y1: cy, x2: cx - wide, y2: cy };
-  return { x1: cx - wide, y1: cy, x2: cx + wide, y2: cy };
-}
-
 function scrollBounds(tree: TreeInfo, within?: Selector): Bounds {
   if (within !== undefined) {
     const scope = AxSelect.first(tree.root, within);
@@ -646,7 +635,7 @@ async function locate(
     if (opts.locked) {
       throw new DoAbort(1, "gestures are unavailable while input is locked; no node scroll changed the screen (disable the lock with --no-lock)");
     }
-    const points = swipePoints(scrollable.bounds, "up");
+    const points = swipePoints(scrollable.bounds, "up", 4, 1);
     await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
     scrolls++;
     const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
@@ -826,7 +815,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             if (!segment.direction) throw new UsageError(`segment ${index + 1}: swipe needs a direction`);
             tree = tree ?? (await dumpTree(client));
             if (within !== undefined) assertScope(tree, within);
-            const points = swipePoints(scrollBounds(tree, within), segment.direction);
+            const points = swipePoints(scrollBounds(tree, within), segment.direction, 4, 1);
             flowSteps.push({ swipe: { ...points, ms: 300 } });
             steps.push({ action: "swipe", target, ok: true, ms: Date.now() - started, verified: false, warnings: stepWarnings });
             break;
@@ -1183,7 +1172,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             if (!verified) throw new DoAbort(1, `unverified: node scroll ${segment.target ?? ""} did not change the screen`);
             break;
           }
-          const points = swipePoints(scrollBounds(tree, within), segment.direction);
+          const points = swipePoints(scrollBounds(tree, within), segment.direction, 4, 1);
           const before = snapshot(tree);
           await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
           const verified = (await pollForChange(client, before, null, false, deadline, checkAborted)).changed;

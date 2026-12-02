@@ -30,6 +30,18 @@ interface SelectorApi {
 
 export const AxSelect = AxSelectRaw as unknown as SelectorApi;
 
+/**
+ * True when any node's text or desc contains the needle. Text and desc are
+ * joined with a newline, so a needle spanning them also matches.
+ */
+export function treeContainsText(node: UiNode, needle: string): boolean {
+  if (`${node.text}\n${node.desc}`.includes(needle)) return true;
+  for (const child of node.children) {
+    if (treeContainsText(child, needle)) return true;
+  }
+  return false;
+}
+
 export function treeFromValue(value: unknown): TreeInfo {
   if (!value || typeof value !== "object") throw new Error("tree op returned no value");
   const rec = value as Record<string, unknown>;

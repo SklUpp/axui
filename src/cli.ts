@@ -56,7 +56,7 @@ import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
 import { AmbiguousError, candidateViews, resolveCandidates } from "./recover.ts";
 import { SCHEMA, canonicalCode, exitCodeFor } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
-import { AxSelect, parseSelectorInput, shorthandSelector } from "./select.ts";
+import { AxSelect, parseSelectorInput, shorthandSelector, treeContainsText } from "./select.ts";
 import type {
   ActAction,
   ActArgs,
@@ -1040,14 +1040,6 @@ function pairFlag(raw: string | undefined, name: string): [number, number] | und
   const [x, y] = values;
   if (x === undefined || y === undefined) throw new UsageError(`--${name} expects x,y`);
   return [x, y];
-}
-
-function treeContainsText(node: UiNode, text: string): boolean {
-  if (node.text.includes(text) || node.desc.includes(text)) return true;
-  for (const child of node.children) {
-    if (treeContainsText(child, text)) return true;
-  }
-  return false;
 }
 
 async function waitVerification(

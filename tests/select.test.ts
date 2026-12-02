@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { assertFlags, flagValue, flagValues, intFlag, numberFlag, numberList, splitArgv, UsageError } from "../src/args.ts";
-import { AxSelect, buildSelector, parseSelectorInput, shorthandSelector, treeFromValue } from "../src/select.ts";
+import { AxSelect, buildSelector, parseSelectorInput, shorthandSelector, treeContainsText, treeFromValue } from "../src/select.ts";
 import type { Selector, TreeInfo, UiNode } from "../src/types.ts";
 
 function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
@@ -291,5 +291,23 @@ describe("tree normalization", () => {
     expect(tree.hash).toBe("");
     expect(tree.root.sid).toBe("");
     expect(tree.root.focused).toBe(false);
+  });
+});
+
+describe("treeContainsText", () => {
+  const root = node({ cls: "android.widget.FrameLayout", key: "0" }, [
+    node({ cls: "android.widget.TextView", key: "0.0", text: "Save", desc: "As draft" }),
+    node({ cls: "android.widget.TextView", key: "0.1", text: "Cancel" }),
+  ]);
+
+  test("matches text and desc on any node", () => {
+    expect(treeContainsText(root, "Save")).toBe(true);
+    expect(treeContainsText(root, "draft")).toBe(true);
+    expect(treeContainsText(root, "Cancel")).toBe(true);
+    expect(treeContainsText(root, "Missing")).toBe(false);
+  });
+
+  test("matches a needle spanning text and desc across the newline join", () => {
+    expect(treeContainsText(root, "Save\nAs")).toBe(true);
   });
 });
