@@ -25,6 +25,10 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: latest
+      - name: bun install
+        run: bun install --frozen-lockfile
+      - name: typecheck
+        run: bun run typecheck
       - name: bun test
         run: bun test
       - name: integration e2e (CLI + runner + flow against the mock bridge)

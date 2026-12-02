@@ -868,9 +868,12 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               tree = tree ?? (await dumpTree(client));
               const selector: Selector = focusedEditableSelector(tree) ?? [];
               if (selector.length === 0) {
-                stepWarnings.push("dry-run: no focused editable field; would type into the focused input");
+                stepWarnings.push(
+                  "dry-run: no focused editable field; type step not planned (focused input may be a password)",
+                );
+              } else {
+                flowSteps.push({ type: { sel: selector, text: segment.text ?? "" } });
               }
-              flowSteps.push({ type: { sel: selector, text: segment.text ?? "" } });
               steps.push({
                 action: "type",
                 target: "",

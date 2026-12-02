@@ -303,8 +303,14 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
     }
     case "type": {
       const body = parseObject(raw[key], `step ${index}.type must be an object`);
+      const sel = body.sel === undefined ? undefined : requireSelector(body.sel, `step ${index}.type.sel`);
+      if (sel !== undefined && sel.length === 0) {
+        throw new FlowError(
+          `step ${index}.type.sel must not be empty; omit sel to type into the focused input`,
+        );
+      }
       step.type = {
-        sel: body.sel === undefined ? undefined : requireSelector(body.sel, `step ${index}.type.sel`),
+        sel,
         key: optionalString(body.key, `step ${index}.type.key`),
         text: requireString(body.text, `step ${index}.type.text`),
         clear: optionalBoolean(body.clear, `step ${index}.type.clear`),
@@ -647,7 +653,9 @@ async function locateTypingTarget(
   onAmbiguous: "fail" | "first" | undefined,
   within: Selector | undefined,
 ): Promise<NodeHandle | null> {
-  if (step.sel) return resolveNode(client, step.sel, "type", onAmbiguous, within);
+  if (step.sel !== undefined && step.sel.length > 0) {
+    return resolveNode(client, step.sel, "type", onAmbiguous, within);
+  }
   if (step.key) {
     const tree = await dumpTree(client);
     const node = locateByKey(tree.root, step.key);

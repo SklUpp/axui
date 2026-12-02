@@ -100,6 +100,22 @@ describe("screenId", () => {
   });
 });
 
+describe("truncation priority", () => {
+  test("keeps visible nodes ahead of offscreen nodes", () => {
+    const root = rootWith([
+      node({ key: "0.0", cls: "android.widget.Button", clickable: true, bounds: [0, -400, 100, -300] }),
+      node({ key: "0.1", cls: "android.widget.Button", clickable: true, bounds: [0, -200, 100, -100] }),
+      node({ key: "0.2", cls: "android.widget.Button", clickable: true, bounds: [10, 10, 90, 90] }),
+      node({ key: "0.3", cls: "android.widget.Button", clickable: true, bounds: [10, 110, 90, 190] }),
+    ]);
+    const screen = buildScreen(tree(root), { max: 2 });
+    expect(screen.nodes.map((entry) => entry.key)).toEqual(["0.2", "0.3"]);
+    expect(screen.nodes.every((entry) => entry.offscreen === false)).toBe(true);
+    expect(screen.total).toBe(4);
+    expect(screen.truncated).toBe(true);
+  });
+});
+
 describe("offscreen marking", () => {
   test("marks preloaded children outside the scroll viewport without dropping them", () => {
     const root = rootWith([

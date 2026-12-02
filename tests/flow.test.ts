@@ -258,6 +258,15 @@ describe("ax flow", () => {
     expect(bridge.state.screen).toBe("welcome");
   });
 
+  test("rejects a type step with an empty selector", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "bad-type",
+      steps: [{ type: { sel: [], text: "secret" } }],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(2);
+  });
+
   test("rejects a step with two action keys", async () => {
     const { client } = makeClient();
     const flow = {

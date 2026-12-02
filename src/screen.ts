@@ -141,6 +141,8 @@ export function buildScreen(tree: TreeInfo, opts: ScreenOptions = {}): ScreenInf
   };
   walk(tree.root, screenClip);
   const truncated = picked.length > max;
+  const visible = picked.filter((entry) => !entry.offscreen);
+  const offscreen = picked.filter((entry) => entry.offscreen);
   return {
     pkg: tree.pkg,
     activity: tree.activity,
@@ -148,7 +150,7 @@ export function buildScreen(tree: TreeInfo, opts: ScreenOptions = {}): ScreenInf
     screen: tree.screen,
     rotation: tree.rotation,
     ts: tree.ts,
-    nodes: picked.slice(0, max).map(({ node, offscreen }) => toBriefNode(node, offscreen)),
+    nodes: [...visible, ...offscreen].slice(0, max).map(({ node, offscreen }) => toBriefNode(node, offscreen)),
     total: picked.length,
     truncated,
   };

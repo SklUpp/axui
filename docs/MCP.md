@@ -151,8 +151,8 @@ A `goal` or click/long `target` containing a destructive word requires
 `confirm: true` (same `confirmation_required` retry contract as `ax_act`).
 `dryRun: true` bypasses the confirmation gate because it does not touch device state. A
 dry-run `type` without a target plans against the focused editable node (`focused && editable`,
-never an obvious password field) and reports that selector; with none it emits an empty
-selector and a warning.
+never an obvious password field) and reports that selector. With no safe focused field it
+does not add a `type` step to the generated flow and reports a warning instead.
 The check is heuristic and only covers caller-supplied text; resolved on-device labels
 can still surprise it.
 

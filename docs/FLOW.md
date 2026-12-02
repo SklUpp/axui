@@ -61,7 +61,7 @@ Exactly **one** action key per step, plus optional `"id"`, `"onFail"`,
 | `waitFor` | `{ sel, timeoutMs? }` — poll until a selector matches, else fail (exit 4). |
 | `waitGone` | `{ sel, timeoutMs? }` — poll until a selector matches nothing, else fail (exit 4, `selector still present`). |
 | `click` | `{ sel, long?, verifyGone?, verifyPkg?, verifyText?, timeoutMs? }` — click the resolved match (node action, coordinate fallback). A selector with several actionable matches fails as ambiguous unless the step sets `"onAmbiguous":"first"`. With any `verify*` field the click goes through `act` (verify `timeoutMs` clamped to 0..55000) and `verified:false` fails with exit 5. |
-| `type` | `{ sel?, key?, text, clear? }` — set text; omit `sel` to target the focused input. |
+| `type` | `{ sel?, key?, text, clear? }` — set text; `sel` must be non-empty when present; omit `sel` to target the focused input. |
 | `swipe` | `{ x1, y1, x2, y2, ms? }` |
 | `key` | `{ name }` — `back`, `home`, `recents`, … |
 | `assert` | `{ sel?, exists?, gone?, pkg?, timeoutMs? }` — assert node presence (`exists` defaults to `true`), absence (`gone: true` or `exists: false`) and/or the foreground package. Failure exits 5. |

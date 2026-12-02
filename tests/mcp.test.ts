@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PKG, URI_PKG, buildTree, createFakeState, startFakeBridge, type FakeBridge, type FakeState } from "./fake-device.ts";
 import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
+import { BridgeClient } from "../src/client.ts";
+import { runDo } from "../src/do.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -1433,5 +1435,18 @@ describe("gid targets, single-dump gates, and URI launch", () => {
     expect(list(passwordStep.warnings).join(" ")).toContain("no focused editable");
     expect(fake.state.fields.password).toBe("");
     expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_auto dry-run does not plan a type step without a safe focused field", async () => {
+    const fake = await bridge();
+    fake.state.screen = "login";
+    fake.state.focusedKey = "0.2";
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const planned = await runDo(client, {
+      steps: [{ action: "type", text: "secret" }],
+      dryRun: true,
+    });
+    expect(planned.flow.steps.some((step) => "type" in step)).toBe(false);
+    expect(fake.state.fields.password).toBe("");
   }, 20000);
 });
