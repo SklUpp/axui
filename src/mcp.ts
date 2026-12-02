@@ -57,7 +57,7 @@ import type {
 
 const PROTOCOL_VERSION = "2025-06-18";
 const SERVER_NAME = "axui";
-const SERVER_VERSION = "0.1.1";
+const SERVER_VERSION = "0.1.2";
 
 const INSTRUCTIONS =
   "axui drives a real Android device deterministically. Start with ax_inspect (optional query, " +

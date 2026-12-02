@@ -16,7 +16,7 @@ Termux: ax ──HTTP 127.0.0.1:9318──▶ axbridge (AccessibilityService)
 curl -fsSL https://raw.githubusercontent.com/SklUpp/axui/main/scripts/install.sh | bash
 # offline / from a checkout:
 bash scripts/install.sh                       # uses the latest GitHub release
-AXUI_TARBALL=/path/axui-0.1.1.tgz bash scripts/install.sh
+AXUI_TARBALL=/path/axui-0.1.2.tgz bash scripts/install.sh
 # or just the package (after npm publication; no APK download):
 bun install -g axui
 ```
