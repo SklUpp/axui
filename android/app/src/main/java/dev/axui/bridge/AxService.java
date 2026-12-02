@@ -918,6 +918,58 @@ public final class AxService extends AccessibilityService {
         }
     }
 
+    /**
+     * Why the ongoing foreground notification may be invisible, for /health.
+     * Reads system state only; a missing manager or a security exception reports
+     * the notification as disabled instead of failing the request.
+     */
+    JSONObject notificationState() {
+        JSONObject out = Json.obj();
+        try {
+            NotificationManager manager =
+                    (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) {
+                return notificationState(out, false, false, -1, "unknown");
+            }
+            boolean enabled = manager.areNotificationsEnabled();
+            NotificationChannel channel = manager.getNotificationChannel(CHANNEL_ID);
+            int importance = channel == null
+                    ? NotificationManager.IMPORTANCE_NONE
+                    : channel.getImportance();
+            return notificationState(out, enabled, channel != null, importance,
+                    importanceName(importance));
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot read notification state", e);
+            return notificationState(out, false, false, -1, "unknown");
+        }
+    }
+
+    private static JSONObject notificationState(JSONObject out, boolean enabled, boolean channel,
+            int importance, String importanceName) {
+        Json.put(out, "enabled", enabled);
+        Json.put(out, "channel", channel);
+        Json.put(out, "importance", importance);
+        Json.put(out, "importanceName", importanceName);
+        return out;
+    }
+
+    private static String importanceName(int importance) {
+        switch (importance) {
+            case NotificationManager.IMPORTANCE_NONE:
+                return "none";
+            case NotificationManager.IMPORTANCE_MIN:
+                return "min";
+            case NotificationManager.IMPORTANCE_LOW:
+                return "low";
+            case NotificationManager.IMPORTANCE_DEFAULT:
+                return "default";
+            case NotificationManager.IMPORTANCE_HIGH:
+                return "high";
+            default:
+                return "unknown";
+        }
+    }
+
     void touch() {
         lastSeen = System.currentTimeMillis();
     }

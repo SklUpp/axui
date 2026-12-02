@@ -66,6 +66,13 @@ well.
 on one line and `ax doctor` warns when either is off. Neither is a hard failure — tapping
 and typing work without them — but `launch` reliability depends on both.
 
+`/health` also carries `notifications` with `enabled`, `channel`, `importance` and
+`importanceName`; `ax status` adds a `notify … channel=…` line when the bridge sends it.
+Use it to tell a denied `POST_NOTIFICATIONS` grant (`enabled:false`) from a removed or
+OEM-suppressed channel. The channel is created at `IMPORTANCE_LOW`; some OEMs collapse or
+hide low-importance ongoing notifications even when the grant is present, which is not a
+service failure. `ax doctor` does not require the notification.
+
 ### Input lock (blocking user touches)
 
 `ax lock on` paints a full-screen, dark overlay over the current app and switches the

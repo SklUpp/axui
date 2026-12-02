@@ -219,6 +219,14 @@ async function cmdStatus(rest: string[]): Promise<number> {
   const overlay = typeof health.overlay === "boolean" ? (health.overlay ? "granted" : "not granted") : "unknown";
   const foreground = typeof health.foreground === "boolean" ? (health.foreground ? "on" : "off") : "unknown";
   log(`overlay  ${overlay}  foreground ${foreground}`);
+  const notifications = health.notifications;
+  if (notifications && typeof notifications === "object") {
+    const importance = typeof notifications.importanceName === "string"
+      ? notifications.importanceName
+      : "unknown";
+    const channel = notifications.channel === false ? "missing" : importance;
+    log(`notify   ${notifications.enabled ? "enabled" : "disabled"} channel=${channel}`);
+  }
   const code = agent.connected && agent.ready ? 0 : 3;
   if (hasFlag(parsed.flags, "json")) {
     out(
@@ -231,6 +239,7 @@ async function cmdStatus(rest: string[]): Promise<number> {
         device: { sdk: agent.sdk, model: agent.model },
         overlay: typeof health.overlay === "boolean" ? health.overlay : null,
         foreground: typeof health.foreground === "boolean" ? health.foreground : null,
+        notifications: notifications ?? null,
       }) + "\n",
     );
   }

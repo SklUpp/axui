@@ -393,11 +393,23 @@ export interface EventGap {
 
 export type EventStreamItem = Event | EventGap;
 
+export interface NotificationStatus {
+  /** NotificationManager.areNotificationsEnabled (false when unreadable). */
+  enabled: boolean;
+  /** Whether the axbridge channel exists (true below API 26). */
+  channel: boolean;
+  /** NotificationManager importance; -1 when unknown. */
+  importance: number;
+  importanceName: "none" | "min" | "low" | "default" | "high" | "unknown";
+}
+
 export interface Health {
   ok: boolean;
   version: string;
   overlay: boolean;
   foreground: boolean;
+  /** Absent on bridges older than this field. */
+  notifications?: NotificationStatus;
   uptimeMs: number;
   /** Open HTTP connections (keep-alive included). */
   clients: number;

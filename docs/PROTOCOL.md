@@ -34,7 +34,9 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 `*/health`:
 
 ```json
-{"ok":true,"version":"0.3.0","overlay":true,"foreground":true,"uptimeMs":12345,
+{"ok":true,"version":"0.3.0","overlay":true,"foreground":true,
+ "notifications":{"enabled":true,"channel":true,"importance":2,"importanceName":"low"},
+ "uptimeMs":12345,
  "clients":1,"lastClientAt":1700000000000,"agent":{
   "connected":true,"ready":true,"pkg":"com.example.app","sdk":31,"model":"2109119DG",
   "manufacturer":"Xiaomi","brand":"Redmi","lastSeen":1700000000000}}
@@ -46,6 +48,16 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
 `foreground` is true while the service holds its foreground notification; both are false when
 the service is not connected. `connected`/`ready` are true when the AccessibilityService is
 bound. `pkg` is the active package.
+
+`notifications` reports why the ongoing notification may be invisible. `enabled` is
+`NotificationManager.areNotificationsEnabled()` (the Android 13+ `POST_NOTIFICATIONS` grant);
+`channel` is true when the `axbridge` channel exists; `importance` is its
+`NotificationManager` int and `importanceName` is `none`/`min`/`low`/`default`/`high`/`unknown`. A missing manager or a
+security exception reports `enabled:false`, `channel:false`, `importance:-1` instead of
+failing `/health`. The channel is created with `IMPORTANCE_LOW`, which some OEMs may
+silently collapse or hide; a hidden notification does not stop the service. `ax status`
+prints one `notify` line when the bridge sends this object.
+
 The server runs only while the service is enabled: it is started in `onServiceConnected` and stopped in
 `onUnbind`/`onDestroy`, so a listening port implies a live accessibility bridge.
 

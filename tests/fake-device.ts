@@ -1556,6 +1556,12 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
           version,
           overlay: true,
           foreground: true,
+          notifications: {
+            enabled: true,
+            channel: true,
+            importance: 2,
+            importanceName: "low",
+          },
           uptimeMs: 1,
           clients: 1,
           lastClientAt: Date.now(),

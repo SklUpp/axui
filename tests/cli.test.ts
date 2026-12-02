@@ -745,6 +745,8 @@ describe("ax CLI", () => {
     expect(statusDoc.ok).toBe(true);
     expect(obj(statusDoc.service).ready).toBe(true);
     expect(statusDoc.package).toBe(PKG);
+    expect(obj(statusDoc.notifications).importanceName).toBe("low");
+    expect(status.stderr).toContain("notify");
 
     const doctor = await runCli(["doctor", "--json"], env);
     expect(doctor.code).toBe(0);
