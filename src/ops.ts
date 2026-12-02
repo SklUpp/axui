@@ -669,6 +669,19 @@ export async function launchApp(
   checkResult(res);
   const value = res.value && typeof res.value === "object" ? (res.value as Record<string, unknown>) : {};
   const ms = typeof value.ms === "number" ? value.ms : res.ms;
+  // The foreground package can switch before its window is dumpable; wait for a
+  // tree that belongs to the launched app so an immediate inspect is not empty.
+  const readyBy = Date.now() + Math.min(2000, timeoutMs);
+  while (Date.now() < readyBy) {
+    try {
+      const treeRes = await client.call("tree");
+      const tree = treeRes.value && typeof treeRes.value === "object" ? (treeRes.value as Record<string, unknown>) : {};
+      if (tree.pkg === pkg) break;
+    } catch {
+      // Keep the launch result; the tree is advisory.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
   return { pkg, ms };
 }
 

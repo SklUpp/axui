@@ -644,7 +644,7 @@ async function locate(
       }
     }
     if (opts.locked) {
-      throw new DoAbort(1, "gestures are unavailable while input is locked; no node scroll changed the screen");
+      throw new DoAbort(1, "gestures are unavailable while input is locked; no node scroll changed the screen (disable the lock with --no-lock)");
     }
     const points = swipePoints(scrollable.bounds, "up");
     await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
@@ -1143,7 +1143,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (within !== undefined) assertScope(await dumpTree(client), within);
           const scrollGoal = segment.target?.startsWith("scroll ") === true;
           if (locked && !scrollGoal) {
-            throw new DoAbort(1, "gestures are unavailable while input is locked", "locked");
+            throw new DoAbort(1, "gestures are unavailable while input is locked; disable the lock with --no-lock", "locked");
           }
           countAction();
           const tree = await dumpTree(client);
