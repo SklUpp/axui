@@ -37,6 +37,9 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   "area-max": true,
   depth: true,
   // commands
+  url: true,
+  adb: true,
+  install: true,
   timeout: true,
   key: true,
   xy: true,

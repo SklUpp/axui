@@ -18,8 +18,8 @@ import {
   type ParsedArgv,
 } from "./args.ts";
 import { BridgeClient, BridgeError, clientFromEnv } from "./client.ts";
-import { DEFAULT_URL, configPath, loadConfig, saveConfig } from "./config.ts";
-import { runDoctor } from "./doctor.ts";
+import { DEFAULT_URL, configPath, loadConfig, readConfig, saveConfig } from "./config.ts";
+import { runConnect, runDoctor } from "./doctor.ts";
 import {
   OpError,
   act,
@@ -81,6 +81,8 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
 
   ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
   ax init [--force]                        create empty config (refuses to erase a saved token)
+  ax connect [--url URL] [--adb SERIAL] [--install PATH] [--enable-service] [--json]
+                                           probe, forward/install/enable over adb, import the token, save config
   ax doctor [--fix-commands] [--json]      check app server, token, service state
   ax status [--json]                       /health summary
   ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
@@ -191,6 +193,28 @@ async function cmdInit(rest: string[]): Promise<number> {
   }
   saveConfig({ url: DEFAULT_URL, token: "" });
   log(`config created at ${configPath()}`);
+  return 0;
+}
+
+async function cmdConnect(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["url", "adb", "install", "enable-service", "json"]);
+  if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
+  const url = flagValue(parsed.flags, "url");
+  const adbSerial = flagValue(parsed.flags, "adb");
+  const installPath = flagValue(parsed.flags, "install");
+  const result = await runConnect(readConfig(), {
+    ...(url === undefined ? {} : { url }),
+    ...(adbSerial === undefined ? {} : { adbSerial }),
+    ...(installPath === undefined ? {} : { installPath }),
+    enableService: hasFlag(parsed.flags, "enable-service"),
+  });
+  if (hasFlag(parsed.flags, "json")) {
+    out(JSON.stringify({ ok: true, ...result }) + "\n");
+  } else {
+    const device = result.device === undefined ? "" : ` ${result.device}`;
+    log(`connected ${result.url} (${result.via}${device})`);
+  }
   return 0;
 }
 
@@ -2010,6 +2034,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdPair(rest);
     case "init":
       return cmdInit(rest);
+    case "connect":
+      return cmdConnect(rest);
     case "doctor":
       return cmdDoctor(rest);
     case "status":

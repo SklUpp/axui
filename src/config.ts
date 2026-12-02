@@ -33,13 +33,18 @@ function parse(raw: string): Partial<Config> {
   }
 }
 
-function readConfig(): Config {
-  let file: Partial<Config> = {};
+/** Config file contents only; env overrides are applied by `readConfig`. */
+export function readSavedConfig(): Partial<Config> {
   try {
-    file = parse(readFileSync(configPath(), "utf8"));
+    return parse(readFileSync(configPath(), "utf8"));
   } catch {
-    file = {};
+    return {};
   }
+}
+
+/** Raw env+file resolution without the loopback guard (`ax connect` may override the URL). */
+export function readConfig(): Config {
+  const file = readSavedConfig();
   return {
     url: process.env.AX_URL ?? file.url ?? DEFAULT_URL,
     token: process.env.AX_TOKEN ?? file.token ?? "",
@@ -60,7 +65,7 @@ function isLoopbackHost(hostname: string): boolean {
  * The token is a bearer secret, so refuse to hand it to a non-loopback URL
  * unless the operator explicitly opted in.
  */
-function assertLoopbackUrl(url: string): void {
+export function assertLoopbackUrl(url: string): void {
   let parsed: URL;
   try {
     parsed = new URL(url);

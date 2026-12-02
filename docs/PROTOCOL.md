@@ -16,7 +16,8 @@ Type source of truth: `src/types.ts`. The Java side builds the same JSON shapes;
   shown in the app. `ax pair <token>` stores it in `~/.config/axui/config.json` (mode 0600)
   and preserves the existing URL, even a remote one; run `ax init --force` (or set a
   loopback `AX_URL`) to recover from that state. `ax init` keeps a saved token unless
-  `--force` is given.
+  `--force` is given. `ax connect` stores a token only after `/health` accepts it and can
+  import it from a debug APK (see section 5).
   Missing/wrong token → `401 {"ok":false,"code":"unauthorized"}`.
 - JSON UTF-8, `content-type: application/json`. All responses carry `ok`; failures also carry
   `code` and `error`.
@@ -462,6 +463,8 @@ until the client turns it off). Turning the input lock off through the `lock` op
 ```
 ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
 ax init [--force]                        create empty config (refuses to erase a saved token)
+ax connect [--url URL] [--adb SERIAL] [--install PATH] [--enable-service] [--json]
+                                         probe, forward/install/enable over adb, import the token, save config
 ax doctor [--fix-commands] [--json]      check app server, token, service state, termux deps
 ax status [--json]                       /health summary
 ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
@@ -489,6 +492,19 @@ ax schema
 ax mcp
 ax help
 ```
+
+`ax connect` resolves the URL as `--url` > `AX_URL` > config > `http://127.0.0.1:9318` and probes
+`/health` with the saved or `AX_TOKEN` token. With `adb` and one attached device (or `--adb SERIAL`)
+it forwards `tcp:<url-port>` and, only with `--install PATH` / `--enable-service`, installs the APK
+(`adb install -r`) and enables the service. Enabling preserves existing
+`enabled_accessibility_services` entries by appending `dev.axui.bridge/dev.axui.bridge.AxService`,
+sets `accessibility_enabled=1`, then opens MainActivity. A missing/wrong token is imported from
+`shared_prefs/axbridge.xml` via `run-as` on debug APKs; a non-debug APK prints the manual
+`ax pair <token>` instruction. Without adb it probes locally, starts MainActivity through `am` when
+unreachable, and never writes secure settings. On success it saves `{url, token}` (0600); the token
+is never printed. `--json` writes one object to stdout, progress goes to stderr. Exit `0` connected,
+`2` usage/multiple devices/bad APK path, `3` unreachable/service not enabled/no usable device/bad
+token, `1` adb install or settings write failed.
 
 `ax inspect` prints the compact map by default, the raw tree with `--full`, and a word query with
 `--query`. `--depth`, `--interactive`, and `--since` require `--full`; `--max` applies only to the

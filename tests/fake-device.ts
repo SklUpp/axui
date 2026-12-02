@@ -2,6 +2,8 @@
  * Deterministic fake Android screen so CLI/flow tests run without a phone.
  */
 import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 import { roleOf } from "../src/screen.ts";
 import type {
@@ -20,6 +22,121 @@ export const SETTINGS = "com.android.settings";
 export const SERVICE_PKG = "dev.axui.bridge";
 export const URI_PKG = "com.android.browser";
 export const TOKEN = "0123456789abcdef";
+
+const FAKE_ADB = `#!/bin/sh
+log=$FAKE_ADB_LOG
+if [ -n "$log" ]; then
+  {
+    printf 'CALL'
+    for a in "$@"; do printf '\\t%s' "$a"; done
+    printf '\\n'
+  } >> "$log"
+fi
+if [ "$1" = "-s" ]; then
+  shift 2
+fi
+cmd=$1
+shift
+case "$cmd" in
+  devices)
+    state=$FAKE_ADB_STATE
+    serial=$FAKE_ADB_SERIAL
+    [ -z "$state" ] && state=device
+    [ -z "$serial" ] && serial=R58M123
+    printf 'List of devices attached\\n'
+    case "$state" in
+      none) ;;
+      unauthorized) printf '%s\\tunauthorized\\n' "$serial" ;;
+      offline) printf '%s\\toffline\\n' "$serial" ;;
+      multi) printf 'A1\\tdevice\\nB2\\tdevice\\n' ;;
+      *) printf '%s\\tdevice\\n' "$serial" ;;
+    esac
+    ;;
+  forward)
+    if [ "$FAKE_ADB_FORWARD_FAIL" = "1" ]; then
+      echo "adb: error: cannot bind listener: Address already in use" >&2
+      exit 1
+    fi
+    ;;
+  install)
+    if [ "$FAKE_ADB_INSTALL_FAIL" = "1" ]; then
+      echo "adb: failed to install: Failure [INSTALL_FAILED_INVALID_APK]" >&2
+      exit 1
+    fi
+    if [ -n "$FAKE_ADB_STATE_DIR" ]; then : > "$FAKE_ADB_STATE_DIR/installed"; fi
+    echo "Success"
+    ;;
+  shell)
+    sub=$1
+    shift
+    case "$sub" in
+      pm)
+        installed=$FAKE_ADB_PKG_INSTALLED
+        [ -z "$installed" ] && installed=1
+        if [ "$installed" = "1" ] || { [ -n "$FAKE_ADB_STATE_DIR" ] && [ -f "$FAKE_ADB_STATE_DIR/installed" ]; }; then
+          echo "package:/data/app/base.apk"
+        fi
+        ;;
+      run-as)
+        if [ "$FAKE_ADB_RUN_AS_FAIL" = "1" ]; then
+          echo "run-as: package not debuggable" >&2
+          exit 1
+        fi
+        if [ "$FAKE_ADB_TOKEN_XML" = "malformed" ]; then
+          echo '<map><string name="other">x</string></map>'
+          exit 0
+        fi
+        token=$FAKE_ADB_TOKEN
+        [ -z "$token" ] && token=0123456789abcdef
+        printf '<map><string name="token">%s</string></map>\\n' "$token"
+        ;;
+      settings)
+        verb=$1
+        if [ "$verb" = "get" ]; then
+          echo "$FAKE_ADB_SETTINGS_GET"
+          exit 0
+        fi
+        if [ "$FAKE_ADB_SETTINGS_FAIL" = "1" ]; then
+          echo "Error: could not write secure settings" >&2
+          exit 1
+        fi
+        ;;
+    esac
+    ;;
+esac
+exit 0
+`;
+
+const FAKE_AM = `#!/bin/sh
+log=$FAKE_ADB_LOG
+if [ -n "$log" ]; then
+  {
+    printf 'AM'
+    for a in "$@"; do printf '\\t%s' "$a"; done
+    printf '\\n'
+  } >> "$log"
+fi
+exit 0
+`;
+
+function fakeBin(dir: string, name: string, body: string): string {
+  const bin = join(dir, "bin");
+  mkdirSync(bin, { recursive: true });
+  const path = join(bin, name);
+  writeFileSync(path, body, { mode: 0o755 });
+  chmodSync(path, 0o755);
+  return bin;
+}
+
+/** Writes a fake `adb` executable; behavior comes from FAKE_ADB_* environment variables. */
+export function writeFakeAdb(dir: string): string {
+  return fakeBin(dir, "adb", FAKE_ADB);
+}
+
+/** Writes a fake `am` executable that records its argv in FAKE_ADB_LOG. */
+export function writeFakeAm(dir: string): string {
+  return fakeBin(dir, "am", FAKE_AM);
+}
 
 /** Op list advertised by the real bridge (Actions.OPS). */
 export const OPS: OpName[] = [
@@ -1585,6 +1702,8 @@ export interface FakeBridgeOptions {
   slowOp?: { op: OpName; ms: number };
   manufacturer?: string;
   brand?: string;
+  /** Override /health.agent fields (e.g. connected:false for a disabled service). */
+  agent?: Partial<Health["agent"]>;
 }
 
 /** Starts an HTTP server that behaves like the axbridge app. */
@@ -1749,6 +1868,7 @@ export function startFakeBridge(opts: FakeBridgeOptions = {}): FakeBridge {
             manufacturer: state.manufacturer,
             brand: state.brand,
             lastSeen: Date.now(),
+            ...opts.agent,
           },
         };
         return json(health);

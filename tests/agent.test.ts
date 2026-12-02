@@ -266,14 +266,15 @@ describe("schema", () => {
     expect(doc.version).toBe("0.1.0");
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
-    expect(names).toHaveLength(20);
-    expect(new Set(names).size).toBe(20);
+    expect(names).toHaveLength(21);
+    expect(new Set(names).size).toBe(21);
     expect([...names].sort()).toEqual(
       [
         "act",
         "apps",
         "auto",
         "clipboard",
+        "connect",
         "disable",
         "doctor",
         "flow",

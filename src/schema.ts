@@ -129,6 +129,25 @@ export const SCHEMA: SchemaDoc = {
       output: "stderr-human",
     },
     {
+      name: "connect",
+      summary: "Probe the bridge, optionally install/forward/enable over adb, import the token, and save config.",
+      usage:
+        "ax connect [--url URL] [--adb SERIAL] [--install PATH] [--enable-service] [--json]",
+      mutates: true,
+      flags: [
+        { name: "url", type: "string", note: "override AX_URL/config (loopback unless AX_ALLOW_REMOTE=1)" },
+        { name: "adb", type: "string", note: "serial from `adb devices`; needed when several are attached" },
+        { name: "install", type: "string", note: "adb install -r this APK" },
+        {
+          name: "enable-service",
+          type: "boolean",
+          note: "over adb only: write enabled_accessibility_services/accessibility_enabled, then open MainActivity",
+        },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
       name: "doctor",
       summary: "Check app server, token, and accessibility service state.",
       usage: "ax doctor [--fix-commands] [--json]",

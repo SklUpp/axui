@@ -164,10 +164,37 @@ SSE heartbeats are sent every 30 s while the event ring is quiet.
 ## 3. Pair and verify
 
 ```sh
-ax pair <token>
-ax doctor          # config, /health, service, ping
+ax connect         # probe, start/open axbridge, import the token, save config
 ax status          # server/service/package/sdk/model
+ax doctor          # config, /health, service, ping
 bun scripts/smoke.ts --click   # health -> ping -> tree -> click first clickable
+```
+
+`ax connect` is the one-command path. On the phone it probes `127.0.0.1:9318`, starts
+MainActivity through `am` when the port is closed, and saves a working URL+token. It never
+changes secure settings locally; if the accessibility service is off it explains the
+one-time Settings > Accessibility step and exits 3.
+
+From a PC with `adb`:
+
+```sh
+ax connect --adb <serial>                       # forward, probe, import (debug APK)
+ax connect --adb <serial> --install app-debug.apk
+ax connect --adb <serial> --install app-debug.apk --enable-service
+```
+
+One attached device is selected automatically; pass `--adb SERIAL` when several are
+attached. `--install` runs `adb install -r`. `--enable-service` appends the axbridge
+component to the existing `enabled_accessibility_services` value (never replaces other
+services), sets `accessibility_enabled=1`, and opens MainActivity. The token is imported
+from `shared_prefs/axbridge.xml` through `run-as`; a non-debug APK cannot be read, so
+`ax connect` prints the manual `ax pair <token>` instruction. The token is never printed
+by the CLI. `--json` emits one object; progress goes to stderr.
+
+If automatic import is not possible, pair manually:
+
+```sh
+ax pair <token>
 ```
 
 Expected: `smoke PASS`, `ax status` exits 0, `/health` shows `ready: true`.

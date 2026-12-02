@@ -1,8 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PKG, SERVICE_PKG, SETTINGS, URI_PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import {
+  PKG,
+  SERVICE_PKG,
+  SETTINGS,
+  URI_PKG,
+  startFakeBridge,
+  writeFakeAdb,
+  writeFakeAm,
+  type FakeBridge,
+  type FakeBridgeOptions,
+} from "./fake-device.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -80,7 +90,7 @@ const bridges: FakeBridge[] = [];
 
 // Integration tests use a real loopback server; wait for it to accept
 // connections instead of guessing a startup delay.
-async function bridge(token?: string, opts: { legacyOps?: boolean } = {}): Promise<FakeBridge> {
+async function bridge(token?: string, opts: FakeBridgeOptions = {}): Promise<FakeBridge> {
   const fake = startFakeBridge({ ...opts, ...(token === undefined ? {} : { token }) });
   bridges.push(fake);
   const deadline = Date.now() + 2000;
@@ -1198,5 +1208,374 @@ describe("gid validation and gone-gid on every act path", () => {
       const result = await runCli(argv, env);
       expect(result.code).toBe(2);
     }
+  });
+});
+
+describe("ax connect", () => {
+  interface ConnectSetup {
+    dir: string;
+    log: string;
+    configDir: string;
+    env: Record<string, string | undefined>;
+  }
+
+  function connectSetup(opts: {
+    bridge?: FakeBridge;
+    token?: string;
+    fake?: "adb" | "am" | "both" | "none";
+    env?: Record<string, string | undefined>;
+  } = {}): ConnectSetup {
+    const dir = mkdtempSync(join(tmpdir(), "axui-connect-"));
+    const kind = opts.fake ?? "adb";
+    if (kind === "adb" || kind === "both") writeFakeAdb(dir);
+    if (kind === "am" || kind === "both") writeFakeAm(dir);
+    const bin = join(dir, "bin");
+    mkdirSync(bin, { recursive: true });
+    const configDir = mkdtempSync(join(tmpdir(), "axui-connect-config-"));
+    const log = join(dir, "adb.log");
+    const env: Record<string, string | undefined> = {
+      ...BASE_ENV,
+      PATH: bin,
+      AX_CONFIG_DIR: configDir,
+      AX_URL: opts.bridge?.url ?? "http://127.0.0.1:1",
+      FAKE_ADB_LOG: log,
+      FAKE_ADB_STATE_DIR: dir,
+    };
+    delete env.AX_ALLOW_REMOTE;
+    if (opts.token === undefined) delete env.AX_TOKEN;
+    else env.AX_TOKEN = opts.token;
+    for (const [key, value] of Object.entries(opts.env ?? {})) {
+      if (value === undefined) delete env[key];
+      else env[key] = value;
+    }
+    return { dir, log, configDir, env };
+  }
+
+  function calls(log: string): string[][] {
+    if (!existsSync(log)) return [];
+    return readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => line.split("\t"));
+  }
+
+  function config(dir: string): Record<string, unknown> {
+    return JSON.parse(readFileSync(join(dir, "config.json"), "utf8")) as Record<string, unknown>;
+  }
+
+  function writeConfig(dir: string, url: string, token: string): void {
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ url, token }));
+  }
+
+  test("existing token connects, forwards once, and saves url+token", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, token: fake.token });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc).toMatchObject({
+      ok: true,
+      url: fake.url,
+      via: "adb",
+      device: "R58M123",
+      forwarded: true,
+      installed: false,
+      tokenImported: false,
+    });
+    expect(result.stdout).not.toContain(fake.token);
+    expect(result.stderr).not.toContain(fake.token);
+    expect(config(setup.configDir)).toEqual({ url: fake.url, token: fake.token });
+    const log = calls(setup.log);
+    expect(log.filter((line) => line.includes("forward"))).toHaveLength(1);
+    expect(log.some((line) => line.includes("install"))).toBe(false);
+    expect(log.some((line) => line.includes("settings"))).toBe(false);
+  });
+
+  test("imports the token via run-as without printing it", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.tokenImported).toBe(true);
+    expect(result.stdout).not.toContain(fake.token);
+    expect(result.stderr).not.toContain(fake.token);
+    expect(config(setup.configDir).token).toBe(fake.token);
+    expect(calls(setup.log).some((line) => line.includes("run-as"))).toBe(true);
+  });
+
+  test("replaces a wrong config token by importing the device token", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake });
+    writeConfig(setup.configDir, fake.url, "fedcba9876543210");
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout)).tokenImported).toBe(true);
+    expect(config(setup.configDir).token).toBe(fake.token);
+    expect(result.stdout + result.stderr).not.toContain("fedcba9876543210");
+  });
+
+  test("install and enable-service run only when their flags are set", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, token: fake.token });
+    const apk = join(setup.dir, "axbridge.apk");
+    writeFileSync(apk, "apk");
+    const result = await runCli(
+      ["connect", "--install", apk, "--enable-service", "--json"],
+      setup.env,
+    );
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout))).toMatchObject({ installed: true, forwarded: true });
+    const log = calls(setup.log);
+    expect(log.filter((line) => line.includes("install"))).toHaveLength(1);
+    expect(
+      log.filter((line) => line.includes("enabled_accessibility_services") && line.includes("put")),
+    ).toHaveLength(1);
+    expect(log.filter((line) => line.includes("accessibility_enabled") && line.includes("put"))).toHaveLength(1);
+    expect(log.some((line) => line.includes("am") && line.includes("dev.axui.bridge/.MainActivity"))).toBe(true);
+  });
+
+  test("local mode connects without adb", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, token: fake.token, fake: "none" });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout))).toMatchObject({ via: "local", forwarded: false });
+    expect(config(setup.configDir)).toEqual({ url: fake.url, token: fake.token });
+  });
+
+  test("--enable-service appends to the existing accessibility list", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({
+      bridge: fake,
+      token: fake.token,
+      env: { FAKE_ADB_SETTINGS_GET: "com.other/.OtherService" },
+    });
+    const result = await runCli(["connect", "--enable-service", "--json"], setup.env);
+    expect(result.code).toBe(0);
+    const put = calls(setup.log).find(
+      (line) => line.includes("enabled_accessibility_services") && line.includes("put"),
+    );
+    expect(put?.at(-1)).toBe(
+      "com.other/.OtherService:dev.axui.bridge/dev.axui.bridge.AxService",
+    );
+  });
+
+  test("a missing package fails without --install", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({
+      bridge: fake,
+      token: fake.token,
+      env: { FAKE_ADB_PKG_INSTALLED: "0" },
+    });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("not installed");
+    expect(calls(setup.log).some((line) => line.includes("install"))).toBe(false);
+  });
+
+  test("--install installs a missing package and then connects", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({
+      bridge: fake,
+      token: fake.token,
+      env: { FAKE_ADB_PKG_INSTALLED: "0" },
+    });
+    const apk = join(setup.dir, "axbridge.apk");
+    writeFileSync(apk, "apk");
+    const result = await runCli(["connect", "--install", apk, "--json"], setup.env);
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout)).installed).toBe(true);
+    expect(calls(setup.log).filter((line) => line.includes("install"))).toHaveLength(1);
+  });
+
+  test("an invalid APK path is a usage error and never reaches adb install", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, token: fake.token });
+    const missing = join(setup.dir, "missing.apk");
+    const result = await runCli(["connect", "--install", missing], setup.env);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("APK not found");
+    expect(calls(setup.log).some((line) => line.includes("install"))).toBe(false);
+  });
+
+  test("adb install failure exits 1", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({
+      bridge: fake,
+      token: fake.token,
+      env: { FAKE_ADB_INSTALL_FAIL: "1" },
+    });
+    const apk = join(setup.dir, "axbridge.apk");
+    writeFileSync(apk, "apk");
+    const result = await runCli(["connect", "--install", apk], setup.env);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("adb install failed");
+  });
+
+  test("run-as denial asks for the manual pair command", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, env: { FAKE_ADB_RUN_AS_FAIL: "1" } });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("ax pair");
+    expect(result.stdout + result.stderr).not.toContain(fake.token);
+  });
+
+  test("malformed token XML asks for the manual pair command", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, env: { FAKE_ADB_TOKEN_XML: "malformed" } });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("ax pair");
+    expect(result.stdout + result.stderr).not.toContain(fake.token);
+  });
+
+  test("a wrong token is reported but never printed", async () => {
+    const fake = await bridge();
+    const wrong = "fedcba9876543210";
+    const setup = connectSetup({ bridge: fake, token: wrong, fake: "none" });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("rejected the token");
+    expect(result.stdout + result.stderr).not.toContain(wrong);
+    expect(result.stdout + result.stderr).not.toContain(fake.token);
+    expect(result.stdout + result.stderr).not.toContain("Bearer");
+  });
+
+  test("no adb and an unreachable bridge explains the one-time steps", async () => {
+    const setup = connectSetup({ fake: "none" });
+    const result = await runCli(["connect"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("install and open axbridge");
+    expect(result.stderr).toContain("Accessibility");
+    expect(result.stderr).toContain("ax connect");
+  });
+
+  test("adb with no device reports it and does not install", async () => {
+    const setup = connectSetup({ env: { FAKE_ADB_STATE: "none" } });
+    const result = await runCli(["connect"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("no adb device");
+    expect(calls(setup.log).some((line) => line.includes("install"))).toBe(false);
+  });
+
+  test("unauthorized and offline devices fail clearly", async () => {
+    for (const [state, needle] of [
+      ["unauthorized", "USB debugging"],
+      ["offline", "offline"],
+    ] as const) {
+      const setup = connectSetup({ env: { FAKE_ADB_STATE: state } });
+      const result = await runCli(["connect"], setup.env);
+      expect(result.code).toBe(3);
+      expect(result.stderr).toContain(needle);
+    }
+  });
+
+  test("multiple devices need --adb, and --adb selects one", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, token: fake.token, env: { FAKE_ADB_STATE: "multi" } });
+    const ambiguous = await runCli(["connect"], setup.env);
+    expect(ambiguous.code).toBe(2);
+    expect(ambiguous.stderr).toContain("multiple adb devices");
+    const chosen = await runCli(["connect", "--adb", "A1", "--json"], setup.env);
+    expect(chosen.code).toBe(0);
+    expect(obj(JSON.parse(chosen.stdout)).device).toBe("A1");
+    expect(calls(setup.log).some((line) => line.includes("A1") && line.includes("forward"))).toBe(true);
+  });
+
+  test("a failed forward still connects when the bridge is already reachable", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({
+      bridge: fake,
+      token: fake.token,
+      env: { FAKE_ADB_FORWARD_FAIL: "1" },
+    });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout)).forwarded).toBe(false);
+    expect(result.stderr).toContain("adb forward");
+  });
+
+  test("an unreachable bridge reports the forward failure", async () => {
+    const setup = connectSetup({ env: { FAKE_ADB_FORWARD_FAIL: "1" } });
+    const result = await runCli(["connect"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("adb forward failed");
+    expect(result.stderr).toContain("Address already in use");
+  });
+
+  test("reachable bridge with a disconnected service exits 3", async () => {
+    const fake = await bridge(undefined, { agent: { connected: false, ready: false } });
+    const setup = connectSetup({ bridge: fake, token: fake.token, fake: "none" });
+    const result = await runCli(["connect", "--json"], setup.env);
+    expect(result.code).toBe(3);
+    expect(result.stderr).toContain("accessibility service is not connected");
+  });
+
+  test("--enable-service reports a settings write failure", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({
+      bridge: fake,
+      token: fake.token,
+      env: { FAKE_ADB_SETTINGS_FAIL: "1" },
+    });
+    const result = await runCli(["connect", "--enable-service", "--json"], setup.env);
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("could not enable the accessibility service");
+    expect(result.stdout + result.stderr).not.toContain(fake.token);
+  });
+
+  test("--enable-service without adb is a usage error", async () => {
+    const setup = connectSetup({ fake: "none" });
+    const result = await runCli(["connect", "--enable-service"], setup.env);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("--enable-service needs adb");
+  });
+
+  test("a nonstandard loopback port is forwarded as given", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, token: fake.token });
+    const result = await runCli(["connect", "--url", fake.url, "--json"], setup.env);
+    expect(result.code).toBe(0);
+    const port = new URL(fake.url).port;
+    expect(port).not.toBe("9318");
+    const forward = calls(setup.log).find((line) => line.includes("forward"));
+    expect(forward).toContain(`tcp:${port}`);
+    expect(forward?.filter((arg) => arg === `tcp:${port}`)).toHaveLength(2);
+  });
+
+  test("connecting twice is idempotent and does not reinstall, re-enable, or rewrite config", async () => {
+    const fake = await bridge();
+    const setup = connectSetup({ bridge: fake, token: fake.token });
+    expect((await runCli(["connect", "--json"], setup.env)).code).toBe(0);
+    const first = config(setup.configDir);
+    const before = calls(setup.log).length;
+    chmodSync(join(setup.configDir, "config.json"), 0o444);
+    const second = await runCli(["connect", "--json"], setup.env);
+    expect(second.code).toBe(0);
+    expect(config(setup.configDir)).toEqual(first);
+    expect(obj(JSON.parse(second.stdout)).tokenImported).toBe(false);
+    const added = calls(setup.log).slice(before);
+    expect(added.some((line) => line.includes("install"))).toBe(false);
+    expect(added.some((line) => line.includes("settings"))).toBe(false);
+  });
+
+  test("the adb serial is passed as argv, not through a shell", async () => {
+    const fake = await bridge();
+    const serial = "R1;touch${IFS}PWNED";
+    const setup = connectSetup({ bridge: fake, token: fake.token, env: { FAKE_ADB_SERIAL: serial } });
+    const pwned = join(setup.dir, "PWNED");
+    const result = await runCli(["connect", "--adb", serial, "--json"], setup.env);
+    expect(result.code).toBe(0);
+    expect(existsSync(pwned)).toBe(false);
+    const forward = calls(setup.log).find((line) => line.includes("forward"));
+    expect(forward).toContain(serial);
+  });
+
+  test("local mode starts the app with am and still explains a disabled service", async () => {
+    const setup = connectSetup({ fake: "am" });
+    const result = await runCli(["connect"], setup.env);
+    expect(result.code).toBe(3);
+    const am = calls(setup.log).find((line) => line[0] === "AM");
+    expect(am).toContain("dev.axui.bridge/.MainActivity");
+    expect(result.stderr).toContain("Accessibility");
   });
 });
