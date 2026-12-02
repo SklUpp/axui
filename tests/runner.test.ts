@@ -2,7 +2,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BridgeClient } from "../src/client.ts";
+import { BridgeClient, BridgeError } from "../src/client.ts";
 import { runScript } from "../src/run.ts";
 import type { CommandResult, OpArgs, OpName } from "../src/types.ts";
 import { SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
@@ -47,6 +47,16 @@ class RecordingClient extends BridgeClient {
   ): Promise<CommandResult> {
     this.calls.push({ op, timeoutMs });
     return super.call(op, args, timeoutMs);
+  }
+}
+
+class FailingClient extends BridgeClient {
+  constructor(private readonly failure: Error) {
+    super({ url: "http://127.0.0.1:1", token: "0000000000000000" });
+  }
+
+  override async call<O extends OpName>(): Promise<CommandResult> {
+    throw this.failure;
   }
 }
 
@@ -158,6 +168,30 @@ describe("ax script", () => {
     expect(await runScript(client, file, [])).toBe(0);
     expect(bridge.state.pkg).toBe(SETTINGS);
     expect(bridge.state.screen).toBe("settings");
+  });
+
+  test("an aborted request exits 1 with an abort message, not a timeout", async () => {
+    for (const [code, message] of [
+      ["aborted", "aborted by user"],
+      ["cancelled", "cancelled"],
+      ["unreachable", "aborted by user"],
+    ] as const) {
+      const client = new FailingClient(new BridgeError(message, code, 0));
+      const { result, output } = await withStderr(() =>
+        runScript(client, writeScript("await tree();"), []),
+      );
+      expect(result).toBe(1);
+      expect(output).toContain("aborted by user");
+    }
+  });
+
+  test("an unreachable bridge exits 3", async () => {
+    const client = new BridgeClient({ url: "http://127.0.0.1:1", token: "0000000000000000" });
+    const { result, output } = await withStderr(() =>
+      runScript(client, writeScript("await tree();"), []),
+    );
+    expect(result).toBe(3);
+    expect(output).toContain("cannot reach axbridge");
   });
 
   test("returns 4 when waitFor times out", async () => {

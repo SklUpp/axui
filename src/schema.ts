@@ -23,11 +23,67 @@ export interface SchemaCommand {
   output: OutputKind;
 }
 
+export interface SchemaError {
+  exitCode: number;
+  summary: string;
+}
+
 export interface SchemaDoc {
   name: string;
   version: string;
   exitCodes: Record<string, string>;
+  errors: Record<string, SchemaError>;
   commands: SchemaCommand[];
+}
+
+/** Canonical failure codes shared by the CLI, `ax script`, and JSON docs.
+ * `aborted` covers a HUD abort and a cancelled request and is never retried. */
+export const ERROR_CODES: Record<string, SchemaError> = {
+  aborted: { exitCode: 1, summary: "user abort via the HUD or a cancelled request" },
+  ambiguous: { exitCode: 1, summary: "the target matched more than one node" },
+  not_found: { exitCode: 1, summary: "no node or app matched the request" },
+  stale_key: { exitCode: 1, summary: "the node key predates a screen change" },
+  assertion: { exitCode: 5, summary: "an explicit verification or flow assert failed" },
+  timeout: { exitCode: 4, summary: "the operation or wait exceeded its deadline" },
+  unreachable: { exitCode: 3, summary: "the bridge cannot be reached (a transport timeout exits 4)" },
+  unauthorized: { exitCode: 3, summary: "the bridge rejected the token" },
+  no_bridge: { exitCode: 3, summary: "the axbridge API is not served at AX_URL" },
+  bad_request: { exitCode: 1, summary: "the bridge rejected the op or its arguments" },
+  bad_response: { exitCode: 1, summary: "the bridge returned a malformed response" },
+  device_error: { exitCode: 1, summary: "the device-side op failed" },
+  locked: { exitCode: 1, summary: "input is blocked by the ax lock overlay" },
+  scope_not_found: { exitCode: 1, summary: "--within matched no scope node" },
+  usage: { exitCode: 2, summary: "invalid command line" },
+  unsupported: { exitCode: 1, summary: "the bridge or CLI does not support the op" },
+  busy: { exitCode: 1, summary: "the bridge is busy; retry later" },
+  internal: { exitCode: 1, summary: "an unexpected client-side error" },
+};
+
+/** The client reports a cancelled AbortSignal as `cancelled`/`canceled`; docs call it `aborted`. */
+export function canonicalCode(code: string): string {
+  return code === "cancelled" || code === "canceled" ? "aborted" : code;
+}
+
+const TIMEOUT_MESSAGE = /timed?\s*-?\s*out|timeout|operation was aborted/i;
+
+/** One mapping for every failure. A transport timeout arrives as `unreachable`
+ * with a timeout/abort message, so it keeps exit 4 instead of 3. */
+export function exitCodeFor(code: string, message = ""): number {
+  if (/\baborted by user\b/i.test(message)) return 1;
+  switch (canonicalCode(code)) {
+    case "assertion":
+      return 5;
+    case "timeout":
+      return 4;
+    case "unreachable":
+    case "no_bridge":
+    case "unauthorized":
+      return TIMEOUT_MESSAGE.test(message) ? 4 : 3;
+    case "usage":
+      return 2;
+    default:
+      return 1;
+  }
 }
 
 const JSON_FLAG: SchemaFlag = { name: "json", type: "boolean" };
@@ -47,12 +103,13 @@ export const SCHEMA: SchemaDoc = {
   version: "0.1.0",
   exitCodes: {
     "0": "ok",
-    "1": "device or operation error, ambiguous target, exhausted recovery, or missing scope",
+    "1": "device or operation error or user abort (aborted); never retried when aborted",
     "2": "usage error",
     "3": "bridge unreachable or unauthorized",
     "4": "timeout",
-    "5": "assertion failed",
+    "5": "failed explicit verification",
   },
+  errors: ERROR_CODES,
   commands: [
     {
       name: "pair",

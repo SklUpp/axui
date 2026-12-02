@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import type { BridgeClient } from "./client.ts";
 import { BridgeError } from "./client.ts";
 import { ApiError, createApi, ExitSignal } from "./api.ts";
+import { canonicalCode, exitCodeFor } from "./schema.ts";
 
 interface AsyncFunctionConstructor {
   new (...args: string[]): (...values: unknown[]) => Promise<unknown>;
@@ -31,13 +32,15 @@ function importHint(message: string): string {
   return "";
 }
 
-/** CLI exit code: bridge absent 3, timeout 4, device/script error 1. */
-function exitCodeFor(err: unknown): number {
-  if (err instanceof BridgeError) {
-    return /timed? ?out|abort/i.test(err.message) ? 4 : 3;
+/** Same failure mapping as the CLI: abort 1, timeout 4, unreachable/unauthorized 3. */
+function failureOf(err: unknown): { message: string; exit: number } {
+  if (err instanceof BridgeError || err instanceof ApiError) {
+    return {
+      message: canonicalCode(err.code) === "aborted" ? "aborted by user" : err.message,
+      exit: exitCodeFor(err.code, err.message),
+    };
   }
-  if (err instanceof ApiError && err.code === "timeout") return 4;
-  return 1;
+  return { message: errorMessage(err), exit: 1 };
 }
 
 /**
@@ -73,9 +76,9 @@ export async function runScript(client: BridgeClient, file: string, argv: string
     return 0;
   } catch (err) {
     if (err instanceof ExitSignal) return err.code;
-    const message = errorMessage(err);
-    process.stderr.write(`ax script: ${message}${importHint(message)}\n`);
-    return exitCodeFor(err);
+    const failure = failureOf(err);
+    process.stderr.write(`ax script: ${failure.message}${importHint(failure.message)}\n`);
+    return failure.exit;
   } finally {
     for (const [name, descriptor] of saved) {
       if (descriptor) Object.defineProperty(globalThis, name, descriptor);

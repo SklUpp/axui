@@ -2,8 +2,9 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { BridgeClient } from "../src/client.ts";
+import { BridgeClient, BridgeError } from "../src/client.ts";
 import { runFlow } from "../src/flow.ts";
+import type { CommandResult, OpArgs, OpName } from "../src/types.ts";
 import { PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "axui-flow-"));
@@ -47,6 +48,20 @@ async function withStderr<T>(fn: () => Promise<T>): Promise<{ result: T; output:
     return { result: await fn(), output: chunks.join("") };
   } finally {
     process.stderr.write = original;
+  }
+}
+
+class FailingClient extends BridgeClient {
+  constructor(private readonly failure: Error) {
+    super({ url: "http://127.0.0.1:1", token: "0000000000000000" });
+  }
+
+  override async call<O extends OpName>(
+    _op: O,
+    _args?: OpArgs[O],
+    _timeoutMs?: number,
+  ): Promise<CommandResult> {
+    throw this.failure;
   }
 }
 
@@ -152,6 +167,19 @@ describe("ax flow", () => {
       steps: [{ waitFor: { sel: [{ text: "Nope" }], timeoutMs: 50 } }],
     };
     expect(await runFlow(client, writeFlow(flow), {})).toBe(4);
+  });
+
+  test("maps bridge failure codes through the shared exit table", async () => {
+    for (const [code, exit] of [
+      ["bad_response", 1],
+      ["aborted", 1],
+      ["cancelled", 1],
+      ["timeout", 4],
+    ] as const) {
+      const client = new FailingClient(new BridgeError(code, code, 0));
+      const flow = { steps: [{ click: { sel: [{ text: "Login" }] }, recover: false }] };
+      expect(await runFlow(client, writeFlow(flow), {})).toBe(exit);
+    }
   });
 
   test("returns 5 when an assertion fails", async () => {

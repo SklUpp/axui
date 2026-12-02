@@ -667,3 +667,44 @@ Without `-o`, the flow JSON goes to stdout and the start/finish notes go to stde
 the file is written and `--json` prints `{"ok":true,"path":FILE,"steps":N}` while the start note
 stays on stderr. An empty recording is valid and yields a launch-only flow (or `steps:[]` without an active package);
 an unreachable bridge still exits 3.
+
+## 9. Exit codes and error codes
+
+Every command, including `ax script`, `ax flow run`, and `ax auto`, uses one failure mapping.
+With `--json`, a fatal CLI error prints `{"ok":false,"code":"<code>","error":"..."}`; `ax schema`
+exposes the same catalog as `schema.errors`.
+
+| Exit | Meaning |
+|---|---|
+| `0` | ok |
+| `1` | device/operation error, or user abort (`aborted`) |
+| `2` | usage error |
+| `3` | bridge unreachable or unauthorized |
+| `4` | timeout |
+| `5` | failed explicit verification (`act` verify flags, flow `assert`) |
+
+`aborted` is a user abort via the HUD or a cancelled request. It is not retried and never maps to
+`4`. A process `SIGINT`/`SIGTERM` still exits `130`/`143` after the same cleanup (§4.3).
+Exception: `unreachable`/`no_bridge` carrying a transport-timeout message (for example
+`The operation was aborted`) exits `4`, not `3`.
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `aborted` | 1 | user abort via the HUD or a cancelled request; not retryable |
+| `ambiguous` | 1 | target matched more than one node |
+| `not_found` | 1 | no node or app matched |
+| `stale_key` | 1 | node key predates a screen change |
+| `assertion` | 5 | explicit verification or flow assert failed |
+| `timeout` | 4 | operation or wait exceeded its deadline |
+| `unreachable` | 3 | bridge cannot be reached |
+| `unauthorized` | 3 | bridge rejected the token |
+| `no_bridge` | 3 | axbridge API is not served at `AX_URL` |
+| `bad_request` | 1 | bridge rejected the op or its arguments |
+| `bad_response` | 1 | bridge returned a malformed response |
+| `device_error` | 1 | device-side op failed |
+| `locked` | 1 | input is blocked by the lock overlay |
+| `scope_not_found` | 1 | `--within` matched no scope node |
+| `usage` | 2 | invalid command line |
+| `unsupported` | 1 | bridge or CLI does not support the op |
+| `busy` | 1 | bridge is busy; retry later |
+| `internal` | 1 | unexpected client-side error |

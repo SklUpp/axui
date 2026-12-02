@@ -54,7 +54,7 @@ import { diffTrees, nodeLabel, renderTree } from "./render.ts";
 import { analyzeScreen, renderAnalyze } from "./analyze.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
 import { AmbiguousError, candidateViews, resolveCandidates } from "./recover.ts";
-import { SCHEMA } from "./schema.ts";
+import { SCHEMA, canonicalCode, exitCodeFor } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
 import { AxSelect, parseSelectorInput, shorthandSelector } from "./select.ts";
 import type {
@@ -1997,21 +1997,20 @@ async function main(argv: string[]): Promise<number> {
 }
 
 function bridgeExit(err: BridgeError): number {
-  if (err.code === "unauthorized") {
+  const code = canonicalCode(err.code);
+  const exit = exitCodeFor(err.code, err.message);
+  if (code === "unauthorized") {
     log("ax: unauthorized: the bridge rejected the token");
     log("hint: copy the token shown in axbridge and run `ax pair <token>` (or set AX_TOKEN)");
-    return 3;
+  } else if (code === "unreachable" || code === "no_bridge") {
+    if (exit === 4) log(`ax: timeout: ${err.message}`);
+    else log(`ax: unreachable: ${err.message}`);
+  } else if (code === "aborted") {
+    log("ax: aborted by user");
+  } else {
+    log(`ax: ${code}: ${err.message}`);
   }
-  if (err.code === "unreachable" || err.code === "no_bridge") {
-    if (/timed? ?out|timeout/i.test(err.message)) {
-      log(`ax: timeout: ${err.message}`);
-      return 4;
-    }
-    log(`ax: unreachable: ${err.message}`);
-    return 3;
-  }
-  log(`ax: ${err.code}: ${err.message}`);
-  return 1;
+  return exit;
 }
 
 function fatal(err: unknown): number {
@@ -2025,15 +2024,15 @@ function fatal(err: unknown): number {
     exit = 2;
   } else if (err instanceof AmbiguousError) {
     log(`ax: ${err.message}`);
-    code = err.code;
-    exit = 1;
+    code = canonicalCode(err.code);
+    exit = exitCodeFor(err.code, err.message);
   } else if (err instanceof OpError) {
-    log(`ax: ${err.code}: ${err.message}`);
-    code = err.code;
-    exit = err.code === "timeout" ? 4 : 1;
+    code = canonicalCode(err.code);
+    log(`ax: ${code}: ${err.message}`);
+    exit = exitCodeFor(err.code, err.message);
   } else if (err instanceof BridgeError) {
     exit = bridgeExit(err);
-    code = err.code;
+    code = canonicalCode(err.code);
   } else {
     log(`ax: ${err instanceof Error ? err.message : String(err)}`);
     code = "internal";

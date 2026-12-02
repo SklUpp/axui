@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient } from "../src/client.ts";
 import { buildTree, byKey, createFakeState, PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
-import { SCHEMA } from "../src/schema.ts";
+import { SCHEMA, exitCodeFor } from "../src/schema.ts";
 import { buildScreen, renderScreen } from "../src/screen.ts";
 import type { TreeInfo, UiNode } from "../src/types.ts";
 
@@ -313,6 +313,86 @@ describe("schema", () => {
       expect(command.usage.startsWith("ax ")).toBe(true);
       expect(command.summary.length).toBeGreaterThan(0);
     }
+  });
+
+  test("the shared failure mapping keeps abort at 1 and timeout at 4", () => {
+    expect(exitCodeFor("aborted", "aborted by user")).toBe(1);
+    expect(exitCodeFor("cancelled", "cancelled")).toBe(1);
+    expect(exitCodeFor("canceled", "canceled")).toBe(1);
+    expect(exitCodeFor("unreachable", "aborted by user")).toBe(1);
+    expect(exitCodeFor("unreachable", "This operation was aborted")).toBe(4);
+    expect(exitCodeFor("timeout", "command timed out")).toBe(4);
+    expect(exitCodeFor("unreachable", "cannot reach axbridge")).toBe(3);
+    expect(exitCodeFor("unauthorized", "bridge rejected the token")).toBe(3);
+    expect(exitCodeFor("assertion", "verification failed")).toBe(5);
+  });
+
+  test("schema.errors matches the documented exit-code table", async () => {
+    const fake = await bridge();
+    const result = await runCli(["schema"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = jsonDoc(result.stdout);
+    const errors = obj(doc.errors);
+    expect(Object.keys(errors).sort()).toEqual(
+      [
+        "aborted",
+        "ambiguous",
+        "assertion",
+        "bad_request",
+        "bad_response",
+        "busy",
+        "device_error",
+        "internal",
+        "locked",
+        "no_bridge",
+        "not_found",
+        "scope_not_found",
+        "stale_key",
+        "timeout",
+        "unauthorized",
+        "unreachable",
+        "unsupported",
+        "usage",
+      ],
+    );
+    const exits = {
+      aborted: 1,
+      ambiguous: 1,
+      assertion: 5,
+      bad_request: 1,
+      bad_response: 1,
+      busy: 1,
+      device_error: 1,
+      internal: 1,
+      locked: 1,
+      no_bridge: 3,
+      not_found: 1,
+      scope_not_found: 1,
+      stale_key: 1,
+      timeout: 4,
+      unauthorized: 3,
+      unreachable: 3,
+      unsupported: 1,
+      usage: 2,
+    } as const;
+    for (const [code, exitCode] of Object.entries(exits)) {
+      expect(obj(errors[code]).exitCode).toBe(exitCode);
+    }
+    const docs = readFileSync(join(import.meta.dir, "..", "docs", "PROTOCOL.md"), "utf8");
+    const documented = new Map<string, number>();
+    let inTable = false;
+    for (const line of docs.split("\n")) {
+      const trimmed = line.trim();
+      if (trimmed === "| Code | Exit | Meaning |") {
+        inTable = true;
+        continue;
+      }
+      if (!inTable) continue;
+      if (!trimmed.startsWith("|")) break;
+      const match = /^\| `([^`]+)` \| (\d+) \|/.exec(trimmed);
+      if (match) documented.set(match[1], Number(match[2]));
+    }
+    expect(Object.fromEntries(documented)).toEqual(exits);
   });
 
   test("key accepts a positional name and rejects --name", async () => {

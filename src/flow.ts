@@ -16,6 +16,7 @@ import {
   type Api,
 } from "./api.ts";
 import { HudSession, OpError, act } from "./ops.ts";
+import { exitCodeFor } from "./schema.ts";
 import { AxSelect } from "./select.ts";
 import {
   AmbiguousError,
@@ -905,9 +906,9 @@ function stepExitCode(err: unknown): number {
   if (err instanceof AmbiguousError || err instanceof ExhaustedError) return 1;
   if (err instanceof RecoveryTimeoutError) return 4;
   if (err instanceof AssertionError) return 5;
-  if (err instanceof BridgeError) return /timed? ?out|abort/i.test(err.message) ? 4 : 3;
-  if (err instanceof OpError && err.code === "timeout") return 4;
-  if (err instanceof ApiError && err.code === "timeout") return 4;
+  if (err instanceof BridgeError || err instanceof OpError || err instanceof ApiError) {
+    return exitCodeFor(err.code, err.message);
+  }
   return 1;
 }
 
