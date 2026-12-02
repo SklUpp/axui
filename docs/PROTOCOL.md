@@ -683,7 +683,8 @@ Exit codes: `0` ok, `1` device/op error, `2` usage, `3` bridge unreachable/servi
 ## 6. Script runner (`ax script`)
 
 Bun script with globals injected. The whole API is **async** (every device interaction is an HTTP round
-trip), so scripts use `await`:
+trip), so scripts use `await`. With `--json`, stdout is captured and the CLI prints one envelope
+`{ok, exitCode, output}` instead of the script's raw output.
 
 ```js
 const node = await text("OK").findOne();        // NodeHandle | null

@@ -1787,7 +1787,7 @@ function moduleError(label: string, err: unknown): OpError {
 
 async function cmdScript(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  // Scripts own stdout; `--json` is accepted for CLI symmetry and changes nothing.
+  const json = hasFlag(parsed.flags, "json");
   assertFlags(parsed.flags, ["json"]);
   const file = parsed.positionals[0];
   if (!file) throw new UsageError("script needs a script file");
@@ -1799,8 +1799,36 @@ async function cmdScript(rest: string[]): Promise<number> {
     throw moduleError("ax script", err);
   }
   if (typeof mod.runScript !== "function") throw new OpError("unsupported", "run.ts does not export runScript");
-  const code = await mod.runScript(clientFromEnv(), file, args);
-  return Number.isInteger(code) ? code : 0;
+  // `--json` turns script stdout into one machine-readable envelope.
+  let captured = "";
+  const stdoutWrite = process.stdout.write;
+  const consoleSinks = ["log", "info", "debug"] as const;
+  const savedConsole = consoleSinks.map((name) => console[name]);
+  if (json) {
+    process.stdout.write = ((chunk: unknown): boolean => {
+      captured += String(chunk);
+      return true;
+    }) as typeof process.stdout.write;
+    for (const name of consoleSinks) {
+      console[name] = (...parts: unknown[]): void => {
+        captured += parts.map((part) => (typeof part === "string" ? part : Bun.inspect(part))).join(" ") + "\n";
+      };
+    }
+  }
+  let code: number;
+  try {
+    code = await mod.runScript(clientFromEnv(), file, args);
+  } finally {
+    if (json) {
+      process.stdout.write = stdoutWrite;
+      consoleSinks.forEach((name, index) => {
+        console[name] = savedConsole[index] as typeof console.log;
+      });
+    }
+  }
+  const exitCode = Number.isInteger(code) ? code : 0;
+  if (json) out(JSON.stringify({ ok: exitCode === 0, exitCode, output: captured }) + "\n");
+  return exitCode;
 }
 
 async function cmdFlow(rest: string[]): Promise<number> {

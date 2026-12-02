@@ -444,6 +444,16 @@ describe("JSON failures and empty results", () => {
     expect(result.stderr).toContain("not_found");
   });
 
+  test("script --json returns one envelope with captured output", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-script-"));
+    const file = join(dir, "main.js");
+    writeFileSync(file, 'log("hello"); exit(2);');
+    const result = await runCli(["script", file, "--json"], envFor(fake));
+    expect(result.code).toBe(2);
+    expect(jsonDoc(result.stdout)).toEqual({ ok: false, exitCode: 2, output: "hello\n" });
+  });
+
   test("literal --json as --text value stays human", async () => {
     const fake = await bridge();
     const result = await runCli(["act", "type", "--value", "--json"], envFor(fake));
