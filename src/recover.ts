@@ -4,7 +4,7 @@
 // decides what to do next.
 // @ts-ignore shared/dialogs.js ships without TypeScript declarations.
 import DialogsRaw from "../shared/dialogs.js";
-import { appendFileSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { BridgeError, type BridgeClient } from "./client.ts";
@@ -804,11 +804,17 @@ export class Journal {
   }
 }
 
+/** Stable per-process failure screenshot path; repeated failures overwrite it. */
+export function failureShotFile(): string {
+  const dir = join(tmpdir(), `axui-failure-${process.pid}`);
+  mkdirSync(dir, { recursive: true });
+  return join(dir, "shot.png");
+}
+
 export async function captureFailureShot(client: BridgeClient): Promise<string | undefined> {
   try {
     const shot = await screenshot(client);
-    const dir = mkdtempSync(join(tmpdir(), "ax-r1-"));
-    const path = join(dir, "shot.png");
+    const path = failureShotFile();
     writeFileSync(path, Buffer.from(shot.png, "base64"));
     return path;
   } catch {

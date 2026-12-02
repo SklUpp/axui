@@ -1,7 +1,7 @@
 // MCP stdio server: JSON-RPC 2.0, one JSON object per line on stdin/stdout.
 // stdout carries protocol responses only; diagnostics go to stderr.
 // Protocol revision: MCP 2025-06-18 (tools + structuredContent + cancellation).
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +34,7 @@ import { AxSelect, treeContainsText, type SelectorEntry } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
 import { runFlow } from "./flow.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
-import { AmbiguousError, candidateViews, findByKey, resolveCandidates } from "./recover.ts";
+import { AmbiguousError, candidateViews, failureShotFile, findByKey, resolveCandidates } from "./recover.ts";
 import { exitCodeFor } from "./schema.ts";
 import { UsageError } from "./args.ts";
 import { buildScreen, type BriefNode } from "./screen.ts";
@@ -829,8 +829,7 @@ async function failureCapture(
   try {
     const shot = await screenshot(client);
     const bytes = Buffer.from(shot.png, "base64");
-    const dir = mkdtempSync(join(tmpdir(), "axui-mcp-"));
-    const path = join(dir, "shot.png");
+    const path = failureShotFile();
     writeFileSync(path, bytes);
     return {
       shotPath: path,

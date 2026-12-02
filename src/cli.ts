@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 // ax — Termux CLI for the axbridge accessibility bridge. Protocol: docs/PROTOCOL.md.
 // Human output goes to stderr; machine output (--json) goes to stdout.
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -52,7 +52,7 @@ import {
 import { diffTrees, nodeLabel, renderTree } from "./render.ts";
 import { analyzeScreen, renderAnalyze } from "./analyze.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
-import { AmbiguousError, candidateViews, resolveCandidates } from "./recover.ts";
+import { AmbiguousError, candidateViews, failureShotFile, resolveCandidates } from "./recover.ts";
 import { SCHEMA, canonicalCode, exitCodeFor } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
 import { AxSelect, parseSelectorInput, shorthandSelector, treeContainsText } from "./select.ts";
@@ -1923,9 +1923,8 @@ async function cmdAuto(rest: string[]): Promise<number> {
 /** Best-effort failure capture; a screenshot error never masks the real failure. */
 async function captureFailureShot(client: BridgeClient): Promise<string | undefined> {
   try {
-    const dir = mkdtempSync(join(tmpdir(), "axui-do-"));
-    const path = join(dir, "shot.png");
     const shot = await screenshot(client);
+    const path = failureShotFile();
     writeFileSync(path, Buffer.from(shot.png, "base64"));
     return path;
   } catch {
