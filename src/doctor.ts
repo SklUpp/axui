@@ -127,8 +127,8 @@ export function buildFixCommands(state: DoctorState): { commands: FixCommand[]; 
         id: "enable-service",
         platform: "adb",
         description:
-          "Enable the accessibility service. This REPLACES the whole enabled_accessibility_services list; verify the component name first.",
-        command: `adb shell settings put secure enabled_accessibility_services ${SERVICE_COMPONENT}`,
+          "Append axbridge to the enabled accessibility services without replacing other services. Pass your device serial.",
+        command: "ax connect --adb <serial> --enable-service",
       },
       {
         id: "forward-port",
@@ -619,7 +619,7 @@ export async function runConnect(
   const am = Bun.which("am") ?? (existsSync("/system/bin/am") ? "/system/bin/am" : null);
   if (!health && !(adb && serial) && am) {
     io.line("connect: starting axbridge on this device");
-    if (startLocalActivity(am)) await probeUntil();
+    if (startLocalActivity(am) && lastError?.code !== "unauthorized") await probeUntil();
   }
 
   if (!health && adb && serial && opts.enableService) await probeUntil();

@@ -147,9 +147,8 @@ describe("doctor --fix-commands", () => {
     }
     const enable = fixes.find((fix) => fix.id === "enable-service");
     expect(enable?.platform).toBe("adb");
-    expect(enable?.command).toBe(
-      "adb shell settings put secure enabled_accessibility_services dev.axui.bridge/dev.axui.bridge.AxService",
-    );
+    expect(enable?.command).toBe("ax connect --adb <serial> --enable-service");
+    expect(enable?.command).not.toContain("settings put");
     expect(fixes.find((fix) => fix.id === "forward-port")?.command).toBe("adb forward tcp:9318 tcp:9318");
     expect(fixes.find((fix) => fix.id === "start-app")?.platform).toBe("device");
   });

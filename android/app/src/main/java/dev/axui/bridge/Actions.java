@@ -523,7 +523,6 @@ final class Actions {
         if (text == null) {
             return Result.fail("bad_request", "text required", 400);
         }
-        boolean clear = Boolean.TRUE.equals(Json.optBool(a, "clear"));
         String key = Json.optString(a, "key");
         JSONObject expect = Json.optObj(a, "expect");
         if (expect != null && (key == null || key.isEmpty())) {
@@ -1488,7 +1487,7 @@ final class Actions {
         }
 
         JSONObject verify = Json.optObj(a, "verify");
-        boolean verified = verify == null || verifyConditions(verify);
+        boolean verified = verify == null || verifyConditions(verify, windowId);
 
         JSONObject acted = Json.obj();
         Json.put(acted, "key", outKey);
@@ -1835,14 +1834,14 @@ final class Actions {
         return false;
     }
 
-    private boolean verifyConditions(JSONObject verify) {
+    private boolean verifyConditions(JSONObject verify, Integer windowId) {
         long timeoutMs = clampMillis(verify, "timeoutMs", 3000L, 0L, 55000L);
         long deadline = System.currentTimeMillis() + timeoutMs;
         String goneKey = Json.optString(verify, "goneKey");
         String appearText = Json.optString(verify, "appearText");
         String pkg = Json.optString(verify, "pkg");
         for (;;) {
-            if (verifySatisfied(goneKey, appearText, pkg)) {
+            if (verifySatisfied(goneKey, appearText, pkg, windowId)) {
                 return true;
             }
             long now = System.currentTimeMillis();
@@ -1858,8 +1857,9 @@ final class Actions {
         }
     }
 
-    private boolean verifySatisfied(String goneKey, String appearText, String pkg) {
-        AccessibilityNodeInfo root = activeRoot();
+    private boolean verifySatisfied(String goneKey, String appearText, String pkg, Integer windowId) {
+        AccessibilityNodeInfo root = windowId == null
+                ? activeRoot() : UiTree.rootForWindow(service, windowId.intValue());
         if (goneKey != null && !goneKey.isEmpty()) {
             if (root != null && UiTree.resolve(root, goneKey) != null) {
                 return false;

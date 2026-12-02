@@ -170,7 +170,11 @@ async function cmdPair(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   assertFlags(parsed.flags, []);
   if (parsed.positionals.length !== 1) throw new UsageError("pair needs exactly one token");
-  saveConfig({ token: parsed.positionals[0] });
+  const token = parsed.positionals[0].trim().toLowerCase();
+  if (!/^[0-9a-f]{16}$/.test(token)) {
+    throw new UsageError("pair token must be 16 hexadecimal characters (copy it from axbridge)");
+  }
+  saveConfig({ token });
   log(`token saved to ${configPath()}`);
   return 0;
 }
@@ -1677,6 +1681,7 @@ interface FlowOptions {
   hud?: boolean;
   hudSignals?: boolean;
   allowPermissions?: boolean;
+  timeoutMs?: number;
 }
 
 interface FlowModule {
@@ -2029,6 +2034,13 @@ async function main(argv: string[]): Promise<number> {
     out(USAGE + "\n");
     return command ? 0 : 2;
   }
+  if (rest.includes("--help") || rest.includes("-h")) {
+    const entry = SCHEMA.commands.find((item) => item.name === command);
+    if (entry) {
+      out(`${entry.usage}\n${entry.summary}\n`);
+      return 0;
+    }
+  }
   switch (command) {
     case "pair":
       return cmdPair(rest);
@@ -2098,7 +2110,7 @@ function fatal(err: unknown): number {
   if (err instanceof UsageError) {
     log(`ax: ${err.message}`);
     log();
-    log(USAGE);
+    log("usage: ax <command> [options]; run `ax help` for the full list.");
     code = "usage";
     exit = 2;
   } else if (err instanceof AmbiguousError) {

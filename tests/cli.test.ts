@@ -1094,6 +1094,25 @@ describe("ax CLI", () => {
   });
 });
 
+describe("command help and pairing", () => {
+  test("a subcommand --help prints its usage without a bridge", async () => {
+    const result = await runCli(["connect", "--help"], {});
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("ax connect");
+    expect(result.stderr).toBe("");
+  });
+
+  test("pair rejects malformed tokens before writing config", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const result = await runCli(["pair", "not-a-token"], env);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("16 hexadecimal");
+    expect(result.stderr).not.toContain("Usage:"); // short usage hint, not the full wall
+    expect(existsSync(join(String(env.AX_CONFIG_DIR), "config.json"))).toBe(false);
+  });
+});
+
 describe("gid targets and URI launch", () => {
   function nodeList(value: unknown): Record<string, unknown>[] {
     return list(value).map(obj);
