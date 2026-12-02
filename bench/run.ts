@@ -1,12 +1,13 @@
 #!/usr/bin/env bun
 // Deterministic, read-only device benchmark for the ax CLI.
 //
-// Fourteen scripted tasks drive a real Android system through `ax` (src/cli.ts):
+// Eighteen scripted tasks drive a real Android system through `ax` (src/cli.ts):
 // open Settings, visit pages, navigate back, type into the bridge app's own
 // self-test field, swipe a list, click a keyed node from `ax inspect`, wait for a
 // label, and exercise hostile debug fixtures (nested scroll, zero-size trap,
-// covering sheet, guard dialog). Every pass/fail decision comes from CLI JSON
-// output — never a screenshot.
+// covering sheet, guard dialog). Four more drive the test app's Compose,
+// ambiguity, WebView, and dialog fixtures. Every pass/fail decision comes from
+// CLI JSON output — never a screenshot.
 //
 // Usage:
 //   bun bench/run.ts --list             task ids/titles (no device needed)
@@ -24,6 +25,7 @@ const ROOT = resolve(import.meta.dir, "..");
 const CLI = join(ROOT, "src", "cli.ts");
 const DEFAULT_URL = "http://127.0.0.1:9318";
 const BRIDGE_PKG = "dev.axui.bridge";
+const TESTAPP_PKG = "dev.axui.testapp";
 const SETTINGS_PKG = "com.android.settings";
 const TASK_TIMEOUT_MS = 30_000;
 const ROOT_MARKER = "^(Network & internet|Connected devices|Apps)$";
@@ -32,7 +34,7 @@ const TOP_ENTRY = "Network & internet";
 const WIFI_LABEL = "Wi[\u2010\u2011\u2013\u2014-]Fi";
 const WIFI_MARKER = `^${WIFI_LABEL}$`;
 const NETWORK_LABEL = "^Network & internet$";
-const ABOUT_DEVICE_LABEL = "^About (phone|emulated device|device)$";
+const ABOUT_DEVICE_LABEL = "^About (phone|emulated device|emulator|device)$";
 const ABOUT_PAGE_MARKER = "^(Android version|Device name|Model)$";
 const DISPLAY_MARKER = "^(Brightness level|Night [Ll]ight)$";
 
@@ -89,6 +91,20 @@ interface WindowsInfo {
 interface ScreenInfo {
   pkg: string;
   nodes: Array<{ key: string; label: string; text: string; desc: string }>;
+}
+
+interface AmbiguousDoc {
+  code?: string;
+  candidates?: Array<{
+    key?: string;
+    sid?: string;
+    text?: string;
+    desc?: string;
+    bounds?: [number, number, number, number];
+    score?: number;
+  }>;
+  observed?: { pkg?: string };
+  steps?: Array<{ action?: string; ok?: boolean }>;
 }
 
 interface Task {
@@ -358,6 +374,15 @@ async function waitFound(ctx: Ctx, selectorArgs: string[], timeoutMs: number): P
   }
 }
 
+async function waitGone(ctx: Ctx, selectorArgs: string[], timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    if (!(await findExists(ctx, selectorArgs))) return true;
+    if (Date.now() >= deadline) return false;
+    await sleep(150);
+  }
+}
+
 async function clickText(ctx: Ctx, labelRegex: string): Promise<void> {
   const nodes = await findNodes(ctx, ["--text-regex", labelRegex]);
   if (nodes.length === 0) {
@@ -509,6 +534,40 @@ async function launchBridge(ctx: Ctx, expectTop = true): Promise<void> {
     const info = await captureDiagnostics(ctx);
     fail(`bridge app did not show ${JSON.stringify(name)}; ${info?.text ?? "no tree/windows"}`);
   }
+}
+
+/** Launch the test app and return to its menu; fixture screens then start from idle state. */
+async function launchTestappMenu(ctx: Ctx): Promise<void> {
+  const args = ["open", TESTAPP_PKG, "--timeout", "10000"];
+  let result = await ctx.ax(args, { timeoutMs: 12000, ok: [0, 4] });
+  if (result.code === 4) {
+    ctx.step("test app launch timed out; pressing home and retrying");
+    await ctx.ax(["act", "key", "--name", "home"], { timeoutMs: 5000 });
+    await sleep(400);
+    result = await ctx.ax(args, { timeoutMs: 12000, ok: [0, 4] });
+  }
+  if (result.code !== 0) {
+    const info = await captureDiagnostics(ctx);
+    fail(`ax open ${TESTAPP_PKG} exited ${result.code} twice; ${info?.text ?? "no tree/windows"}`);
+  }
+  assert(await waitFound(ctx, ["--pkg", TESTAPP_PKG], 6000), "test app did not become active");
+  await sleep(300);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (await findExists(ctx, ["--text", "ax test app"])) return;
+    if ((await tree(ctx)).pkg !== TESTAPP_PKG) break;
+    await ctx.ax(["act", "key", "--name", "back"], { timeoutMs: 5000 });
+    await sleep(250);
+  }
+  fail("test app did not return to its menu");
+}
+
+async function openTestappFixture(ctx: Ctx, label: string): Promise<void> {
+  await launchTestappMenu(ctx);
+  await clickText(ctx, `^${label}$`);
+  assert(
+    await waitFound(ctx, ["--pkg", TESTAPP_PKG], 5000),
+    `test app left the foreground after opening ${JSON.stringify(label)}`,
+  );
 }
 
 // --- fixture helpers -------------------------------------------------------
@@ -737,6 +796,20 @@ async function waitCoveringSheet(ctx: Ctx, timeoutMs: number): Promise<WindowsIn
     await sleep(200);
   }
   fail(`covering sheet was not detected within ${timeoutMs}ms; ${describeWindows(windows)}`);
+}
+
+/** Wait until the test app owns at least `minimum` accessibility windows (base + dialog). */
+async function waitTestappWindows(ctx: Ctx, minimum: number, timeoutMs: number): Promise<WindowsInfo> {
+  const deadline = Date.now() + timeoutMs;
+  let windows: WindowsInfo = { activeId: -1, windows: [] };
+  for (;;) {
+    windows = await ctx.axJson<WindowsInfo>(["inspect", "--windows", "--json"], { timeoutMs: 8000 });
+    const own = windows.windows.filter((window) => window.pkg === TESTAPP_PKG).length;
+    if (own >= minimum) return windows;
+    if (Date.now() >= deadline) break;
+    await sleep(200);
+  }
+  fail(`test app did not expose ${minimum} accessibility windows; ${describeWindows(windows)}`);
 }
 
 /** Click the center of a node's reported bounds, exercising hit-testing. */
@@ -1051,6 +1124,131 @@ const TASKS: Task[] = [
         await findExists(ctx, ["--text", "Guard result: done"]),
         "the guard scenario did not finish after dismissing the dialog",
       );
+    },
+  },
+  {
+    id: "ambiguous-ok",
+    title: "Reject duplicate OK buttons and expose candidate identities",
+    async run(ctx) {
+      await openTestappFixture(ctx, "Ambiguity fixture");
+      assert(await waitFound(ctx, ["--text", "Section A"], 6000), "ambiguity fixture did not render Section A");
+      assert(await waitFound(ctx, ["--text", "Section B"], 6000), "ambiguity fixture did not render Section B");
+      const dupes = await findNodes(ctx, ["--text", "OK"]);
+      assert(dupes.length >= 2, `ambiguity fixture exposes ${dupes.length} OK node(s), expected at least 2`);
+      const result = await ctx.axJson<AmbiguousDoc>(
+        ["auto", "click OK", "--json", "--no-lock", "--max-scroll", "0", "--timeout", "8000"],
+        { timeoutMs: 12000, ok: [1] },
+      );
+      assert(result.code === "ambiguous", `auto click OK reported code ${JSON.stringify(result.code)}`);
+      const candidates = result.candidates ?? [];
+      assert(candidates.length >= 2, `ambiguity exposed ${candidates.length} candidate(s)`);
+      const keys = new Set(candidates.map((candidate) => candidate.key ?? ""));
+      assert(keys.size === candidates.length && !keys.has(""), "ambiguous candidates share a tree path");
+      const sids = new Set(candidates.map((candidate) => candidate.sid ?? ""));
+      assert(sids.size === candidates.length && !sids.has(""), "ambiguous candidates share an accessibility id");
+      assert(
+        candidates.every((candidate) => (candidate.text ?? "").includes("OK")),
+        "an ambiguity candidate is not an OK button",
+      );
+      assert(
+        result.observed?.pkg === TESTAPP_PKG,
+        `ambiguity observed package ${JSON.stringify(result.observed?.pkg)}`,
+      );
+      const clicked = (result.steps ?? []).filter((step) => step.action === "click" && step.ok === true);
+      assert(clicked.length === 0, "an ambiguous goal reported a successful click");
+      ctx.state.candidates = candidates.length;
+    },
+    async verify(ctx) {
+      assert((ctx.state.candidates as number) >= 2, "run recorded fewer than two candidates");
+      const current = await tree(ctx);
+      assert(current.pkg === TESTAPP_PKG, `foreground package is ${current.pkg}, expected the test app`);
+      assert(await findExists(ctx, ["--text", "Section A"]), "ambiguity fixture lost Section A");
+      assert(await findExists(ctx, ["--text", "Section B"]), "ambiguity fixture lost Section B");
+      const dupes = await findNodes(ctx, ["--text", "OK"]);
+      assert(dupes.length >= 2, "ambiguity fixture no longer shows both OK buttons");
+    },
+  },
+  {
+    id: "compose-lazy-reveal",
+    title: "Scroll a Compose LazyColumn until a far item is composed",
+    async run(ctx) {
+      await openTestappFixture(ctx, "Compose fixture");
+      assert(await waitFound(ctx, ["--text", "Compose item 1"], 6000), "Compose LazyColumn did not render");
+      assert(
+        !(await findExists(ctx, ["--text", "Compose target 27"])),
+        "Compose target 27 was composed before any scroll",
+      );
+      let revealed = false;
+      for (let attempt = 0; attempt < 12 && !revealed; attempt++) {
+        revealed = await findExists(ctx, ["--text", "Compose target 27"]);
+        if (revealed) break;
+        const items = await findNodes(ctx, ["--text-regex", "^Compose item [0-9]+$"]);
+        assert(items.length > 0, "Compose LazyColumn shows no visible items");
+        const anchor = items[items.length - 1]?.text ?? "";
+        assert(anchor.length > 0, "Compose list item has no text");
+        const scroller = await scrollerAround(ctx, anchor);
+        try {
+          await scrollNode(ctx, scroller, "down");
+        } catch {
+          // At the edge a further scroll fails; visibility decides below.
+        }
+      }
+      revealed = revealed || (await findExists(ctx, ["--text", "Compose target 27"]));
+      ctx.state.revealed = revealed;
+      assert(revealed, "scrolling the Compose LazyColumn did not compose 'Compose target 27'");
+    },
+    async verify(ctx) {
+      assert(ctx.state.revealed === true, "run did not record the target item");
+      const current = await tree(ctx);
+      assert(current.pkg === TESTAPP_PKG, `foreground package is ${current.pkg}, expected the test app`);
+      assert(await findExists(ctx, ["--text", "Compose target 27"]), "Compose target 27 left the tree after reveal");
+    },
+  },
+  {
+    id: "webview-semantics",
+    title: "Read WebView text from the accessibility tree without OCR",
+    async run(ctx) {
+      await openTestappFixture(ctx, "WebView fixture");
+      assert(
+        await waitFound(ctx, ["--text", "Web fixture page"], 8000),
+        "WebView heading did not reach the accessibility tree",
+      );
+      const labels = [...labelsOf((await tree(ctx)).root)];
+      assert(labels.includes("Web submit"), "WebView button label is missing");
+      assert(
+        labels.includes("Web note field") || labels.includes("Web note"),
+        "WebView input label is missing",
+      );
+      assert(labels.some((label) => /Waiting/.test(label)), "WebView status text is missing");
+    },
+    async verify(ctx) {
+      const labels = [...labelsOf((await tree(ctx)).root)];
+      assert(labels.includes("Web fixture page"), "WebView heading is no longer in the tree");
+      assert(labels.includes("Web submit"), "WebView button label is no longer in the tree");
+      assert(labels.some((label) => /Waiting/.test(label)), "WebView status text is no longer in the tree");
+    },
+  },
+  {
+    id: "testapp-dialog",
+    title: "Dismiss a dialog that is a separate window above the test app",
+    async run(ctx) {
+      await openTestappFixture(ctx, "Dialog fixture");
+      assert(await waitFound(ctx, ["--text", "Show guard"], 6000), "dialog fixture did not render");
+      await clickText(ctx, "^Show guard$");
+      assert(await waitFound(ctx, ["--text", "Test guard"], 6000), "guard dialog did not appear");
+      assert(await findExists(ctx, ["--text", "Got it"]), "guard dialog confirm button is missing");
+      const windows = await waitTestappWindows(ctx, 2, 5000);
+      ctx.state.windows = windows.windows.filter((window) => window.pkg === TESTAPP_PKG).length;
+      await clickText(ctx, "^Got it$");
+      assert(await waitGone(ctx, ["--text", "Test guard"], 6000), "'Got it' did not dismiss the guard dialog");
+      assert(await findExists(ctx, ["--text", "Show guard"]), "dialog fixture did not return after dismissal");
+    },
+    async verify(ctx) {
+      assert((ctx.state.windows as number) >= 2, "run saw fewer than two test-app windows");
+      const current = await tree(ctx);
+      assert(current.pkg === TESTAPP_PKG, `foreground package is ${current.pkg}, expected the test app`);
+      assert(!(await findExists(ctx, ["--text", "Test guard"])), "the guard dialog is still present");
+      assert(await findExists(ctx, ["--text", "Show guard"]), "the dialog fixture control is missing");
     },
   },
 ];
