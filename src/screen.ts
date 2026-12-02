@@ -1,6 +1,7 @@
 // Compact screen maps: a flat, capped list of interactive nodes with a single
 // usable label each, so an agent can pick a stable `key` without reading the
 // whole accessibility tree.
+import { createHash } from "node:crypto";
 // @ts-ignore shared/selector.js ships without TypeScript declarations.
 import AxSelectRaw from "../shared/selector.js";
 import type { Bounds, Role, TreeInfo, UiNode } from "./types.ts";
@@ -34,11 +35,15 @@ export interface BriefNode {
   checked: boolean;
   enabled: boolean;
   focused: boolean;
+  /** True when a preloaded node lies outside the screen or its nearest scrollable viewport. */
+  offscreen: boolean;
 }
 
 export interface ScreenInfo {
   pkg: string;
   activity: string;
+  /** Advisory 12-hex id: sha1(pkg|activity|sorted top-level interactive gids). */
+  screenId: string;
   screen: { width: number; height: number };
   rotation: number;
   ts: number;
@@ -63,7 +68,7 @@ function labelOf(node: UiNode): string {
   return "";
 }
 
-export function toBriefNode(node: UiNode): BriefNode {
+export function toBriefNode(node: UiNode, offscreen = false): BriefNode {
   return {
     key: node.key,
     sid: node.sid,
@@ -81,28 +86,69 @@ export function toBriefNode(node: UiNode): BriefNode {
     checked: node.checked,
     enabled: node.enabled,
     focused: node.focused,
+    offscreen,
   };
 }
 
 export const DEFAULT_MAX_NODES = 80;
 
+function topLevelInteractiveGids(root: UiNode): string[] {
+  const gids: string[] = [];
+  const walk = (node: UiNode, interactiveAncestor: boolean): void => {
+    const self = node.clickable || node.longClickable || node.editable || node.scrollable;
+    if (self && !interactiveAncestor) gids.push(node.gid);
+    for (const child of node.children) walk(child, interactiveAncestor || self);
+  };
+  walk(root, false);
+  return gids.sort();
+}
+
+function screenIdOf(tree: TreeInfo): string {
+  const gids = topLevelInteractiveGids(tree.root);
+  return createHash("sha1")
+    .update(`${tree.pkg}|${tree.activity}|${gids.join(",")}`)
+    .digest("hex")
+    .slice(0, 12);
+}
+
 export function buildScreen(tree: TreeInfo, opts: ScreenOptions = {}): ScreenInfo {
   const all = opts.all === true;
   const max = Math.max(0, opts.max ?? DEFAULT_MAX_NODES);
-  const picked: UiNode[] = [];
-  const walk = (node: UiNode): void => {
-    if (all || node.clickable || node.longClickable || node.editable || node.scrollable) picked.push(node);
-    for (const child of node.children) walk(child);
+  const picked: { node: UiNode; offscreen: boolean }[] = [];
+  const screenClip: Bounds = [0, 0, tree.screen.width, tree.screen.height];
+  const walk = (node: UiNode, clip: Bounds): void => {
+    if (all || node.clickable || node.longClickable || node.editable || node.scrollable) {
+      // Positive-area rects only; touching a clip edge does not count as visible.
+      const b = node.bounds;
+      const visible =
+        b[2] > b[0] &&
+        b[3] > b[1] &&
+        b[0] < clip[2] &&
+        b[2] > clip[0] &&
+        b[1] < clip[3] &&
+        b[3] > clip[1];
+      picked.push({ node, offscreen: !visible });
+    }
+    const childClip: Bounds = node.scrollable
+      ? [
+          Math.max(clip[0], node.bounds[0]),
+          Math.max(clip[1], node.bounds[1]),
+          Math.min(clip[2], node.bounds[2]),
+          Math.min(clip[3], node.bounds[3]),
+        ]
+      : clip;
+    for (const child of node.children) walk(child, childClip);
   };
-  walk(tree.root);
+  walk(tree.root, screenClip);
   const truncated = picked.length > max;
   return {
     pkg: tree.pkg,
     activity: tree.activity,
+    screenId: screenIdOf(tree),
     screen: tree.screen,
     rotation: tree.rotation,
     ts: tree.ts,
-    nodes: picked.slice(0, max).map(toBriefNode),
+    nodes: picked.slice(0, max).map(({ node, offscreen }) => toBriefNode(node, offscreen)),
     total: picked.length,
     truncated,
   };
@@ -115,16 +161,18 @@ function flagsOf(node: BriefNode): string {
   if (node.editable) flags.push("editable");
   if (node.scrollable) flags.push("scrollable");
   if (node.checked) flags.push("checked");
+  if (node.offscreen) flags.push("offscreen");
   if (!node.enabled) flags.push("disabled");
   return flags.join(",");
 }
 
-/** One line per node: key cls [label] [flags] [bounds]. */
+/** First line is `screenId=<id>`; then one line per node: key cls [label] [flags] [bounds]. */
 export function renderScreen(info: ScreenInfo): string {
-  const lines = info.nodes.map((node) => {
+  const lines = [`screenId=${info.screenId}`];
+  for (const node of info.nodes) {
     const flags = flagsOf(node);
-    return `${node.key} ${node.cls} [${node.label}]${flags ? ` [${flags}]` : ""} [${node.bounds.join(",")}]`;
-  });
+    lines.push(`${node.key} ${node.cls} [${node.label}]${flags ? ` [${flags}]` : ""} [${node.bounds.join(",")}]`);
+  }
   if (info.truncated) lines.push(`... truncated to ${info.nodes.length} nodes`);
   return lines.join("\n") + "\n";
 }

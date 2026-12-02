@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient } from "../src/client.ts";
 import { buildFixCommands, renderFixCommands, runDoctor, type DoctorState, type FixCommand } from "../src/doctor.ts";
-import type { CommandResult, Config, Health, OpArgs, OpName } from "../src/types.ts";
+import type { Config } from "../src/config.ts";
+import type { CommandResult, Health, OpArgs, OpName } from "../src/types.ts";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 /** BridgeClient whose ping op returns a canned result or throws, via typed override. */

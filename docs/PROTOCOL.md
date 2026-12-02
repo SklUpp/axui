@@ -228,7 +228,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `swipe` | `{x1,y1,x2,y2,ms?}` | `{ms}` |
 | `gesture` | `{points:[[x,y],...], ms?}` | `{ms}` |
 | `key` | `{name}` | `{name}` |
-| `launch` | `{pkg, timeoutMs?}` | `{pkg, ms}` |
+| `launch` | `{pkg?, uri?, timeoutMs?}` | `{pkg, ms}` |
 | `currentApp` | `{}` | `{pkg, activity}` |
 | `screenshot` | `{scale?, crop?:{x,y,width,height}}` | `{png, width, height, screen:{width,height}, crop?}` (best effort, needs API 30+ and service capability) |
 | `clipboard` | `{get?, set?}` | `{text}` |
@@ -264,6 +264,36 @@ active. Success also accepts any active or focused window owned by `pkg` (not on
 swallowed. If the package is not active after ~2.5 s the intent is issued once more; after ~5 s it
 presses `GLOBAL_ACTION_HOME` and re-issues once more, then waits out the remaining timeout. Unknown or
 not-launchable package → `code:"not_found"`; timeout → `504` with the active-package/window diagnostic.
+
+`launch` also accepts an optional `uri`. When it is a non-empty string the op starts
+`ACTION_VIEW` with `FLAG_ACTIVITY_NEW_TASK` instead of the package launch intent; `pkg` is
+optional and, when present, is set as the explicit package. The scheme must have URI syntax
+(`[A-Za-z][A-Za-z0-9+.-]*`), be `http`/`https` case-insensitively, and have a non-empty host
+without whitespace or control characters. Malformed syntax or an unsafe host is
+`400 bad_request` with a fixed `invalid uri` message; the input is not echoed. The scheme is normalized to lowercase before `ACTION_VIEW`, so `HTTPS://…`
+works like `https://…`. A syntactically valid but non-http(s) scheme — `file`, `content`,
+`intent`, `javascript`, `data`, or any other — is
+`400 {"ok":false,"code":"bad_request","error":"unsupported uri scheme: <scheme>"}`, naming
+only the scheme.
+
+Without `pkg` the intent is issued once and the op waits for the foreground package to change
+(chooser and permission-dialog packages count; the axbridge package is ignored), returning
+that package. If no foreground package was known before the launch, the first non-axbridge
+foreground package counts as the change. There is no re-issue or `GLOBAL_ACTION_HOME` fallback
+in this mode, so the launcher cannot be mistaken for the target; a timeout says
+`uri did not open`. With `pkg` the op waits for that package and uses the same
+re-issue/HOME retries as a package launch.
+
+```json
+{"op":"launch","args":{"uri":"https://example.com/path?q=1"}}
+{"ok":true,"value":{"pkg":"com.android.chrome","ms":412},"ms":413}
+
+{"op":"launch","args":{"uri":"HTTPS://EXAMPLE.COM/path?q=1"}}
+{"ok":true,"value":{"pkg":"com.android.chrome","ms":380},"ms":381}
+
+{"op":"launch","args":{"uri":"file:///sdcard/x"}}
+{"ok":false,"code":"bad_request","error":"unsupported uri scheme: file"}
+```
 
 Client-side label resolution happens before `launch`: `ax open`, the API `launch`, and MCP
 `ax_app op=launch` read `apps` and match the label case-insensitively, exact label before substring.
@@ -439,8 +469,8 @@ ax act <action> [target flags] [--json]  one verified action; actions: click lon
 ax act --steps <json|@file|-> [--json]   ordered device-side steps in one round trip
 ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
           [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
-          [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
-ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]
+          [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
+ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
 ax script <file.js> [args...]
@@ -498,6 +528,20 @@ built from the nearest labelled nodes (use them as anchors, not as guarantees). 
 emits `role` per node. Without `--query`, `ax inspect` prints the compact interactive map. No matches
 is still exit 0 with an empty list.
 
+The compact map (and its `--json` form) carries an advisory `screenId`: first 12 hex chars of
+SHA-1 over `pkg|activity|g1,g2,...`, where the `g` values are the sorted `gid`s of interactive
+nodes with no interactive ancestor. Bounds, text, state and `ts` are excluded, and nested
+interactive gids do not affect it. It is recomputed on every dump (no cache or replay) and is
+only a hint that two dumps show the same package/activity/structural surface; it is not the
+graph `screenId` (see STRUCTURAL.md) and changes only when one of those inputs changes. Human
+compact map starts with a `screenId=<id>` line; JSON exposes the same value as `screenId`.
+
+Preloaded nodes are marked, never dropped: a node whose bounds do not intersect the screen
+rectangle or the viewport of its scrollable ancestors is returned with `offscreen:true`.
+Nested scrollables intersect their clips, and a partially visible node is `offscreen:false`.
+Agents still see nearby preloaded items (for example a list row just below the viewport);
+`total`, `--max` and `truncated` count every node exactly as before.
+
 An ambiguous `ax auto` target exits `1` with `code:"ambiguous"` and a `candidates` array (at most
 three). Each candidate keeps `key`, `sid`, `text`, `desc`, `cls`, `role`, `bounds`, and `score`.
 `text`, `desc`, `sid`, `cls`, `bounds`, `role`, `path`, and the hint fields describe the matched
@@ -548,7 +592,21 @@ same candidate payload unless `--first` (MCP: `first:true`) picks the first matc
 `ax auto` executes a deterministic goal. `--app` launches first; `--within` scopes
 resolution and scrolling; `--strict` (default) fails ambiguous targets, `--first`
 acts on the top candidate; `--max-recover`, `--no-back` and `--no-dismiss` tune the
-recovery ladder; `--journal` writes JSONL attempts. Segments are separated by `;` or `->`:
+recovery ladder; `--journal` writes JSONL attempts. `--allow-permissions` is off by
+default. With the flag off, a recognized permission dialog stops the run (recovery
+exhausts) with a diagnostic naming `--allow-permissions`; it is never clicked or
+dismissed. When set, recovery checks the permission dialog before settle/BACK and taps
+only an allow-type control (`Allow`, `While using the app`, `Only this time`,
+`При использовании приложения`, or the other Russian equivalents) on recognized
+`com.android.permissioncontroller`, `com.google.android.permissioncontroller`,
+`com.miui.securitycenter`, `com.android.packageinstaller`, or
+`com.google.android.packageinstaller` dialogs, for the whole run with no grant limit.
+It never taps
+Deny, and never confirms accessibility, device-admin, install-unknown, overlay, IME, or
+default-app screens. `--max-actions` still caps total actions, so it can stop a run
+before every grant. Every grant is reported as a `permission:` warning. This grants
+real OS permissions to the foreground app; do not enable it without a deliberate
+decision. Segments are separated by `;` or `->`:
 
 ```
 open <pkg|app label>            resolve labels via apps (exact, then contains; ambiguous = exit 2)

@@ -1512,6 +1512,7 @@ interface FlowOptions {
   lock?: boolean;
   hud?: boolean;
   hudSignals?: boolean;
+  allowPermissions?: boolean;
 }
 
 interface FlowModule {
@@ -1549,7 +1550,7 @@ async function cmdScript(rest: string[]): Promise<number> {
 
 async function cmdFlow(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within", "allow-permissions"]);
   const sub = parsed.positionals[0];
   const selected = (allowed: readonly string[]): string[] => {
     const tokens: string[] = [];
@@ -1568,12 +1569,12 @@ async function cmdFlow(rest: string[]): Promise<number> {
     }
   };
   if (sub === "run") {
-    accept(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
+    accept(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions"]);
     if (parsed.positionals.length < 2) throw new UsageError("flow run needs a flow file");
     if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument ${parsed.positionals[2]}`);
     const file = parsed.positionals[1];
     if (file === undefined) throw new UsageError("flow run needs a flow file");
-    return cmdFlowRun([file, ...selected(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"])]);
+    return cmdFlowRun([file, ...selected(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions"])]);
   }
   if (sub === "record") {
     accept(["json", "o", "output", "duration"]);
@@ -1591,7 +1592,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
 
 async function cmdFlowRun(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within"]);
+  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions"]);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
   const file = positionals[0];
   if (!file) throw new UsageError("flow needs a flow file");
@@ -1629,6 +1630,7 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
     lock,
     hud,
     hudSignals: hud,
+    allowPermissions: hasFlag(parsed.flags, "allow-permissions"),
   };
   const run = (): Promise<number> => mod.runFlow(client, file, opts);
   const code = lock
@@ -1712,6 +1714,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     "first",
     "no-back",
     "no-dismiss",
+    "allow-permissions",
     "journal",
     "sid",
     "node",
@@ -1765,6 +1768,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     first: hasFlag(parsed.flags, "first"),
     allowBack: !hasFlag(parsed.flags, "no-back"),
     allowDismiss: !hasFlag(parsed.flags, "no-dismiss"),
+    allowPermissions: hasFlag(parsed.flags, "allow-permissions"),
     ...(journal === undefined ? {} : { journal }),
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
     ...(sid === undefined ? {} : { sid }),

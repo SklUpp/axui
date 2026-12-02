@@ -36,6 +36,7 @@ function tree(root: UiNode): TreeInfo {
     activity: "com.example.app/.Main",
     screen: { width: 1000, height: 2000 },
     rotation: 0,
+    density: 1,
     ts: 0,
     hash: "abc",
     root,

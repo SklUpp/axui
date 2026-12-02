@@ -379,6 +379,8 @@ describe("ax mcp server", () => {
     expect(username?.role).toBe("edit");
     expect(String(login?.sid)).toHaveLength(12);
     expect(list(login?.flags)).toContain("clickable");
+    expect(String(observed.screenId)).toHaveLength(12);
+    expect(typeof login?.offscreen).toBe("boolean");
     expect(observed.total).toBeGreaterThanOrEqual(nodes.length);
     expect(observed.truncated).toBe(false);
 

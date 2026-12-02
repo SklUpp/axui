@@ -189,7 +189,7 @@ export interface HudSessionOptions {
  * best-effort so an older bridge never breaks a run.
  */
 export class HudSession {
-  private timer: number | undefined;
+  private timer: ReturnType<typeof setInterval> | undefined;
   private aborted = false;
   private pollRun: Promise<void> | undefined;
   private stopped = false;

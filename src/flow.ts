@@ -31,6 +31,7 @@ import {
   resolveCandidates,
   runWithRecovery,
   type BudgetState,
+  type PermissionGrant,
 } from "./recover.ts";
 import type {
   ActVerify,
@@ -62,6 +63,8 @@ export interface FlowOptions {
   hudSignals?: boolean;
   /** Set when the CLI also locked input (used by the signal cleanup). */
   lock?: boolean;
+  /** Opt-in: tap allow controls on recognized system permission dialogs. */
+  allowPermissions?: boolean;
 }
 
 const STEP_KEYS = [
@@ -953,16 +956,34 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     flow.guards && flow.guards.length > 0 ? new GuardRunner(client, flow.guards, opts.within) : null;
   const journal = new Journal(opts.journal);
   const within = opts.within;
-  const budgetState: BudgetState = { scrolls: 0, backs: 0, relaunches: 0 };
+  const budgetState: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] as PermissionGrant[] };
+  let grantCursor = 0;
+  /** Surfaces every permission grant once, as a `permission:` warning. */
+  const recordGrants = (): string[] => {
+    const lines: string[] = [];
+    const grants = budgetState.grants ?? [];
+    while (grantCursor < grants.length) {
+      const grant = grants[grantCursor++];
+      lines.push(`permission: granted ${grant.pkg} ${JSON.stringify(grant.label)}`);
+    }
+    return lines;
+  };
   const completed: FlowStep[] = [];
   let exitCode = 0;
   const hud = opts.hud === true
     ? new HudSession(client, { lock: opts.lock === true, signals: opts.hudSignals === true })
     : null;
-  const abortedResult = (): number => {
+  const abortedResult = (warnings: string[] = []): number => {
     process.stderr.write("aborted by user\n");
+    for (const warning of warnings) process.stderr.write(`  warning: ${warning}\n`);
     if (opts.json === true) {
-      process.stdout.write(JSON.stringify({ ok: false, code: "aborted" }) + "\n");
+      process.stdout.write(
+        JSON.stringify({
+          ok: false,
+          code: "aborted",
+          ...(warnings.length > 0 ? { warnings } : {}),
+        }) + "\n",
+      );
     }
     return 1;
   };
@@ -999,7 +1020,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       const index = i + 1;
       const label = step.id ?? actionKey(step);
       if (hud !== null) {
-        if (hud.isAborted() || (await hud.check())) return abortedResult();
+        if (hud.isAborted() || (await hud.check())) return abortedResult(recordGrants());
         await hud.update(`step ${index}/${flow.steps.length}: ${label}`);
       }
       const started = Date.now();
@@ -1039,6 +1060,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
               maxRelaunch: 1,
               allowBack: recover.back !== false,
               allowDismiss: true,
+              allowPermissions: opts.allowPermissions === true,
               allowRelaunch: flow.restart === true || recover.relaunch === true,
               ...(within === undefined ? {} : { within }),
               checkAbort: checkAbortAsync,
@@ -1052,10 +1074,12 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
           attempts = outcome.attempts;
           recovered = outcome.recovered;
         }
+        const grantWarnings = recordGrants();
         const ms = Date.now() - started;
         if (opts.json) {
           const record: Record<string, unknown> = { index, step: label, ok: true, ms };
           if (value !== undefined) record.value = value;
+          if (grantWarnings.length > 0) record.warnings = grantWarnings;
           if (attempts > 1) {
             record.attempts = attempts;
             record.recovered = recovered;
@@ -1064,15 +1088,18 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
         } else {
           const extra = attempts > 1 ? `, recovered after ${attempts} attempts` : "";
           process.stderr.write(`step ${index} ${label}: ok (${ms}ms${extra})\n`);
+          for (const warning of grantWarnings) process.stderr.write(`  warning: ${warning}\n`);
         }
         completed.push(step);
       } catch (err) {
-        if (err instanceof FlowAbort) return abortedResult();
-        if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult();
+        const grantWarnings = recordGrants();
+        if (err instanceof FlowAbort) return abortedResult(grantWarnings);
+        if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(grantWarnings);
         const ms = Date.now() - started;
         const message = errorText(err);
         if (opts.json) {
           const record: Record<string, unknown> = { index, step: label, ok: false, ms, error: message };
+          if (grantWarnings.length > 0) record.warnings = grantWarnings;
           if (err instanceof AmbiguousError) {
             record.code = "ambiguous";
             record.candidates = err.candidates;
@@ -1088,6 +1115,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
           process.stdout.write(`${JSON.stringify(record)}\n`);
         } else {
           process.stderr.write(`step ${index} ${label}: fail (${ms}ms): ${message}\n`);
+          for (const warning of grantWarnings) process.stderr.write(`  warning: ${warning}\n`);
         }
         if (opts.journal !== undefined && step.recover === false) {
           const tree = await safeTree(client);
@@ -1116,7 +1144,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
         if (step.onFail !== "continue") return exitCode;
       }
     }
-    if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult();
+    if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(recordGrants());
     return exitCode;
   } finally {
     await hud?.end();

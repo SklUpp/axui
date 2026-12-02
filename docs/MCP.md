@@ -39,11 +39,11 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | ------------ | -------------------------------------------------------------- | -------------------------------- | ------------- |
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
 | `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm` |
-| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm` |
+| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch`, `list`, or `current`                                 | state-changing on launch, not idempotent | `op`, `app` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
-| `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm` |
+| `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm`, `allowPermissions` |
 
 Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) and an `outputSchema`. Every `outputSchema` root is
@@ -52,10 +52,13 @@ and `true` for tools that drive or read the device.
 
 ### `ax_inspect`
 
-Returns `{pkg, activity, screen, rotation, hash, stable, nodes, total, truncated,
-matches?, changes?, image?, untrusted}`. Each node carries `key`, stable `sid`, `cls`,
-`role`, `label`, `bounds`, `flags`, `editable`, and `clickable`. `key` is a traversal
-path, not an identity; use `sid` when you need stability across re-maps.
+Returns `{pkg, activity, screenId, screen, rotation, hash, stable, nodes, total, truncated,
+matches?, changes?, image?, untrusted}`. `screenId` is the advisory 12-hex
+`sha1(pkg|activity|sorted top-level interactive gids)`; it is recomputed per call (never cached)
+and is not the graph screen identity. Each node carries `key`, stable `sid`, `cls`,
+`role`, `label`, `bounds`, `flags`, `editable`, `clickable`, and `offscreen` (`true` when the
+node lies outside the screen or its scrollable ancestor viewports; it is marked, never dropped).
+`key` is a traversal path, not an identity; use `sid` when you need stability across re-maps.
 
 - `since` — pass a previous `hash` to ask the bridge for a no-op check. When nothing
   changed the result is compact `{unchanged: true, hash}` (no nodes). When the bridge
@@ -147,6 +150,20 @@ can still surprise it.
 input is already locked (for example by `ax_service lock`), the run uses the existing
 lock and leaves it in place instead of unlocking it.
 
+`allowPermissions: true` is off by default. With it off, a recognized permission dialog
+stops the run with a diagnostic naming `allowPermissions`; it is never clicked or
+dismissed. When set, recovery checks the dialog before settle/BACK and taps only an
+allow-type control (`Allow`, `While using the app`, `Only this time`,
+`При использовании приложения`, or the other Russian equivalents) on recognized system
+permission dialogs (`com.android.permissioncontroller`,
+`com.google.android.permissioncontroller`, `com.miui.securitycenter`,
+`com.android.packageinstaller`, `com.google.android.packageinstaller`) for the whole run,
+with no grant limit. `maxActions` still caps total actions and can stop the run before
+every grant. It never taps Deny and never confirms accessibility, device-admin,
+install-unknown, overlay, IME, or default-app screens. Each grant appears as a
+`permission:` warning. **This grants real OS permissions to the foreground app.**
+Obtain explicit user approval before setting it.
+
 ### `ax_app`
 
 - `launch` — `app` is a package or a human label. Labels resolve through the bridge
@@ -177,7 +194,9 @@ lock and leaves it in place instead of unlocking it.
 
 `ax_flow` reads a local flow file; when the file body or `vars` contains a destructive
 word it returns `confirmation_required` until retried with `confirm: true`. This is a
-text scan, not execution tracing.
+text scan, not execution tracing. `allowPermissions: true` follows the same opt-in
+contract as `ax_auto`: it grants real OS permissions for the whole flow run and is off
+by default.
 
 Need to wait for the screen to settle? Use `ax_inspect` with `waitIdle: true`.
 

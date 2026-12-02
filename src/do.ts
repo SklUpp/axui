@@ -43,6 +43,7 @@ import {
   scrollableWithin,
   type AttemptRecord,
   type CandidateView,
+  type PermissionGrant,
 } from "./recover.ts";
 import type { Bounds, Flow, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
 
@@ -79,6 +80,8 @@ export interface DoOptions {
   maxBack?: number;
   allowBack?: boolean;
   allowDismiss?: boolean;
+  /** Opt-in: tap allow controls on recognized system permission dialogs. */
+  allowPermissions?: boolean;
   journal?: string;
   shotOnFail?: boolean;
   sid?: string;
@@ -764,8 +767,19 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
   const errors: string[] = [];
   const flowSteps: FlowStep[] = [];
   const completedSegments: DoSegment[] = [];
-  let lastFailed: { steps: DoStepResult[]; flow: FlowStep[]; warnings: string[] } | null = null;
-  const budgetState = { scrolls: 0, backs: 0, relaunches: 0 };
+  type FailedRun = { steps: DoStepResult[]; flow: FlowStep[]; warnings: string[] };
+  let lastFailed: FailedRun | null = null;
+  const budgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] as PermissionGrant[] };
+  let grantCursor = 0;
+  /** Surfaces every permission grant once, as a `permission:` warning. */
+  const recordGrants = (step?: DoStepResult): void => {
+    while (grantCursor < budgetState.grants.length) {
+      const grant = budgetState.grants[grantCursor++];
+      const warning = `permission: granted ${grant.pkg} ${JSON.stringify(grant.label)}`;
+      warnings.push(warning);
+      if (step !== undefined) step.warnings = [...(step.warnings ?? []), warning];
+    }
+  };
   let actions = 0;
   const countAction = (): number => {
     if (actions >= maxActions) throw new DoAbort(1, `max-actions ${maxActions} reached`, "budget");
@@ -1250,6 +1264,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               maxRelaunch: 1,
               allowBack: options.allowBack !== false,
               allowDismiss: options.allowDismiss !== false,
+              allowPermissions: options.allowPermissions === true,
               allowRelaunch: options.app !== undefined,
               ...(within === undefined ? {} : { within }),
               countAction,
@@ -1261,6 +1276,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             shotOnFail: options.shotOnFail === true,
           });
       const step = steps[steps.length - 1];
+      recordGrants(step);
       if (step && outcome.attempts > 1) {
         step.attempts = outcome.attempts;
         step.recovered = true;
@@ -1270,6 +1286,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     await guardAbort();
     return makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
   } catch (err) {
+    recordGrants();
     if (err instanceof BridgeError) throw err;
     if (err instanceof UsageError) throw err;
     if (err instanceof AmbiguousError) {
@@ -1282,7 +1299,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     }
     if (err instanceof ExhaustedError) {
       errors.push(err.message);
-      const failed = lastFailed;
+      // Assigned inside attemptStep(), which TS cannot track through the closure.
+      const failed = lastFailed as FailedRun | null;
       if (failed) {
         steps.push(...failed.steps);
         flowSteps.push(...failed.flow);

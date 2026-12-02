@@ -34,7 +34,7 @@ import { AxSelect, treeContainsText, type SelectorEntry } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
 import { runFlow } from "./flow.ts";
 import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
-import { AmbiguousError, candidateViews, failureShotFile, findByKey, resolveCandidates } from "./recover.ts";
+import { AmbiguousError, candidateViews, failureShotFile, findByKey, resolveCandidates, type ResolveOptions } from "./recover.ts";
 import { exitCodeFor } from "./schema.ts";
 import { UsageError } from "./args.ts";
 import { buildScreen, type BriefNode } from "./screen.ts";
@@ -195,8 +195,9 @@ const OBSERVE_NODE_SCHEMA = objectSchema(
     flags: { type: "array", items: STRING },
     editable: BOOLEAN,
     clickable: BOOLEAN,
+    offscreen: BOOLEAN,
   },
-  ["key", "sid", "gid", "cls", "role", "label", "bounds", "flags", "editable", "clickable"],
+  ["key", "sid", "gid", "cls", "role", "label", "bounds", "flags", "editable", "clickable", "offscreen"],
 );
 
 const OBSERVE_MATCH_SCHEMA = objectSchema(
@@ -237,6 +238,7 @@ const OBSERVE_CHANGED_SCHEMA = objectSchema(
   {
     pkg: STRING,
     activity: STRING,
+    screenId: STRING,
     screen: objectSchema({ width: INTEGER, height: INTEGER }, ["width", "height"]),
     rotation: INTEGER,
     hash: STRING,
@@ -249,7 +251,7 @@ const OBSERVE_CHANGED_SCHEMA = objectSchema(
     image: IMAGE_SCHEMA,
     untrusted: UNTRUSTED_SCHEMA,
   },
-  ["pkg", "activity", "screen", "rotation", "hash", "stable", "nodes", "total", "truncated"],
+  ["pkg", "activity", "screenId", "screen", "rotation", "hash", "stable", "nodes", "total", "truncated"],
 );
 
 const OBSERVE_UNCHANGED_SCHEMA = objectSchema({ unchanged: BOOLEAN, hash: STRING }, ["unchanged", "hash"]);
@@ -469,7 +471,10 @@ const TOOLS: ToolDef[] = [
       "Preferred multi-step tool. Accepts a structured steps array (or a goal string on the " +
       "CLI): open/click/long/type/wait/swipe. It analyzes the full tree, scrolls within bounds, " +
       "prefers unique selectors, retries one alternate, verifies each action, and returns " +
-      "structured warnings. Failures return isError with the partial steps and a screenshot.",
+      "structured warnings. Failures return isError with the partial steps and a screenshot. " +
+      "allowPermissions:true taps the allow control on recognized system permission dialogs " +
+      "for the whole run; that grants real OS permissions and stays off by default. With it " +
+      "off, a recognized permission dialog stops the run instead of being clicked.",
     inputSchema: objectSchema(
       {
         goal: STRING,
@@ -491,6 +496,7 @@ const TOOLS: ToolDef[] = [
         lock: BOOLEAN,
         captureOnFail: BOOLEAN,
         confirm: BOOLEAN,
+        allowPermissions: BOOLEAN,
       },
       [],
     ),
@@ -551,13 +557,16 @@ const TOOLS: ToolDef[] = [
     title: "Run flow",
     description:
       "Run an existing JSON flow file with optional variables. Destructive-looking files need " +
-      "confirm:true. There are no authoring tools.",
+      "confirm:true. There are no authoring tools. allowPermissions:true taps the allow control " +
+      "on recognized system permission dialogs for the whole run; that grants real OS permissions " +
+      "and stays off by default. With it off, a permission dialog stops the run.",
     inputSchema: objectSchema(
       {
         file: STRING,
         vars: { type: "object", additionalProperties: STRING },
         confirm: BOOLEAN,
         lock: BOOLEAN,
+        allowPermissions: BOOLEAN,
       },
       ["file"],
     ),
@@ -811,6 +820,7 @@ function observeNode(node: BriefNode): Record<string, unknown> {
     flags: briefFlags(node),
     editable: node.editable,
     clickable: node.clickable,
+    offscreen: node.offscreen,
   };
 }
 
@@ -1380,6 +1390,7 @@ async function callTool(
       const value: Record<string, unknown> = {
         pkg: sanitizeDeviceText(tree.pkg),
         activity: sanitizeDeviceText(tree.activity),
+        screenId: sanitizeDeviceText(screen.screenId),
         screen: tree.screen,
         rotation: tree.rotation,
         hash,
@@ -1568,6 +1579,7 @@ async function callTool(
         timeoutMs: timeoutArg(args, "timeoutMs"),
         keep: boolArg(args, "keep") === true,
         lock,
+        allowPermissions: boolArg(args, "allowPermissions") === true,
       });
       let result: DoResult;
       try {
@@ -1847,9 +1859,11 @@ async function callTool(
         }
       }
       const lock = boolArg(args, "lock") === true;
+      const allowPermissions = boolArg(args, "allowPermissions") === true;
       const runFlowLocked = () => runFlow(client, file, {
         json: false,
         vars,
+        allowPermissions,
         // MCP stdout is protocol-only: flow `log` steps go to stderr.
         log: (...parts: unknown[]) => {
           process.stderr.write(parts.map((part) => String(part)).join(" ") + "\n");

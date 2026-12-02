@@ -203,7 +203,7 @@ describe("fake bridge contract: busy retry", () => {
       expect(bridge.busyStreamAnswers).toBe(1);
       expect(bridge.streamConnections).toBe(1);
     } finally {
-      await stream.return();
+      await stream.return(undefined);
     }
   });
 });
@@ -225,7 +225,7 @@ describe("fake bridge contract: structural gid", () => {
     target.bounds = [1, 2, 3, 4];
     target.text = "changed";
     assignGids(mutated.root);
-    expect(target.gid).toBe(firstUser?.gid);
+    expect<string | undefined>(target.gid).toBe(firstUser?.gid);
 
     const walk = (n: UiNode): void => {
       expect(n.gid).toMatch(/^[0-9a-f]{12}$/);
@@ -233,7 +233,7 @@ describe("fake bridge contract: structural gid", () => {
     };
     walk(first.root);
     for (const node of buildScreen(first, { all: true }).nodes) {
-      expect(node.gid).toBe(byKey(first.root, node.key)?.gid);
+      expect<string | undefined>(node.gid).toBe(byKey(first.root, node.key)?.gid);
     }
   });
 
@@ -342,7 +342,8 @@ describe("fake bridge contract: structural gid", () => {
     if (!Array.isArray(results)) throw new Error("batch results missing");
     expect(obj(results[0]).ok).toBe(true);
 
-    const invalid = await client.call("tree", { windowId: "two" });
+    // Intentionally invalid wire input: the bridge must reject a non-number windowId.
+    const invalid = await client.call("tree", { windowId: "two" } as unknown as { windowId?: number });
     expect(invalid.ok).toBe(false);
     expect(invalid.code).toBe("bad_request");
   });

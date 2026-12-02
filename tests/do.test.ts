@@ -82,7 +82,7 @@ describe("ax auto", () => {
     expect(doc.ok).toBe(true);
     expect(list(doc.steps)).toHaveLength(3);
     for (const step of list(doc.steps).map(obj)) expect(step.verified).toBe(true);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
     expect(fake.state.fields.username).toBe("bob");
   });
 
@@ -106,7 +106,7 @@ describe("ax auto", () => {
     const steps = list(doc.steps).map(obj);
     expect(steps[0]?.verified).toBe(true);
     expect(list(steps[0]?.warnings).join(" ")).toContain("scrolled");
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("dry-run plans without mutating and reports the flow", async () => {
@@ -277,7 +277,7 @@ describe("ax auto", () => {
     fake.state.screen = "dupes";
     const clicked = await runCli(["auto", 'click "Save; draft"', "--json"], env);
     expect(clicked.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
 
     fake.state.screen = "login";
     const typed = await runCli(
@@ -292,7 +292,7 @@ describe("ax auto", () => {
     const fake = await bridge({ emptyHash: true });
     const result = await runCli(["auto", "click Hidden action", "--json"], envFor(fake));
     expect(result.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("unsupported goal segments are usage errors", async () => {
@@ -330,7 +330,7 @@ describe("ax auto", () => {
     expect(result.code).toBe(0);
     const doc = obj(JSON.parse(result.stdout));
     expect(doc.ok).toBe(true);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
     expect(fake.state.swipes).toBeGreaterThan(0);
     expect(fake.state.lock).toBeNull();
     const warnings = [

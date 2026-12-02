@@ -35,7 +35,7 @@ ax auto "open com.android.settings; click Wi-Fi" --json
 ax screenshot --scale 0.5 -o shot.png
 ```
 
-`ax auto` is deterministic: it locates targets in the tree, scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; `--lock` blocks user input for the run; `--shot-on-fail` saves a PNG on failure. `--app` launches first; `--hud` adds a small floating `ax: …` HUD with **Abort**; plain runs show no HUD. Abort stops the run with exit 1 and `code:"aborted"`, removes the HUD, and releases the lock.
+`ax auto` is deterministic: it locates targets in the tree, scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; `--lock` blocks user input for the run; `--shot-on-fail` saves a PNG on failure. `--app` launches first; `--hud` adds a small floating `ax: …` HUD with **Abort**; plain runs show no HUD. Abort stops the run with exit 1 and `code:"aborted"`, removes the HUD, and releases the lock. `--allow-permissions` is off by default; with it off, a recognized system permission dialog stops the run. When set, recovery grants permission dialogs before any BACK/settle for the whole run; this grants real OS permissions, and `--max-actions` still applies.
 
 ## Agents (MCP)
 
@@ -59,8 +59,8 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 |---|---|
 | `ax inspect` | Screen map; `--full` tree, `--query` search, `--all`, `--windows`, `--wait-idle` |
 | `ax act` | One verified action: click, long, type, swipe, key, scroll, check, focus, wait, gesture; `--steps` for batches |
-| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--hud` adds Abort |
-| `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first, `--hud` adds Abort |
+| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--hud` adds Abort, `--allow-permissions` grants OS permissions |
+| `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first, `--allow-permissions` grants OS permissions |
 | `ax script` | Run a Bun script with the UI API |
 | `ax screenshot` | PNG with `--scale` / `--crop x,y,w,h`, JSON geometry |
 | `ax open` / `ax apps` | Launch by package or label; list launchable apps |

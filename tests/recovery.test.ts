@@ -3,9 +3,21 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
-import { candidateViews, nodeInScope, resolveCandidates } from "../src/recover.ts";
+import { BridgeClient } from "../src/client.ts";
+import { OpError } from "../src/ops.ts";
+import {
+  ExhaustedError,
+  Journal,
+  candidateViews,
+  dismissDialog,
+  nodeInScope,
+  permissionTarget,
+  resolveCandidates,
+  runWithRecovery,
+  type BudgetState,
+} from "../src/recover.ts";
 import { analyzeTree, type ResolvedTarget } from "../src/analyze.ts";
-import type { Bounds, TreeInfo, UiNode } from "../src/types.ts";
+import type { Bounds, CommandResult, OpArgs, OpName, TreeInfo, UiNode } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -70,6 +82,119 @@ function textNode(key: string, idx: number, text: string): UiNode {
     focused: false,
     children: [],
   };
+}
+
+function uiNode(key: string, text: string, clickable = true, children: UiNode[] = []): UiNode {
+  return {
+    key,
+    idx: Number(key.split(".").at(-1) ?? 0),
+    depth: key.split(".").length - 1,
+    sid: `sid-${key}`,
+    gid: `gid-${key}`,
+    cls: "android.widget.Button",
+    id: "",
+    text,
+    desc: "",
+    pkg: "com.android.permissioncontroller",
+    bounds: [0, 0, 10, 10],
+    clickable,
+    longClickable: false,
+    scrollable: false,
+    editable: false,
+    checkable: false,
+    checked: false,
+    selected: false,
+    enabled: true,
+    visible: true,
+    focused: false,
+    children,
+  };
+}
+
+function permissionTree(pkg: string, allow: string | null, deny: string | null = "Don't allow"): TreeInfo {
+  const children: UiNode[] = [uiNode("0.0", "Allow access?", false)];
+  if (allow !== null) children.push(uiNode("0.1", allow));
+  if (deny !== null) children.push(uiNode("0.2", deny));
+  const root = { ...uiNode("0", "", false, children), cls: "android.widget.FrameLayout" };
+  return {
+    pkg,
+    activity: `${pkg}/.GrantPermissionsActivity`,
+    screen: { width: 1080, height: 2400 },
+    rotation: 0,
+    density: 1,
+    ts: 1,
+    hash: `permission-tree:${pkg}:${allow ?? "none"}:${deny ?? "none"}`,
+    root,
+  };
+}
+
+/** Serves a sequence of permission dialogs and records each click. */
+class DialogBridge extends BridgeClient {
+  clicks: string[] = [];
+  private index = 0;
+
+  constructor(private readonly trees: TreeInfo[]) {
+    super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+  }
+
+  override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+    if (op === "tree") {
+      const tree = this.trees[Math.min(this.index, this.trees.length - 1)];
+      return { ok: true, value: tree, ms: 1 };
+    }
+    if (op === "idle") {
+      return { ok: true, value: { stable: true, hash: "idle", waitedMs: 0 }, ms: 1 };
+    }
+    if (op === "click") {
+      const key = String((args as Record<string, unknown> | undefined)?.key ?? "");
+      this.clicks.push(key);
+      this.index++;
+      return {
+        ok: true,
+        value: { clicked: { key, text: "Allow", bounds: [0, 0, 10, 10], byCoord: false } },
+        ms: 1,
+      };
+    }
+    return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+  }
+}
+
+/** A permission dialog where BACK dismisses it without granting. */
+class BackCancelsBridge extends BridgeClient {
+  granted = false;
+  backCalls = 0;
+  idleCalls = 0;
+
+  constructor() {
+    super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+  }
+
+  override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+    if (op === "tree") {
+      const tree = this.granted
+        ? permissionTree("com.example.app", null, null)
+        : permissionTree("com.android.permissioncontroller", "Allow");
+      return { ok: true, value: tree, ms: 1 };
+    }
+    if (op === "idle") {
+      this.idleCalls++;
+      return { ok: true, value: { stable: true, hash: "idle", waitedMs: 0 }, ms: 1 };
+    }
+    if (op === "key") {
+      this.backCalls++;
+      return { ok: true, value: { name: "back" }, ms: 1 };
+    }
+    if (op === "click") {
+      const key = String((args as Record<string, unknown> | undefined)?.key ?? "");
+      this.granted = true;
+      return {
+        ok: true,
+        value: { clicked: { key, text: "Allow", bounds: [0, 0, 10, 10], byCoord: false } },
+        ms: 1,
+      };
+    }
+    return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+  }
 }
 
 test("a unique exact goal label wins over substring neighbours", () => {
@@ -315,7 +440,7 @@ describe("R1 recovery ladder", () => {
     const step = obj(list(doc.steps)[0]);
     expect(step.verified).toBe(true);
     expect(String(list(step.warnings).join(" "))).toContain("scrolled");
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("recovers after back reaches the expected screen", async () => {
@@ -328,18 +453,28 @@ describe("R1 recovery ladder", () => {
     expect(step.ok).toBe(true);
     expect(Number(step.attempts)).toBeGreaterThan(1);
     expect(step.recovered).toBe(true);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
-  test("recovers by dismissing an allowlisted dialog", async () => {
+  test("stops on a permission dialog unless --allow-permissions", async () => {
     const fake = await bridge();
     fake.state.pkg = "com.android.permissioncontroller";
     fake.state.screen = "dialog";
     const result = await runCli(["auto", "click Target row", "--json"], envFor(fake));
-    expect(result.code).toBe(0);
+    expect(result.code).toBe(1);
     const doc = obj(JSON.parse(result.stdout));
-    expect(obj(list(doc.steps)[0]).verified).toBe(true);
-    expect(fake.state.screen).toBe("welcome");
+    expect(doc.code).toBe("exhausted");
+    expect(String(list(doc.errors).join(" "))).toContain("--allow-permissions");
+    expect(fake.state.lastAction).toBeNull();
+    expect(fake.state.screen).toBe("dialog");
+  });
+
+  test("ordinary allowlisted dialogs remain dismissible", async () => {
+    const tree = permissionTree("com.android.systemui", "Not now", null);
+    tree.root.children = [uiNode("0.0", "Not now")];
+    const client = new DialogBridge([tree]);
+    expect(await dismissDialog(client, tree)).toBe(true);
+    expect(client.clicks).toHaveLength(1);
   });
 
   test("relaunch replays completed flow steps, including typing", async () => {
@@ -368,7 +503,7 @@ describe("R1 recovery ladder", () => {
     expect(click.ok).toBe(true);
     expect(Number(click.attempts)).toBeGreaterThan(1);
     expect(click.recovered).toBe(true);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
     expect(fake.state.fields.username).toBe("bob");
   });
 
@@ -424,7 +559,7 @@ describe("R1 recovery ladder", () => {
     fake.state.screen = "scoped";
     const inside = await runCli(["auto", "click Open", "--within", "#scope", "--json"], envFor(fake));
     expect(inside.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
 
     fake.state.screen = "scoped";
     const ambiguous = await runCli(["auto", "click Open", "--json"], envFor(fake));
@@ -442,7 +577,7 @@ describe("R1 recovery ladder", () => {
     const scope = node("0.0", "scope", [target]);
     const outside = node("0.1", "outside");
     const tree: TreeInfo = {
-      pkg: "p", activity: "", hash: "h", ts: 0, rotation: 0, screen: { width: 10, height: 10 },
+      pkg: "p", activity: "", hash: "h", ts: 0, rotation: 0, density: 1, screen: { width: 10, height: 10 },
       root: node("0", "", [scope, outside]),
     };
     expect(nodeInScope(tree, target, [{ id: "scope" }])).toBe(true);
@@ -474,7 +609,7 @@ describe("R1 recovery ladder", () => {
     const steps = list(doc.steps).map(obj);
     expect(steps[0]?.action).toBe("open");
     expect(steps[0]?.target).toBe("com.example.app");
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("exhaustion exposes step and a failure journal with observed", async () => {
@@ -545,7 +680,7 @@ describe("R1 recovery ladder", () => {
     );
     const result = await runCli(["flow", "run", flowPath], envFor(fake));
     expect(result.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("two nodes sharing an id are ambiguous unless --first", async () => {
@@ -560,7 +695,7 @@ describe("R1 recovery ladder", () => {
     fake.state.screen = "dupids";
     const first = await runCli(["auto", "click title", "--first", "--json"], envFor(fake));
     expect(first.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("--strict and --first together are a usage error", async () => {
@@ -600,7 +735,7 @@ describe("R1 recovery ladder", () => {
     fake.state.screen = "scoped";
     const scoped = await runCli(["flow", "run", flowPath, "--within", "#scope", "--json"], envFor(fake));
     expect(scoped.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("bridge failures exit 3 without entering the recovery ladder", async () => {
@@ -691,7 +826,7 @@ describe("R1 recovery ladder", () => {
       envFor(fake),
     );
     expect(result.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("auto wait reports an ambiguous in-scope target instead of timing out", async () => {
@@ -846,7 +981,7 @@ describe("R1 recovery ladder", () => {
     fake.state.screen = "scoped";
     const retried = await runCli(["flow", "run", retryPath, "--within", "#scope"], envFor(fake));
     expect(retried.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
 
     fake.state.screen = "scoped";
     const retryMissing = await runCli(["flow", "run", retryPath, "--within", "#nope", "--json"], envFor(fake));
@@ -872,7 +1007,7 @@ describe("R1 recovery ladder", () => {
     );
     const result = await runCli(["flow", "run", flowPath], envFor(fake));
     expect(result.code).toBe(0);
-    expect(fake.state.screen).toBe("welcome");
+    expect<string>(fake.state.screen).toBe("welcome");
   });
 
   test("flow ambiguity fails by default and onAmbiguous:first overrides it", async () => {
@@ -931,5 +1066,242 @@ describe("R1 recovery ladder", () => {
     const first = await runCli(["flow", "run", firstPath, "--json"], envFor(fake));
     expect(first.code).toBe(0);
     expect(first.stderr).toContain("ambiguous target");
+  });
+});
+
+describe("--allow-permissions", () => {
+  test("default auto never clicks a permission dialog", async () => {
+    const fake = await bridge();
+    fake.state.pkg = "com.android.permissioncontroller";
+    fake.state.screen = "dialog";
+    const result = await runCli(
+      ["auto", "click definitely-absent", "--max-scroll", "0", "--no-back", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(1);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.code).toBe("exhausted");
+    expect(String(list(doc.errors).join(" "))).toContain("--allow-permissions");
+    expect(fake.state.lastAction).toBeNull();
+    expect(fake.state.screen).toBe("dialog");
+  });
+
+  test("grants before settle/BACK even when BACK would cancel the dialog", async () => {
+    const client = new BackCancelsBridge();
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    const outcome = await runWithRecovery({
+      client,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: {
+        deadline: Number.POSITIVE_INFINITY,
+        maxRecover: 2,
+        maxScroll: 5,
+        maxBack: 2,
+        maxRelaunch: 1,
+        allowBack: true,
+        allowDismiss: true,
+        allowRelaunch: false,
+        allowPermissions: true,
+        state,
+      },
+      attempt: async () => {
+        if (!client.granted) throw new OpError("not_found", "missing");
+        return "ok";
+      },
+    });
+    expect(outcome.permissions.map((grant) => grant.label)).toEqual(["Allow"]);
+    expect(client.backCalls).toBe(0);
+    expect(client.idleCalls).toBe(0);
+  });
+
+  test("non-dialog screens in a permission package keep the normal ladder", async () => {
+    const client = new DialogBridge([permissionTree("com.miui.securitycenter", null, null)]);
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    let attempts = 0;
+    const outcome = await runWithRecovery({
+      client,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: {
+        deadline: Number.POSITIVE_INFINITY,
+        maxRecover: 2,
+        maxScroll: 0,
+        maxBack: 0,
+        maxRelaunch: 0,
+        allowBack: false,
+        allowDismiss: true,
+        allowRelaunch: false,
+        allowPermissions: false,
+        state,
+      },
+      attempt: async () => {
+        attempts++;
+        if (attempts === 1) throw new OpError("not_found", "missing");
+        return "ok";
+      },
+    });
+    expect(outcome.value).toBe("ok");
+    expect(outcome.permissions).toEqual([]);
+    expect(attempts).toBe(2);
+  });
+
+  test("Android 8/9 packageinstaller dialogs grant only with the flag", async () => {
+    for (const pkg of ["com.android.packageinstaller", "com.google.android.packageinstaller"]) {
+      const tree = permissionTree(pkg, "Allow");
+      expect(permissionTarget(tree)?.label).toBe("Allow");
+
+      const offState: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+      const off = new DialogBridge([tree]);
+      let offError: unknown;
+      try {
+        await runWithRecovery({
+          client: off,
+          journal: new Journal(),
+          step: 1,
+          action: "click",
+          budgets: {
+            deadline: Number.POSITIVE_INFINITY,
+            maxRecover: 2,
+            maxScroll: 0,
+            maxBack: 0,
+            maxRelaunch: 0,
+            allowBack: false,
+            allowDismiss: true,
+            allowRelaunch: false,
+            allowPermissions: false,
+            state: offState,
+          },
+          attempt: async () => {
+            throw new OpError("not_found", "missing");
+          },
+        });
+      } catch (err) {
+        offError = err;
+      }
+      expect(offError).toBeInstanceOf(ExhaustedError);
+      expect(off.clicks).toHaveLength(0);
+
+      const onState: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+      const on = new DialogBridge([tree]);
+      let attempts = 0;
+      const outcome = await runWithRecovery({
+        client: on,
+        journal: new Journal(),
+        step: 1,
+        action: "click",
+        budgets: {
+          deadline: Number.POSITIVE_INFINITY,
+          maxRecover: 2,
+          maxScroll: 0,
+          maxBack: 0,
+          maxRelaunch: 0,
+          allowBack: false,
+          allowDismiss: true,
+          allowRelaunch: false,
+          allowPermissions: true,
+          state: onState,
+        },
+        attempt: async () => {
+          attempts++;
+          if (attempts === 1) throw new OpError("not_found", "missing");
+          return "ok";
+        },
+      });
+      expect(outcome.permissions.map((grant) => grant.pkg)).toEqual([pkg]);
+    }
+  });
+
+  test("flag taps Allow on a fake permissioncontroller dialog and logs the grant", async () => {
+    const fake = await bridge();
+    fake.state.pkg = "com.android.permissioncontroller";
+    fake.state.screen = "dialog";
+    const result = await runCli(
+      ["auto", "click Target row", "--allow-permissions", "--no-dismiss", "--no-back", "--max-scroll", "0", "--json"],
+      envFor(fake),
+    );
+    expect(fake.state.lastAction).toBe("click:Allow");
+    const doc = obj(JSON.parse(result.stdout));
+    expect(String(list(doc.warnings).join(" "))).toContain(
+      'permission: granted com.android.permissioncontroller "Allow"',
+    );
+  });
+
+  test("recognizes permission dialogs but refuses Deny-only, deny-shaped and unknown packages", () => {
+    const allow = permissionTree("com.android.permissioncontroller", "Allow");
+    expect(permissionTarget(allow)?.label).toBe("Allow");
+    expect(permissionTarget(permissionTree("com.android.permissioncontroller", null))).toBeNull();
+    expect(permissionTarget(permissionTree("com.android.permissioncontroller", "Allow", null))).toBeNull();
+    expect(permissionTarget(permissionTree("com.example.app", "Allow"))).toBeNull();
+    expect(permissionTarget(permissionTree("com.lbe.security.miui", "Allow"))).toBeNull();
+  });
+
+  test("accepts Russian labels and MIUI permission package", () => {
+    expect(permissionTarget(permissionTree("com.miui.securitycenter", "Разрешить"))?.label).toBe("Разрешить");
+    expect(permissionTarget(permissionTree("com.android.permissioncontroller", "Только в этот раз"))?.label).toBe(
+      "Только в этот раз",
+    );
+    expect(
+      permissionTarget(permissionTree("com.android.permissioncontroller", "При использовании приложения"))?.label,
+    ).toBe("При использовании приложения");
+  });
+
+  test("refuses accessibility, install-unknown, overlay, IME and default-app dialogs", () => {
+    for (const title of [
+      "Accessibility",
+      "Install unknown apps",
+      "Display over other apps",
+      "Input method",
+      "Default browser",
+    ]) {
+      const tree = permissionTree("com.android.permissioncontroller", "Allow");
+      tree.root.children.unshift(uiNode("0.9", title, false));
+      expect(permissionTarget(tree)).toBeNull();
+    }
+  });
+
+  test("multiple permission dialogs are all accepted without a grant cap", async () => {
+    const dialogs = [
+      permissionTree("com.android.permissioncontroller", "Allow"),
+      permissionTree("com.android.permissioncontroller", "While using the app"),
+      permissionTree("com.android.permissioncontroller", "Only this time"),
+    ];
+    const client = new DialogBridge(dialogs);
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    let error: unknown;
+    try {
+      await runWithRecovery({
+        client,
+        journal: new Journal(),
+        step: 1,
+        action: "click",
+        budgets: {
+          deadline: Number.POSITIVE_INFINITY,
+          maxRecover: 1,
+          maxScroll: 0,
+          maxBack: 0,
+          maxRelaunch: 0,
+          allowBack: false,
+          allowDismiss: false,
+          allowRelaunch: false,
+          allowPermissions: true,
+          state,
+        },
+        attempt: async () => {
+          throw new OpError("unverified", "still missing");
+        },
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(ExhaustedError);
+    expect(client.clicks).toHaveLength(3);
+    expect((state.grants ?? []).map((grant) => grant.label)).toEqual([
+      "Allow",
+      "While using the app",
+      "Only this time",
+    ]);
   });
 });

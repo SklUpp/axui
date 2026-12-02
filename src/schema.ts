@@ -214,7 +214,7 @@ export const SCHEMA: SchemaDoc = {
       usage:
         'ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
         '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
-        '          [--no-back] [--no-dismiss] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
+        '          [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
@@ -233,6 +233,11 @@ export const SCHEMA: SchemaDoc = {
         { name: "first", type: "boolean", note: "act on the top ambiguous candidate" },
         { name: "no-back", type: "boolean", note: "disable the BACK recovery rung" },
         { name: "no-dismiss", type: "boolean", note: "disable allowlisted dialog dismissal" },
+        {
+          name: "allow-permissions",
+          type: "boolean",
+          note: "default: a permission dialog stops the run; set to grant Allow on recognized system dialogs (real OS permissions)",
+        },
         { name: "journal", type: "string", note: "append JSONL attempts to this path" },
         { name: "sid", type: "string", note: "explicit accessibility node id" },
         { name: "node", type: "string", note: "explicit tree key" },
@@ -246,7 +251,7 @@ export const SCHEMA: SchemaDoc = {
       name: "flow",
       summary: "Run, record, or scaffold a JSON flow file.",
       usage:
-        "ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--journal PATH] [--shot-on-fail] [--json]\n" +
+        "ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
         "ax flow record [-o flow.json] [--duration 15000] [--json]\n" +
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
@@ -260,6 +265,11 @@ export const SCHEMA: SchemaDoc = {
         { name: "within", type: "string", note: "run: scope every target lookup" },
         { name: "journal", type: "string", note: "run: append JSONL attempts to this path" },
         { name: "shot-on-fail", type: "boolean", note: "run: capture a PNG on failed attempts" },
+        {
+          name: "allow-permissions",
+          type: "boolean",
+          note: "run: default stops on a permission dialog; set to grant Allow (real OS permissions)",
+        },
         { name: "o", type: "string" },
         { name: "output", type: "string" },
         { name: "duration", type: "number", default: 15000, note: "record: clamped to 500..120000 ms" },

@@ -33,16 +33,17 @@ function obj(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-async function readUntil(
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  needle: string,
-  prior = "",
-): Promise<string> {
+/** Minimal reader shape: fetch/Response readers and Bun subprocess pipes both fit. */
+interface ByteReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>;
+}
+
+async function readUntil(reader: ByteReader, needle: string, prior = ""): Promise<string> {
   const decoder = new TextDecoder();
   let text = prior;
   for (;;) {
     const { done, value } = await reader.read();
-    if (done) throw new Error(`stream ended before ${JSON.stringify(needle)}; saw: ${text}`);
+    if (done || value === undefined) throw new Error(`stream ended before ${JSON.stringify(needle)}; saw: ${text}`);
     text += decoder.decode(value, { stream: true });
     if (text.includes(needle)) return text;
   }
@@ -235,7 +236,7 @@ test("client stream reconnects with backoff and resumes from the last id", async
     expect(resumed.value.kind).toBe("log");
     expect(resumed.value.data.after).toBe("reconnect");
   } finally {
-    await stream.return();
+    await stream.return(undefined);
   }
 });
 
@@ -264,7 +265,7 @@ test("client surfaces server gap notices, including a reset cursor", async () =>
     expect(first.value.oldest).toBeGreaterThan(1);
     expect(first.value.next).toBe(first.value.oldest - 1);
   } finally {
-    await stream.return();
+    await stream.return(undefined);
   }
 
   const reset = client.streamEvents(5000);
@@ -275,6 +276,6 @@ test("client surfaces server gap notices, including a reset cursor", async () =>
     expect(first.value.gap).toBe(true);
     expect(first.value.next).toBeGreaterThanOrEqual(0);
   } finally {
-    await reset.return();
+    await reset.return(undefined);
   }
 });

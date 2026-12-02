@@ -80,11 +80,24 @@ boolean flags, `bounds*`, `depth`, `hasChild`, `not`, plus the structural `role`
 
 ## Recovery and ambiguity
 
-Every step retries through a bounded ladder after a failure: settle (wait idle up to
-750 ms), scroll inside the target screen, press BACK, dismiss an allowlisted safe
-dialog, then (only with flow `restart:true` or step `recover:{relaunch:true}`) launch
-the app again and replay completed steps once. Budgets: 5 scrolls, 2 BACK presses,
-1 relaunch per run; `recover` selects how many recovery actions may run per step.
+Every step retries through a bounded ladder after a failure: recognized system
+permission dialogs are evaluated first and grant an allow control (only with
+`--allow-permissions`) before settle/BACK so BACK cannot cancel them; otherwise settle
+(wait idle up to 750 ms), scroll inside the target screen, press BACK, dismiss an
+allowlisted safe dialog, then (only with flow `restart:true` or step
+`recover:{relaunch:true}`) launch the app again and replay completed steps once.
+Budgets: 5 scrolls, 2 BACK presses, 1 relaunch per run; `recover` selects how many
+recovery actions may run per step. With `--allow-permissions` off, a recognized permission dialog
+stops the run with a `--allow-permissions` diagnostic instead of being dismissed.
+
+`flow run --allow-permissions` is off by default. When set, the whole run may grant
+real OS permissions: it taps only `Allow` / `While using the app` / `Only this time` /
+`При использовании приложения` (or the other Russian equivalents) on recognized
+permissioncontroller, MIUI security, and Android 8/9 package-installer dialogs, with no
+grant limit. `--max-actions` still applies and can stop the run first. It never taps
+Deny and never confirms
+accessibility, device-admin, install-unknown, overlay, IME, or default-app screens.
+Each grant is a `permission:` warning in the step record; warnings survive an abort.
 
 ```json
 { "click": { "sel": [{ "text": "Continue" }] },

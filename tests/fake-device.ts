@@ -107,6 +107,8 @@ export interface FakeState {
   setTextFailures: number;
   scopedText: boolean;
   display: { width: number; height: number; rotation: number; density: number; fold: string };
+  /** Artificial delay after UI-changing ops (test hook). */
+  uiDelayMs: number;
   manufacturer: string;
   brand: string;
 }
@@ -156,6 +158,7 @@ export function createFakeState(overrides: Partial<FakeState> = {}): FakeState {
     setTextFailures: 0,
     scopedText: false,
     display: { width: 1080, height: 2400, rotation: 0, density: 2.75, fold: "unknown" },
+    uiDelayMs: 0,
     manufacturer: "Google",
     brand: "google",
     ...overrides,

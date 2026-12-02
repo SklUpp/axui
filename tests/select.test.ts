@@ -47,7 +47,7 @@ function tree(): TreeInfo {
     }),
     node({ cls: "android.widget.Button", key: "0.2", text: "Login", clickable: true, bounds: [100, 760, 980, 880] }),
   ]);
-  return { pkg: "com.example.app", activity: "com.example.app/.Main", screen: { width: 1080, height: 2400 }, rotation: 0, ts: 0, hash: "", root };
+  return { pkg: "com.example.app", activity: "com.example.app/.Main", screen: { width: 1080, height: 2400 }, rotation: 0, density: 1, ts: 0, hash: "", root };
 }
 
 describe("selector flags", () => {

@@ -12,6 +12,7 @@ import {
   analyzeTree,
   resolveTarget,
   type AnalyzeResult,
+  type PlanAction,
   type ResolvedTarget,
 } from "./analyze.ts";
 import {
@@ -72,9 +73,11 @@ export function resolveTargetCached(
   action: ResolveOptions["action"],
   cache: Map<string, ResolvedTarget | null> | undefined,
 ): ResolvedTarget | null {
-  if (!cache) return resolveTarget(tree, matchKey, action);
+  // "wait" has no PlanAction equivalent; resolveTarget handles it via its default branch.
+  const planAction = action as PlanAction;
+  if (!cache) return resolveTarget(tree, matchKey, planAction);
   const id = `${action}:${matchKey}`;
-  if (!cache.has(id)) cache.set(id, resolveTarget(tree, matchKey, action));
+  if (!cache.has(id)) cache.set(id, resolveTarget(tree, matchKey, planAction));
   return cache.get(id) ?? null;
 }
 
@@ -855,6 +858,109 @@ function matchesAny(patterns: string[], value: string): boolean {
   return false;
 }
 
+/** Packages that host Android system permission dialogs. */
+const PERMISSION_PKGS = [
+  /^com\.android\.permissioncontroller$/,
+  /^com\.google\.android\.permissioncontroller$/,
+  /^com\.miui\.securitycenter$/,
+  // Android 8/9 permission dialogs live in the package installer.
+  /^com\.android\.packageinstaller$/,
+  /^com\.google\.android\.packageinstaller$/,
+];
+
+/** The only controls `--allow-permissions` may tap; never a deny control. */
+const PERMISSION_ALLOW_LABELS: Record<string, true> = {
+  allow: true,
+  "while using the app": true,
+  "only this time": true,
+  "разрешить": true,
+  "при использовании": true,
+  "при использовании приложения": true,
+  "только в этот раз": true,
+};
+
+/** A permission-dialog shape offers a deny-style control next to the allow one. */
+const PERMISSION_DENY_LABELS: Record<string, true> = {
+  "don't allow": true,
+  deny: true,
+  cancel: true,
+  "not now": true,
+  "не разрешать": true,
+  "запретить": true,
+  "отклонить": true,
+  "отмена": true,
+};
+
+/** High-risk system screens that `--allow-permissions` must never confirm. */
+const PERMISSION_FORBIDDEN = [
+  /accessibility|специальн\w* возможност|доступност/i,
+  /device admin|device administrator|администратор устройства/i,
+  /install unknown|unknown apps|unknown sources|установк\w* неизвестн/i,
+  /display over other apps|draw over other apps|appear on top|поверх других приложений/i,
+  /input method|default keyboard|клавиатур/i,
+  /default (app|application|browser|launcher)|по умолчанию/i,
+];
+
+export interface PermissionGrant {
+  pkg: string;
+  label: string;
+}
+
+export interface PermissionTarget extends PermissionGrant {
+  node: UiNode;
+}
+
+export function isPermissionPackage(pkg: string): boolean {
+  return PERMISSION_PKGS.some((pattern) => pattern.test(pkg));
+}
+
+function treeText(tree: TreeInfo): string {
+  const parts: string[] = [];
+  const queue: UiNode[] = [tree.root];
+  while (queue.length > 0) {
+    const node = queue.shift();
+    if (!node) continue;
+    if (node.text !== "") parts.push(node.text);
+    if (node.desc !== "") parts.push(node.desc);
+    for (const child of node.children) queue.push(child);
+  }
+  return parts.join("\n");
+}
+
+/** The allow control of a recognized system permission dialog, or null. */
+export function permissionTarget(tree: TreeInfo): PermissionTarget | null {
+  if (!isPermissionPackage(tree.pkg)) return null;
+  const text = treeText(tree);
+  if (PERMISSION_FORBIDDEN.some((pattern) => pattern.test(text))) return null;
+  let allow: { node: UiNode; label: string } | null = null;
+  let deny = false;
+  const queue: UiNode[] = [tree.root];
+  while (queue.length > 0) {
+    const node = queue.shift();
+    if (!node) continue;
+    const label = node.text || node.desc;
+    if (label !== "") {
+      const normalized = label.trim().toLowerCase().replace(/[\u2018\u2019]/g, "'");
+      if (PERMISSION_ALLOW_LABELS[normalized] === true && node.clickable && node.enabled && allow === null) {
+        allow = { node, label };
+      }
+      if (PERMISSION_DENY_LABELS[normalized] === true) deny = true;
+    }
+    for (const child of node.children) queue.push(child);
+  }
+  return allow !== null && deny ? { node: allow.node, pkg: tree.pkg, label: allow.label } : null;
+}
+
+/** Taps the allow control of a recognized system permission dialog. */
+export async function grantPermission(
+  client: BridgeClient,
+  tree: TreeInfo,
+  target: PermissionTarget,
+): Promise<PermissionGrant> {
+  await clickSelector(client, selectorFor(target.node, tree), { timeoutMs: 2000 });
+  return { pkg: target.pkg, label: target.label };
+}
+
 /** Clicks the negative control of an allowlisted dialog; never a destructive one. */
 export async function dismissDialog(client: BridgeClient, tree: TreeInfo): Promise<boolean> {
   const roots: UiNode[] = [tree.root];
@@ -943,6 +1049,8 @@ export interface BudgetState {
   scrolls: number;
   backs: number;
   relaunches: number;
+  /** Every permission grant made by this run, in order. */
+  grants?: PermissionGrant[];
 }
 
 export interface Budgets {
@@ -954,6 +1062,8 @@ export interface Budgets {
   allowBack: boolean;
   allowDismiss: boolean;
   allowRelaunch: boolean;
+  /** Opt-in: tap allow controls on recognized system permission dialogs. */
+  allowPermissions?: boolean;
   within?: Selector | null;
   /** Counts a recovery action against the caller's max-actions budget. */
   countAction?: () => void;
@@ -981,10 +1091,12 @@ export interface RecoveryOutcome {
   attempts: number;
   recovered: boolean;
   strategies: string[];
+  permissions: PermissionGrant[];
 }
 
 /**
- * Runs `attempt`, then walks settle -> scroll -> back -> dismiss -> relaunch.
+ * Runs `attempt`, then handles a recognized permission dialog first, then walks
+ * settle -> scroll -> back -> dismiss -> relaunch.
  * `maxRecover` bounds recovery rungs that perform an action; maxScroll/maxBack/
  * maxRelaunch bound the individual destructive actions across the run.
  */
@@ -998,6 +1110,9 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
   let lastCode = "";
   let lastMessage = "";
   const strategies: string[] = [];
+  const permissions: PermissionGrant[] = [];
+  const grants = state.grants ?? (state.grants = []);
+  let lastGrantKey = "";
 
   for (;;) {
     if (Date.now() >= budgets.deadline) {
@@ -1007,6 +1122,7 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
     attemptNo++;
     const started = Date.now();
     const tree = (await safeTree(client)) ?? emptyTree();
+    let latestTree: TreeInfo | null = null;
     try {
       const value = await hooks.attempt();
       await budgets.checkAbort?.();
@@ -1026,6 +1142,7 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         attempts: attemptNo,
         recovered: attemptNo > 1,
         strategies,
+        permissions,
       };
     } catch (err) {
       const nonRecoverable =
@@ -1052,6 +1169,7 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
       lastCode = errorCode(err);
       lastMessage = err instanceof Error ? err.message : String(err);
       const latest = (await safeTree(client)) ?? tree;
+      latestTree = latest;
       const record = journal.record({
         step: hooks.step,
         action: hooks.action,
@@ -1088,10 +1206,54 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
     }
     await budgets.checkAbort?.();
 
+    // A recognized system permission dialog is handled before settle/BACK: BACK
+    // can cancel it and settle would waste the recovery budget. A package match
+    // alone must not stop the ladder; non-dialog screens keep recovering below.
+    let performed = false;
+    const current = latestTree;
+    const permission = current ? permissionTarget(current) : null;
+    if (current && permission) {
+      if (budgets.allowPermissions !== true) {
+        throw new ExhaustedError(
+          hooks.step,
+          journal.forStep(hooks.step),
+          observedOf(current),
+          "recognized system permission dialog is open; rerun with --allow-permissions to grant it",
+        );
+      }
+      const grantKey = `${current.hash}|${permission.label}|${permission.node.key}`;
+      if (grantKey === lastGrantKey) {
+        throw new ExhaustedError(
+          hooks.step,
+          journal.forStep(hooks.step),
+          observedOf(current),
+          "permission dialog did not change after granting",
+        );
+      }
+      budgets.countAction?.();
+      try {
+        const granted = await grantPermission(client, current, permission);
+        permissions.push(granted);
+        grants.push(granted);
+        lastGrantKey = grantKey;
+        strategy = "permission";
+        performed = true;
+      } catch (err) {
+        if (!(err instanceof OpError)) throw err;
+      }
+      if (!performed) {
+        throw new ExhaustedError(
+          hooks.step,
+          journal.forStep(hooks.step),
+          observedOf(current),
+          "could not tap the allow control on the system permission dialog",
+        );
+      }
+    }
+
     // One rung per retry, in contract order. A rung that cannot act is free;
     // `maxRecover` bounds rungs that actually perform an action.
-    let performed = false;
-    while (rungIndex < 5 && recoveries < budgets.maxRecover) {
+    while (!performed && rungIndex < 5 && recoveries < budgets.maxRecover) {
       const rung = rungIndex++;
       if (rung === 0) {
         // A stable screen after an unverified action will not change by waiting.
@@ -1133,6 +1295,9 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         if (!budgets.allowDismiss) continue;
         const tree = await safeTree(client);
         if (!tree) continue;
+        // Permission dialogs are fail-closed here: never tap Deny (or any other
+        // control) on a recognized permission package.
+        if (isPermissionPackage(tree.pkg)) continue;
         budgets.countAction?.();
         const dismissed = await dismissDialog(client, tree);
         if (!dismissed) continue;
@@ -1158,7 +1323,8 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
       const latest = (await safeTree(client)) ?? emptyTree();
       throw new ExhaustedError(hooks.step, journal.forStep(hooks.step), observedOf(latest), lastMessage);
     }
-    recoveries++;
+    // Permission grants are unbounded by design; maxRecover still bounds other rungs.
+    if (strategy !== "permission") recoveries++;
     strategies.push(strategy);
   }
 }
@@ -1177,6 +1343,7 @@ function emptyTree(): TreeInfo {
     activity: "",
     screen: { width: 0, height: 0 },
     rotation: 0,
+    density: 1,
     ts: Date.now(),
     hash: "",
     root: {

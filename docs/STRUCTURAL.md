@@ -45,6 +45,10 @@ A screen is `(pkg, activity, windowType, fingerprint)`:
   static labels marked as such by the caller (`--label` or heuristics: no digits/time pattern),
   ignoring bounds and volatile text;
 - `screenId` = `sha1(pkg|activity|fingerprint)` (12 hex);
+- `ax inspect` also returns an advisory `screenId` = 12-hex `sha1` over
+  `pkg|activity|sorted top-level interactive gids` (interactive nodes without an interactive
+  ancestor). It is recomputed per dump, never cached or replayed, and excludes bounds/text/state,
+  so it is a "same surface" hint only, not the graph screen identity above;
 - two dumps map to the same screen when their skeletons match; small dynamic areas
   (progress, clock) must not change the fingerprint. If they do, the graph records a
   `variant` instead of creating a new screen.
@@ -136,6 +140,8 @@ dependency.
 
 - `ax observe` (MCP `ax_inspect`) returns `screenId`, `fingerprint`, `gid` per node, roles and
   optional image; `ax_inspect` with a `query` remains for ad-hoc text search.
+- `ax inspect` marks, without dropping, preloaded nodes outside the screen or their nearest
+  scrollable viewport as `offscreen:true`; nearby rows remain in the map and in `total`.
 - `ax auto`/`flow` accept structural selectors and record verified edges when the graph is
   enabled (`--graph` or `AX_GRAPH=1`); default off keeps current behavior.
 - `ax graph` is CLI-only in the first iteration; MCP exposes read-only `ax_graph_path` later.

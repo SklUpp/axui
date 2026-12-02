@@ -189,13 +189,16 @@ describe("ax HUD", () => {
       [process.execPath, CLI, "flow", "run", file, "--app", "com.example.app", "--lock", "--hud", "--json"],
       { env, stdout: "pipe", stderr: "pipe" },
     );
-    const [stdout, stderr, code] = await Promise.all([
+    let stderrText = "";
+    const [stdout, , code] = await Promise.all([
       new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
+      new Response(proc.stderr).text().then((text) => {
+        stderrText = text;
+      }),
       (async () => {
         const deadline = Date.now() + 5000;
         while (fake.state.hud === null) {
-          if (Date.now() >= deadline) throw new Error(`HUD never appeared; stderr: ${stderr}`);
+          if (Date.now() >= deadline) throw new Error(`HUD never appeared; stderr: ${stderrText}`);
           await Bun.sleep(10);
         }
         proc.kill("SIGINT");
@@ -256,7 +259,7 @@ describe("ax HUD", () => {
     expect(fake.state.aborted).toBe(false);
   });
 
-  function flowFile(env: Record<string, string | undefined>, name: string, steps: unknown[]): string {
+  function flowFile(env: Record<string, string | undefined>, name: string, steps: readonly unknown[]): string {
     const file = join(String(env.AX_CONFIG_DIR), name);
     writeFileSync(file, JSON.stringify({ steps }));
     return file;

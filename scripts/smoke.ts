@@ -4,6 +4,7 @@
  * Exit: 0 ok, 1 protocol failure, 3 bridge unreachable/unauthorized.
  */
 import { BridgeError, clientFromEnv } from "../src/client.ts";
+// @ts-ignore shared/selector.js ships without TypeScript declarations.
 import AxSelect from "../shared/selector.js";
 import type { TreeInfo, UiNode } from "../src/types.ts";
 

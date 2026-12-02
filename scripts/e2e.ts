@@ -265,7 +265,7 @@ const batchRes = await cli([
 const batchDoc = json<{ ok?: boolean; results?: unknown[] }>(batchRes.out);
 check(
   "batch json",
-  batchRes.code === 0 && batchDoc?.ok === true && (batchDoc?.results.length ?? 0) === 1,
+  batchRes.code === 0 && batchDoc?.ok === true && (batchDoc?.results?.length ?? 0) === 1,
   `code=${batchRes.code}`,
 );
 

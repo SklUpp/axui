@@ -14,6 +14,7 @@ import android.graphics.Path;
 import android.graphics.Rect;
 import android.hardware.HardwareBuffer;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -30,6 +31,7 @@ import org.json.JSONObject;
 import java.io.ByteArrayOutputStream;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
@@ -693,25 +695,68 @@ final class Actions {
         return Result.ok(value);
     }
 
+    /** Launches a package, or an http(s) URI via ACTION_VIEW when {@code uri} is set. */
     private Result launch(JSONObject a) {
         String pkg = Json.optString(a, "pkg");
-        if (pkg == null || pkg.isEmpty()) {
-            return Result.fail("bad_request", "pkg required", 400);
-        }
+        String uri = Json.optString(a, "uri");
         long limit = Math.min(timeoutMs(a, DEFAULT_CMD_TIMEOUT_MS), 58000L);
         Intent intent;
-        try {
-            intent = service.getPackageManager().getLaunchIntentForPackage(pkg);
-        } catch (RuntimeException e) {
-            intent = null;
+        // target != null waits for that package; null waits for a non-axbridge foreground change.
+        String target;
+        String fireLabel;
+        String before = null;
+        if (uri != null && !uri.isEmpty()) {
+            Uri parsed;
+            try {
+                parsed = Uri.parse(uri);
+            } catch (RuntimeException e) {
+                return Result.fail("bad_request", "invalid uri", 400);
+            }
+            String rawScheme = parsed.getScheme();
+            if (rawScheme == null || !rawScheme.matches("[A-Za-z][A-Za-z0-9+.-]*")) {
+                return Result.fail("bad_request", "invalid uri", 400);
+            }
+            String scheme = rawScheme.toLowerCase(Locale.ROOT);
+            if (!"http".equals(scheme) && !"https".equals(scheme)) {
+                return Result.fail("bad_request", "unsupported uri scheme: " + scheme, 400);
+            }
+            String host = parsed.getHost();
+            if (host == null || host.isEmpty() || hasUnsafeHostChar(host)) {
+                return Result.fail("bad_request", "invalid uri", 400);
+            }
+            // Schemes are case-insensitive; normalize so ACTION_VIEW sees "https", not "HTTPS".
+            Uri normalized = parsed.buildUpon().scheme(scheme).build();
+            intent = new Intent(Intent.ACTION_VIEW, normalized);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            if (pkg != null && !pkg.isEmpty()) {
+                intent.setPackage(pkg);
+                target = pkg;
+                fireLabel = pkg;
+            } else {
+                target = null;
+                fireLabel = scheme + "://" + host;
+            }
+            // before may be null (no active window); then any non-axbridge foreground counts.
+            before = activePkg();
+        } else {
+            if (pkg == null || pkg.isEmpty()) {
+                return Result.fail("bad_request", "pkg required", 400);
+            }
+            try {
+                intent = service.getPackageManager().getLaunchIntentForPackage(pkg);
+            } catch (RuntimeException e) {
+                intent = null;
+            }
+            if (intent == null) {
+                return Result.fail("not_found", "package not launchable");
+            }
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            target = pkg;
+            fireLabel = pkg;
         }
-        if (intent == null) {
-            return Result.fail("not_found", "package not launchable");
-        }
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        String launchError = fireLaunch(intent, pkg);
+        String launchError = fireLaunch(intent, fireLabel);
         if (launchError != null) {
-            return Result.fail("not_found", "cannot launch " + pkg + ": " + launchError);
+            return Result.fail("not_found", "cannot launch " + fireLabel + ": " + launchError);
         }
 
         long started = System.currentTimeMillis();
@@ -722,28 +767,35 @@ final class Actions {
         String lastError = null;
         while (true) {
             long elapsed = System.currentTimeMillis() - started;
-            if (pkgActive(pkg)) {
+            String active = target != null && pkgActive(target) ? target : null;
+            if (active == null && target == null) {
+                String now = activePkg();
+                if (now != null && !now.equals(before) && !now.equals(service.getPackageName())) {
+                    active = now;
+                }
+            }
+            if (active != null) {
                 JSONObject value = Json.obj();
-                Json.put(value, "pkg", pkg);
+                Json.put(value, "pkg", active);
                 Json.put(value, "ms", elapsed);
                 return Result.ok(value);
             }
-            if (!canOverlay && elapsed >= 2500L) {
+            if (target != null && !canOverlay && elapsed >= 2500L) {
                 balHint = true;
             }
             if (elapsed >= limit) {
                 break;
             }
-            if (!resent && elapsed >= 2500L) {
+            if (target != null && !resent && elapsed >= 2500L) {
                 resent = true;
-                String error = fireLaunch(intent, pkg);
+                String error = fireLaunch(intent, fireLabel);
                 if (error != null) {
                     lastError = error;
                 }
-            } else if (!homed && elapsed >= 5000L) {
+            } else if (target != null && !homed && elapsed >= 5000L) {
                 homed = true;
                 service.performGlobalAction(AccessibilityService.GLOBAL_ACTION_HOME);
-                String error = fireLaunch(intent, pkg);
+                String error = fireLaunch(intent, fireLabel);
                 if (error != null) {
                     lastError = error;
                 }
@@ -758,7 +810,7 @@ final class Actions {
                 return Result.fail("timeout", "launch interrupted", 504);
             }
         }
-        String detail = "package did not become active";
+        String detail = target != null ? "package did not become active" : "uri did not open";
         if (lastError != null) {
             detail = detail + " (" + lastError + ")";
         }
@@ -767,6 +819,17 @@ final class Actions {
                     + "; grant 'Display over other apps' to axbridge (background activity launch is blocked)";
         }
         return Result.fail("timeout", detail, 504);
+    }
+
+    /** True when the host contains whitespace or control characters. */
+    private static boolean hasUnsafeHostChar(String host) {
+        for (int i = 0; i < host.length(); i++) {
+            char c = host.charAt(i);
+            if (c <= 0x20 || c == 0x7F) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Starts an intent and returns the failure message, or null on success. */

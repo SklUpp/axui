@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient, BridgeError } from "../src/client.ts";
 import { runFlow } from "../src/flow.ts";
-import type { CommandResult, OpArgs, OpName } from "../src/types.ts";
+import type { CommandResult, OpArgs, OpName, TreeInfo, UiNode } from "../src/types.ts";
 import { PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "axui-flow-"));
@@ -775,5 +775,109 @@ describe("ax flow", () => {
     } finally {
       server.stop(true);
     }
+  });
+});
+
+describe("flow allowPermissions", () => {
+  const dialogNode = (key: string, text: string, clickable: boolean): UiNode => ({
+    key,
+    idx: Number(key.split(".").at(-1) ?? 0),
+    depth: key.split(".").length - 1,
+    sid: `sid-${key}`,
+    gid: `gid-${key}`,
+    cls: "android.widget.Button",
+    id: "",
+    text,
+    desc: "",
+    pkg: "com.android.permissioncontroller",
+    bounds: [0, 0, 10, 10],
+    clickable,
+    longClickable: false,
+    scrollable: false,
+    editable: false,
+    checkable: false,
+    checked: false,
+    selected: false,
+    enabled: true,
+    visible: true,
+    focused: false,
+    children: [],
+  });
+
+  const permissionDialogTree = (): TreeInfo => ({
+    pkg: "com.android.permissioncontroller",
+    activity: "com.android.permissioncontroller/.GrantPermissionsActivity",
+    screen: { width: 1080, height: 2400 },
+    rotation: 0,
+    density: 1,
+    ts: 1,
+    hash: "flow-permission",
+    root: {
+      ...dialogNode("0", "", false),
+      cls: "android.widget.FrameLayout",
+      children: [dialogNode("0.0", "Allow", true), dialogNode("0.1", "Don't allow", true)],
+    },
+  });
+
+  /** Grants once, then reports the user abort flag on the next HUD poll. */
+  class GrantThenAbortClient extends BridgeClient {
+    aborted = false;
+
+    constructor() {
+      super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+    }
+
+    override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+      if (op === "tree") return { ok: true, value: permissionDialogTree(), ms: 1 };
+      if (op === "idle") return { ok: true, value: { stable: true, hash: "idle", waitedMs: 0 }, ms: 1 };
+      if (op === "click") {
+        this.aborted = true;
+        const key = String((args as Record<string, unknown> | undefined)?.key ?? "");
+        return {
+          ok: true,
+          value: { clicked: { key, text: "Allow", bounds: [0, 0, 10, 10], byCoord: false } },
+          ms: 1,
+        };
+      }
+      if (op === "hud") {
+        return { ok: true, value: { shown: true, expiresAt: Date.now() + 60_000 }, ms: 1 };
+      }
+      if (op === "abort") {
+        if ((args as Record<string, unknown> | undefined)?.clear === true) this.aborted = false;
+        return { ok: true, value: { aborted: this.aborted }, ms: 1 };
+      }
+      return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+    }
+  }
+
+  test("taps the permission allow control and records the grant", async () => {
+    const { client, bridge } = makeClient();
+    bridge.state.pkg = "com.android.permissioncontroller";
+    bridge.state.screen = "dialog";
+    const file = writeFlow({ steps: [{ click: { sel: [{ text: "Target row" }] } }] });
+    const { result, output } = await withStdout(() =>
+      runFlow(client, file, { json: true, allowPermissions: true }),
+    );
+    expect(result).toBe(1);
+    const records = output.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    const last = records[records.length - 1];
+    expect(String((last?.warnings as unknown[] | undefined)?.join(" "))).toContain(
+      'permission: granted com.android.permissioncontroller "Allow"',
+    );
+    expect(bridge.state.lastAction).toBe("click:Allow");
+  });
+
+  test("abort keeps pending grant warnings", async () => {
+    const client = new GrantThenAbortClient();
+    const file = writeFlow({ steps: [{ click: { sel: [{ text: "Missing" }] } }] });
+    const { result, output } = await withStdout(() =>
+      runFlow(client, file, { json: true, hud: true, allowPermissions: true }),
+    );
+    expect(result).toBe(1);
+    const doc = JSON.parse(output.trim().split("\n").pop() ?? "{}") as Record<string, unknown>;
+    expect(doc.code).toBe("aborted");
+    expect(String((doc.warnings as unknown[] | undefined)?.join(" "))).toContain(
+      'permission: granted com.android.permissioncontroller "Allow"',
+    );
   });
 });

@@ -252,7 +252,8 @@ export async function startRepl(client: BridgeClient): Promise<void> {
     }
   } finally {
     watching = false;
-    watcher?.catch(() => {});
+    // TS cannot see the closure assignment above, so it narrows this to null.
+    (watcher as Promise<void> | null)?.catch(() => {});
     rl.close();
   }
 }
