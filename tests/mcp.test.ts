@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { PKG, URI_PKG, buildTree, createFakeState, startFakeBridge, type FakeBridge, type FakeState } from "./fake-device.ts";
@@ -8,6 +8,7 @@ import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
+const PACKAGE_VERSION = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
 const BASE_ENV = process.env as Record<string, string | undefined>;
 
 function envFor(bridge: FakeBridge): Record<string, string | undefined> {
@@ -322,7 +323,7 @@ describe("ax mcp server", () => {
     expect(instructions).toContain("ax_service");
     const serverInfo = obj(initResult.serverInfo);
     expect(serverInfo.name).toBe("axui");
-    expect(serverInfo.version).toBe("0.1.0");
+    expect(serverInfo.version).toBe(PACKAGE_VERSION);
 
     // notifications/initialized produces no response; a following ping does.
     await send({ jsonrpc: "2.0", method: "notifications/initialized" });
