@@ -44,7 +44,8 @@ The script:
 5. runs `bun install -g <tarball>`;
 6. prints the `ax`/`ax-mcp` paths, the APK path, and the connect instructions.
 
-Only the package, without the APK download:
+Only the package, without the APK download (after npm publication; until then
+use the release tarball or a checkout):
 
 ```sh
 bun install -g axui

@@ -8,7 +8,8 @@ per line, responses on stdout, diagnostics on stderr, EOF exits 0. It uses the U
 ## Install and client configuration
 
 ```sh
-bun install -g axui          # installs ax and ax-mcp
+curl -fsSL https://raw.githubusercontent.com/SklUpp/axui/main/scripts/install.sh | bash
+# or after npm publication: bun install -g axui
 ax connect                   # saves the bridge URL and token (0600 config)
 ```
 

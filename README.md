@@ -17,7 +17,7 @@ curl -fsSL https://raw.githubusercontent.com/SklUpp/axui/main/scripts/install.sh
 # offline / from a checkout:
 bash scripts/install.sh                       # uses the latest GitHub release
 AXUI_TARBALL=/path/axui-0.1.0.tgz bash scripts/install.sh
-# or just the package (no APK download):
+# or just the package (after npm publication; no APK download):
 bun install -g axui
 ```
 
