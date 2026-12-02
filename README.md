@@ -14,9 +14,12 @@ Termux: ax ──HTTP 127.0.0.1:9318──▶ axbridge (AccessibilityService)
 2. Install the CLI:
 
 ```sh
-git clone https://github.com/SklUpp/axui && cd axui
-bun install && bun link      # `ax` is now on PATH
+bun install -g axui        # published package
+# or from a checkout:
+bun install -g .
 ```
+
+Both `ax` and `ax-mcp` land on PATH.
 
 3. Pair and verify:
 
@@ -44,10 +47,14 @@ ax screenshot --scale 0.5 -o shot.png
 ```json
 {
   "mcpServers": {
-    "ax": { "command": "ax", "args": ["mcp"] }
+    "ax": { "command": "ax-mcp" }
   }
 }
 ```
+
+`ax-mcp` is the dedicated stdio entry; `ax mcp` is equivalent. Both read the
+token saved by `ax pair` (or `AX_TOKEN`/`AX_URL`), so the client config holds no
+path or secret. Restart the client after changing its MCP config.
 
 Preferred loop: `ax_inspect` once → `ax_auto` (or `ax_act` for a single verified action) → `ax_screenshot` only when an image is needed. Failures are `isError: true` with partial steps, warnings and `observed`.
 

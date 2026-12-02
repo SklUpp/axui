@@ -1,19 +1,46 @@
 {
   "name": "axui",
   "version": "0.1.0",
-  "private": true,
+  "description": "Android UI automation from Termux: accessibility bridge, Bun CLI, and MCP server",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/SklUpp/axui.git"
+  },
+  "homepage": "https://github.com/SklUpp/axui#readme",
+  "bugs": "https://github.com/SklUpp/axui/issues",
+  "keywords": [
+    "android",
+    "accessibility",
+    "automation",
+    "mcp",
+    "termux"
+  ],
   "type": "module",
   "bin": {
-    "ax": "src/cli.ts"
+    "ax": "src/cli.ts",
+    "ax-mcp": "src/mcp-bin.ts"
   },
+  "files": [
+    "src",
+    "shared",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "bun test",
     "dev": "bun src/cli.ts",
     "ax": "bun src/cli.ts",
+    "mcp": "bun src/mcp-bin.ts",
+    "typecheck": "tsc --noEmit",
     "smoke": "bun scripts/smoke.ts"
   },
   "engines": {
     "bun": ">=1.2"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "devDependencies": {
     "@types/bun": "1.4.5",
