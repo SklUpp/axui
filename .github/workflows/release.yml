@@ -8,14 +8,49 @@ permissions:
   contents: write
 
 jobs:
-  apk:
+  release:
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Verify tag matches package.json
+        run: |
+          set -euo pipefail
+          VERSION="$(bun -e 'console.log((await Bun.file("package.json").json()).version)')"
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json version $VERSION" >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: bun install
+        run: bun install --frozen-lockfile
+
+      - name: bun test
+        run: bun test
+
+      - name: integration e2e (CLI + runner + flow against the mock bridge)
+        run: bun scripts/e2e.ts
+
+      - name: package smoke (clean global install + MCP tools/list)
+        run: bash scripts/package-smoke.sh
+
+      - name: Pack npm tarball
+        run: |
+          set -euo pipefail
+          bun pm pack --destination dist --quiet
+          test -f "dist/axui-$VERSION.tgz"
+          ( cd dist && sha256sum "axui-$VERSION.tgz" )
+
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+
       - name: Install Android SDK packages (runner ships cmdline-tools)
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -31,26 +66,32 @@ jobs:
           echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
           yes | "$SDKM" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
           "$SDKM" --sdk_root="$SDK_ROOT" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+
       - name: assembleDebug
         run: gradle -p android :app:assembleDebug --no-daemon --stacktrace
+
       - name: assembleRelease (minify + shrinkResources)
         run: gradle -p android :app:assembleRelease --no-daemon --stacktrace
+
       - name: Verify signature (stable debug key)
         run: |
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
           APK=android/app/build/outputs/apk/debug/app-debug.apk
           "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+
       - name: Collect artifacts and checksums
         run: |
           set -euo pipefail
-          NAME="axbridge-debug-${GITHUB_REF_NAME:-dev}.apk"
           mkdir -p release
-          cp android/app/build/outputs/apk/debug/app-debug.apk "release/$NAME"
-          ( cd release && sha256sum "$NAME" > "$NAME.sha256" )
-          cat release/*.sha256
+          cp "dist/axui-$VERSION.tgz" "release/axui-$VERSION.tgz"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "release/axbridge-debug.apk"
+          ( cd release && sha256sum "axui-$VERSION.tgz" "axbridge-debug.apk" > SHA256SUMS )
+          cat release/SHA256SUMS
+
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
@@ -59,5 +100,6 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release/*.apk
-            release/*.sha256
+            release/axui-*.tgz
+            release/axbridge-debug.apk
+            release/SHA256SUMS

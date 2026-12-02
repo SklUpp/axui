@@ -1,6 +1,6 @@
 # axui
 
-Drive any Android app from Termux. A Bun CLI (`ax`) talks to a self-contained accessibility app (`axbridge`) over loopback HTTP — no root, no adb, no second automation app.
+Drive any Android app from Termux or a PC. A Bun CLI (`ax`) talks to a self-contained accessibility app (`axbridge`) over loopback HTTP — no root, no second automation app. On a PC, adb is used only to install the APK and forward the loopback port.
 
 ```
 Termux: ax ──HTTP 127.0.0.1:9318──▶ axbridge (AccessibilityService)
@@ -10,23 +10,35 @@ Termux: ax ──HTTP 127.0.0.1:9318──▶ axbridge (AccessibilityService)
 
 ## Quickstart
 
-1. Install the APK: download `axbridge-debug-apk` from the latest green CI run (or a release asset), install it, open the app, and enable **axbridge** in Settings → Accessibility.
-2. Install the CLI:
+1. Install the CLI (verifies Bun 1.2+, downloads the latest release tarball and APK to `~/.cache/axui`, checks `SHA256SUMS`, never uses sudo):
 
 ```sh
-bun install -g axui        # published package
-# or from a checkout:
-bun install -g .
+curl -fsSL https://raw.githubusercontent.com/SklUpp/axui/main/scripts/install.sh | bash
+# offline / from a checkout:
+bash scripts/install.sh                       # uses the latest GitHub release
+AXUI_TARBALL=/path/axui-0.1.0.tgz bash scripts/install.sh
+# or just the package (no APK download):
+bun install -g axui
 ```
 
-Both `ax` and `ax-mcp` land on PATH.
+Both `ax` and `ax-mcp` land on PATH. If Bun's global bin is missing from PATH the script prints the exact `export PATH=...` line.
 
-3. Pair and verify:
+2. Install the APK and enable the service. On a PC with an authorized adb device, one command does install + port forward + connect:
 
 ```sh
-ax pair <16-hex token from the app>
+ax connect --install ~/.cache/axui/axbridge-debug.apk --enable-service
+```
+
+Or install manually (`adb install -r <apk>`, or `termux-open <apk>` / tap the file on Termux), open **axbridge**, and enable it in Settings → Accessibility.
+
+3. Connect and verify:
+
+```sh
+ax connect                   # PC: adb forward + token import; Termux: loopback probe
 ax doctor                    # bridge, token and service checks
 ```
+
+`ax connect` resolves the URL (`--url` / `AX_URL` / config / `http://127.0.0.1:9318`), probes `/health`, and stores `{url, token}` in `~/.config/axui/config.json` (mode `0600`). With adb it forwards the port, can install with `--install`, can grant the accessibility toggle with `--enable-service`, and imports the token via `adb shell run-as dev.axui.bridge` (debug build). Termux cannot read another app's private data: copy the 16-hex token from the app and run `ax pair <token>` once; `ax connect` works afterwards. The token is never printed. Exit codes: `0` connected, `2` usage, `3` unreachable/unauthorized/adb unavailable, `1` adb install/settings failure.
 
 4. Drive the UI:
 
@@ -53,7 +65,7 @@ ax screenshot --scale 0.5 -o shot.png
 ```
 
 `ax-mcp` is the dedicated stdio entry; `ax mcp` is equivalent. Both read the
-token saved by `ax pair` (or `AX_TOKEN`/`AX_URL`), so the client config holds no
+token saved by `ax connect`/`ax pair` (or `AX_TOKEN`/`AX_URL`), so the client config holds no
 path or secret. Restart the client after changing its MCP config.
 
 Preferred loop: `ax_inspect` once → `ax_auto` (or `ax_act` for a single verified action) → `ax_screenshot` only when an image is needed. Failures are `isError: true` with partial steps, warnings and `observed`.
@@ -64,6 +76,7 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 
 | Command | Purpose |
 |---|---|
+| `ax connect` | Auto-connect: adb forward/install/token import on a PC, loopback probe on Termux; `--json` |
 | `ax inspect` | Screen map; `--full` tree, `--query` search, `--all`, `--windows`, `--wait-idle` |
 | `ax act` | One verified action: click, long, type, swipe, key, scroll, check, focus, wait, gesture; `--steps` for batches |
 | `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--hud` adds Abort, `--allow-permissions` grants OS permissions |
@@ -79,11 +92,12 @@ Output: human text on stderr, `--json` on stdout. Exit codes: `0` ok, `1` device
 ## Requirements
 
 - Android 8+ (API 26); screenshots Android 11+.
-- Termux with Bun 1.2+.
+- Bun 1.2+ on Termux or a PC (a PC also needs adb for the one-time APK install and port forward).
 - APK installed with accessibility enabled; "Display over other apps" improves `open` reliability.
 
 ## Docs
 
+- [docs/INSTALL.md](docs/INSTALL.md) — install/upgrade/uninstall, PC and Termux flows, security.
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — HTTP protocol, ops, CLI contract.
 - [docs/SETUP.md](docs/SETUP.md) — device setup and troubleshooting.
 - [docs/DEVICE.md](docs/DEVICE.md) — bridge behavior, foreground service, input lock.

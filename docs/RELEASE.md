@@ -68,7 +68,9 @@ Uninstalling removes app data. Do it once; subsequent updates signed with
 
 ## Cutting a release
 
-1. Bump `versionCode`/`versionName` in `android/app/build.gradle`.
+1. Set the same version in `package.json` and `versionCode`/`versionName` in
+   `android/app/build.gradle`. The release workflow fails if the tag does not
+   equal `v$(package.json version)`.
 2. Tag and push:
 
    ```sh
@@ -76,22 +78,26 @@ Uninstalling removes app data. Do it once; subsequent updates signed with
    git push origin vX.Y.Z
    ```
 
-3. `.github/workflows/release.yml` builds the APK, verifies the signature,
-   computes the checksum, and publishes a GitHub release.
+3. `.github/workflows/release.yml` verifies Bun, runs `bun test`, the CLI e2e,
+   and `scripts/package-smoke.sh`, packs the npm tarball with `bun pm pack`,
+   builds the APK with the same Gradle steps as CI, verifies the signature,
+   and publishes a GitHub release. It does **not** publish to npm.
 
 ### Artifacts
 
-- `axbridge-debug-vX.Y.Z.apk` — the debug-signed APK.
-- `axbridge-debug-vX.Y.Z.apk.sha256` — `sha256sum` of the APK.
+- `axui-X.Y.Z.tgz` — npm tarball installed by `scripts/install.sh`
+  (`bun install -g`).
+- `axbridge-debug.apk` — the debug-signed APK (universal, all ABIs).
+- `SHA256SUMS` — sha256 of both files.
 
-### Verifying a downloaded APK
+### Verifying a downloaded release
 
 ```sh
-sha256sum -c axbridge-debug-vX.Y.Z.apk.sha256
+sha256sum -c SHA256SUMS
 # or compare manually:
-sha256sum axbridge-debug-vX.Y.Z.apk
+sha256sum axui-X.Y.Z.tgz axbridge-debug.apk
 
 # certificate must match the fingerprint above:
-apksigner verify --print-certs axbridge-debug-vX.Y.Z.apk
+apksigner verify --print-certs axbridge-debug.apk
 # Android SDK build-tools: $ANDROID_HOME/build-tools/34.0.0/apksigner
 ```

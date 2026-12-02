@@ -29,6 +29,8 @@ jobs:
         run: bun test
       - name: integration e2e (CLI + runner + flow against the mock bridge)
         run: bun scripts/e2e.ts
+      - name: package smoke (clean global install + MCP tools/list)
+        run: bash scripts/package-smoke.sh
 
   apk:
     runs-on: ubuntu-latest

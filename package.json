@@ -34,7 +34,8 @@
     "ax": "bun src/cli.ts",
     "mcp": "bun src/mcp-bin.ts",
     "typecheck": "tsc --noEmit",
-    "smoke": "bun scripts/smoke.ts"
+    "smoke": "bun scripts/smoke.ts",
+    "package-smoke": "bash scripts/package-smoke.sh"
   },
   "engines": {
     "bun": ">=1.2"
