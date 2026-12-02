@@ -389,7 +389,7 @@ function actionTarget(
   return entry.node;
 }
 
-/** Whether `node` is `within` the selector scope (the scope node itself counts). */
+/** Whether `node` is inside the selector scope; like the device matcher, the scope node itself does not count. */
 export function nodeInScope(tree: TreeInfo, node: UiNode, within: Selector): boolean {
   return insideScopeWalk(tree.root, node, within);
 }
@@ -407,7 +407,7 @@ function insideScopeWalk(root: UiNode, node: UiNode, within: Selector | null | u
     return false;
   };
   if (!walk(root)) return false;
-  return path.some((ancestor) => AxSelect.matches(ancestor, within)) || AxSelect.matches(node, within);
+  return path.some((ancestor) => AxSelect.matches(ancestor, within));
 }
 
 function selectorFor(node: UiNode, tree?: TreeInfo): Selector {

@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
-import { candidateViews, resolveCandidates } from "../src/recover.ts";
+import { candidateViews, nodeInScope, resolveCandidates } from "../src/recover.ts";
 import type { Bounds, TreeInfo, UiNode } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -371,6 +371,24 @@ describe("R1 recovery ladder", () => {
     const ambiguous = await runCli(["auto", "click Open", "--json"], envFor(fake));
     expect(ambiguous.code).toBe(1);
     expect(obj(JSON.parse(ambiguous.stdout)).code).toBe("ambiguous");
+  });
+
+  test("within excludes the scope node itself", () => {
+    const node = (key: string, id: string, children: UiNode[] = []): UiNode => ({
+      key, idx: children.length, depth: key.split(".").length - 1, sid: key, cls: "view", id, text: "", desc: "",
+      pkg: "p", bounds: [0, 0, 10, 10], clickable: false, longClickable: false, scrollable: false, editable: false,
+      checkable: false, checked: false, selected: false, enabled: true, visible: true, focused: false, children,
+    });
+    const target = node("0.0.0", "target");
+    const scope = node("0.0", "scope", [target]);
+    const outside = node("0.1", "outside");
+    const tree: TreeInfo = {
+      pkg: "p", activity: "", hash: "h", ts: 0, rotation: 0, screen: { width: 10, height: 10 },
+      root: node("0", "", [scope, outside]),
+    };
+    expect(nodeInScope(tree, target, [{ id: "scope" }])).toBe(true);
+    expect(nodeInScope(tree, scope, [{ id: "scope" }])).toBe(false);
+    expect(nodeInScope(tree, outside, [{ id: "scope" }])).toBe(false);
   });
 
   test("exhausts the recovery budget with a machine-readable document", async () => {
