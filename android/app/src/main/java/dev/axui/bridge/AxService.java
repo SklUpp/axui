@@ -24,6 +24,8 @@ import android.view.accessibility.AccessibilityWindowInfo;
 
 import org.json.JSONObject;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** AccessibilityService that owns the loopback bridge server. */
@@ -74,6 +76,12 @@ public final class AxService extends AccessibilityService {
     private volatile long lastAccessibilityEventMs;
     private volatile boolean foreground;
     private long startedAt;
+    /**
+     * Window id -> AccessibilityWindowInfo type, so active-mask events do not
+     * each pay a getWindows() round trip. Main thread only; cleared whenever
+     * the window list may have changed.
+     */
+    private final Map<Integer, Integer> windowTypes = new HashMap<Integer, Integer>();
 
     private String lastInputKey = "";
     private long lastInputAt;
@@ -274,6 +282,11 @@ public final class AxService extends AccessibilityService {
         }
         lastSeen = System.currentTimeMillis();
         lastAccessibilityEventMs = lastSeen;
+        int type = event.getEventType();
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
+                || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED) {
+            windowTypes.clear();
+        }
 
         // IMEs, the notification shade and other system windows must not become
         // the "current app": they only briefly steal focus. Track package and
@@ -307,7 +320,6 @@ public final class AxService extends AccessibilityService {
             ring.add("app", app);
         }
 
-        int type = event.getEventType();
         if (type == AccessibilityEvent.TYPE_VIEW_CLICKED) {
             emitInputEvent(ring, "click", event);
         } else if (type == AccessibilityEvent.TYPE_VIEW_LONG_CLICKED) {
@@ -339,10 +351,16 @@ public final class AxService extends AccessibilityService {
         if (windowId < 0) {
             return true;
         }
+        Integer cached = windowTypes.get(windowId);
+        if (cached != null) {
+            return cached.intValue() == AccessibilityWindowInfo.TYPE_APPLICATION;
+        }
         try {
             for (AccessibilityWindowInfo window : getWindows()) {
                 if (window != null && window.getId() == windowId) {
-                    return window.getType() == AccessibilityWindowInfo.TYPE_APPLICATION;
+                    int type = window.getType();
+                    windowTypes.put(windowId, type);
+                    return type == AccessibilityWindowInfo.TYPE_APPLICATION;
                 }
             }
         } catch (RuntimeException ignored) {
@@ -744,6 +762,8 @@ public final class AxService extends AccessibilityService {
 
     /** Main thread: switch the service info without mutating the live object. */
     private void setIdleEvents(boolean idle) {
+        // A mask change can hide WINDOW_STATE_CHANGED; drop cached window types.
+        windowTypes.clear();
         AccessibilityServiceInfo current = eventInfo;
         if (!accepting || current == null) {
             return;

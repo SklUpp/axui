@@ -382,18 +382,35 @@ final class ApiServer {
         String rawInteractive = exchange.query("interactiveOnly");
         boolean interactiveOnly = rawInteractive != null && "true".equalsIgnoreCase(rawInteractive);
 
-        JSONObject value = actions.tree(depth, visibleOnly, interactiveOnly, includeActions);
-        JSONObject out = Json.obj();
-        if (value == null) {
-            Json.put(out, "ok", false);
-            Json.put(out, "code", "device_error");
-            Json.put(out, "error", "no active window");
-        } else {
-            Json.put(out, "ok", true);
-            Json.put(out, "value", value);
+        // Tree reads join the shared queue so they never race a mutating op,
+        // with the same bounded wait and timeout/error shape as /cmd.
+        final int treeDepth = depth;
+        final boolean treeVisible = visibleOnly;
+        final boolean treeInteractive = interactiveOnly;
+        final boolean treeActions = includeActions;
+        Actions.Result result;
+        try {
+            result = await(ops.submit(new Callable<Actions.Result>() {
+                @Override
+                public Actions.Result call() {
+                    JSONObject value = actions.tree(treeDepth, treeVisible, treeInteractive,
+                            treeActions);
+                    return value == null
+                            ? Actions.Result.fail("device_error", "no active window")
+                            : Actions.Result.ok(value);
+                }
+            }), "tree", DEFAULT_TIMEOUT_MS, started, exchange);
+        } catch (RejectedExecutionException e) {
+            // Server is stopping; the executor no longer accepts reads.
+            JSONObject out = error("device_error", "server shutting down");
+            Json.put(out, "ms", System.currentTimeMillis() - started);
+            exchange.sendJson(503, out);
+            return;
         }
-        Json.put(out, "ms", System.currentTimeMillis() - started);
-        exchange.sendJson(200, out);
+        if (result == null) {
+            return;
+        }
+        exchange.sendJson(200, Actions.toJson(result, System.currentTimeMillis() - started));
     }
 
     private void eventPage(HttpExchange exchange) throws IOException {
@@ -520,29 +537,41 @@ final class ApiServer {
         }
 
         ExecutorService executor = "idle".equals(op) ? idleOps : ops;
-        Future<Actions.Result> future = executor.submit(new Callable<Actions.Result>() {
+        Actions.Result result = await(executor.submit(new Callable<Actions.Result>() {
             @Override
             public Actions.Result call() {
                 return actions.execute(op, finalArgs);
             }
-        });
+        }), op, timeout, started, exchange);
+        if (result == null) {
+            return;
+        }
 
-        Actions.Result result;
+        long ms = System.currentTimeMillis() - started;
+        exchange.sendJson(result.status, Actions.toJson(result, ms));
+    }
+
+    /**
+     * Waits for a queued op, replying 504 on timeout and 500 on failure or
+     * interruption. Returns null when that reply has already been sent.
+     */
+    private static <T> T await(Future<T> future, String op, long timeout, long started,
+                               HttpExchange exchange) throws IOException {
         try {
-            result = future.get(timeout, TimeUnit.MILLISECONDS);
+            return future.get(timeout, TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             future.cancel(true);
             JSONObject out = error("timeout", "command timed out");
             Json.put(out, "ms", System.currentTimeMillis() - started);
             exchange.sendJson(504, out);
-            return;
+            return null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             future.cancel(true);
             JSONObject out = error("device_error", "interrupted");
             Json.put(out, "ms", System.currentTimeMillis() - started);
             exchange.sendJson(500, out);
-            return;
+            return null;
         } catch (ExecutionException e) {
             future.cancel(true);
             Throwable cause = e.getCause() == null ? e : e.getCause();
@@ -554,11 +583,8 @@ final class ApiServer {
             JSONObject out = error("device_error", detail);
             Json.put(out, "ms", System.currentTimeMillis() - started);
             exchange.sendJson(500, out);
-            return;
+            return null;
         }
-
-        long ms = System.currentTimeMillis() - started;
-        exchange.sendJson(result.status, Actions.toJson(result, ms));
     }
 
     private static long parseLong(String value, long fallback) {

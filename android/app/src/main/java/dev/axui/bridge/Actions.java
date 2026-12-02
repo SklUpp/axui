@@ -47,24 +47,18 @@ final class Actions {
     private static final long MAX_CMD_TIMEOUT_MS = 60000L;
     private static final int IDEMPOTENCY_CAPACITY = 128;
     private static final int SNAPSHOT_CAPACITY = 4;
+    /** Floor between idle hash samples so quietMs=0 cannot spin the CPU. */
+    private static final long MIN_IDLE_GAP_MS = 80L;
 
-    private static final class Snapshot {
-        final Map<String, String> labels;
-        final String json;
-
-        Snapshot(Map<String, String> labels, String json) {
-            this.labels = labels;
-            this.json = json;
-        }
-    }
-
-    private final Map<String, Snapshot> snapshots = new LinkedHashMap<String, Snapshot>(
-            8, 0.75f, true) {
-        @Override
-        protected boolean removeEldestEntry(Map.Entry<String, Snapshot> eldest) {
-            return size() > SNAPSHOT_CAPACITY;
-        }
-    };
+    /** sid -> label for the last SNAPSHOT_CAPACITY hashes, used by `since` deltas. */
+    private final Map<String, Map<String, String>> snapshots =
+            new LinkedHashMap<String, Map<String, String>>(8, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(
+                        Map.Entry<String, Map<String, String>> eldest) {
+                    return size() > SNAPSHOT_CAPACITY;
+                }
+            };
 
     private final AxService service;
     private final Map<String, JSONObject> idempotent = new LinkedHashMap<String, JSONObject>(
@@ -297,10 +291,9 @@ final class Actions {
         }
         Map<String, String> labels = new LinkedHashMap<String, String>();
         collectLabels(full.optJSONObject("root"), labels);
-        String fullJson = full.toString();
 
         if (since != null && since.equals(currentHash)) {
-            remember(currentHash, labels, fullJson);
+            remember(currentHash, labels);
             JSONObject value = Json.obj();
             Json.put(value, "unchanged", true);
             Json.put(value, "hash", currentHash);
@@ -319,20 +312,20 @@ final class Actions {
         Json.put(display, "hash", currentHash);
 
         if (since != null && !since.isEmpty()) {
-            Snapshot previous = snapshots.get(since);
+            Map<String, String> previous = snapshots.get(since);
             if (previous != null) {
-                Json.put(display, "delta", delta(previous.labels, labels, since));
+                Json.put(display, "delta", delta(previous, labels, since));
             }
         }
-        remember(currentHash, labels, fullJson);
+        remember(currentHash, labels);
         return Result.ok(display);
     }
 
-    private void remember(String hash, Map<String, String> labels, String json) {
+    private void remember(String hash, Map<String, String> labels) {
         if (hash.isEmpty()) {
             return;
         }
-        snapshots.put(hash, new Snapshot(labels, json));
+        snapshots.put(hash, labels);
     }
 
     private static void collectLabels(JSONObject node, Map<String, String> out) {
@@ -1139,34 +1132,49 @@ final class Actions {
         long quietMs = clampMillis(a, "quietMs", 300L, 0L, MAX_CMD_TIMEOUT_MS);
         long started = System.currentTimeMillis();
         long deadline = started + timeoutMs;
+        long gap = Math.max(quietMs, MIN_IDLE_GAP_MS);
         String lastHash = "";
-        boolean have = false;
-        long stableSince = started;
-        for (;;) {
-            AccessibilityNodeInfo root = activeRoot();
-            String hash = root == null ? "" : UiTree.hash(root, DisplayState.read(service));
-            long now = System.currentTimeMillis();
-            if (!have || !hash.equals(lastHash)) {
-                lastHash = hash;
-                stableSince = now;
-                have = true;
+        try {
+            for (;;) {
+                // Wait until accessibility has been quiet for quietMs, or the
+                // deadline; the event timestamp is cheaper than hashing.
+                for (;;) {
+                    long now = System.currentTimeMillis();
+                    long quietAt = service.lastAccessibilityEventMs() + quietMs;
+                    if (now >= quietAt || now >= deadline) {
+                        break;
+                    }
+                    Thread.sleep(Math.min(quietAt, deadline) - now);
+                }
+                String first = screenHash();
+                lastHash = first;
+                long now = System.currentTimeMillis();
+                if (now >= deadline) {
+                    return Result.ok(idleValue(false, lastHash, now - started));
+                }
+                // Two hashes separated by (at least) quietMs: equal values are
+                // only stable if no event arrived during that gap either.
+                Thread.sleep(Math.min(deadline, now + gap) - now);
+                String second = screenHash();
+                lastHash = second;
+                now = System.currentTimeMillis();
+                long sinceEvent = now - service.lastAccessibilityEventMs();
+                if (now < deadline && first.equals(second) && sinceEvent >= quietMs) {
+                    return Result.ok(idleValue(true, second, now - started));
+                }
+                if (now >= deadline) {
+                    return Result.ok(idleValue(false, lastHash, now - started));
+                }
             }
-            long quietFor = now - stableSince;
-            long sinceEvent = now - service.lastAccessibilityEventMs();
-            if (quietFor >= quietMs && sinceEvent >= quietMs) {
-                return Result.ok(idleValue(true, hash, now - started));
-            }
-            if (now >= deadline) {
-                return Result.ok(idleValue(false, lastHash, now - started));
-            }
-            long pause = Math.min(80L, Math.max(1L, deadline - now));
-            try {
-                Thread.sleep(pause);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return Result.fail("timeout", "idle interrupted", 504);
-            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return Result.fail("timeout", "idle interrupted", 504);
         }
+    }
+
+    private String screenHash() {
+        AccessibilityNodeInfo root = activeRoot();
+        return root == null ? "" : UiTree.hash(root, DisplayState.read(service));
     }
 
     private static JSONObject idleValue(boolean stable, String hash, long waitedMs) {
