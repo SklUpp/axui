@@ -99,7 +99,10 @@ Uninstalling removes app data. Do it once; subsequent updates signed with
 ### Verifying a downloaded release
 
 ```sh
+# all assets downloaded (tgz + both APKs):
 sha256sum -c SHA256SUMS
+# or verify only what you downloaded (portable; --ignore-missing is GNU-only):
+grep -E 'axui-.*tgz|axbridge-(release|debug)\.apk' SHA256SUMS | sha256sum -c
 # or compare manually:
 sha256sum axui-X.Y.Z.tgz axbridge-release.apk axbridge-debug.apk
 

@@ -29,6 +29,8 @@ Both `ax` and `ax-mcp` land on PATH. If Bun's global bin is missing from PATH th
 ax connect --install ~/.cache/axui/axbridge-release.apk --enable-service
 ```
 
+The release APK is not debuggable: after `--install` runs `ax pair <token>` once with the token shown in the app. `run-as` token import works only with `axbridge-debug.apk`.
+
 Or install manually (`adb install -r <apk>`, or `termux-open <apk>` / tap the file on Termux), open **axbridge**, and enable it in Settings → Accessibility.
 
 3. Connect and verify:

@@ -84,7 +84,9 @@ mkdir -p ~/.cache/axui && cd ~/.cache/axui
 curl -fLO "$BASE/axui-$VER.tgz"
 curl -fLO "$BASE/axbridge-release.apk"
 curl -fLO "$BASE/SHA256SUMS"
-sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
+# verify what you downloaded (SHA256SUMS also covers axbridge-debug.apk)
+grep -E 'axui-.*tgz|axbridge-release\.apk' SHA256SUMS | sha256sum -c
+# macOS: the same pipe into: shasum -a 256 -c
 bun install -g "axui-$VER.tgz"
 ```
 
