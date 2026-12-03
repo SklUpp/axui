@@ -9,13 +9,23 @@
 var DIALOGS = [
   {
     pkg: '^android$',
-    dismiss: ['^(Wait|Close app|Close)$'],
+    dismiss: ['^(Wait|Close app|Close|Не сейчас|Позже|Закрыть|Подождать)$'],
     destructive: ['^(Report|Send feedback)$']
   },
   {
     pkg: '^com\\.android\\.systemui$',
-    dismiss: ['^(Not now|Cancel|Dismiss|Close)$'],
-    destructive: ['^(Update|Install|Agree|Allow)$']
+    dismiss: ['^(Not now|Cancel|Dismiss|Close|Не сейчас|Позже|Закрыть|Подождать)$'],
+    destructive: ['^(Update|Install|Agree|Allow|Обновить|Установить|Разрешить)$']
+  },
+  {
+    pkg: '^com\\.google\\.android\\.gms$',
+    dismiss: ['^(Not now|No thanks|Dismiss|Close|Не сейчас|Позже|Нет, спасибо|Закрыть)$'],
+    destructive: ['^(Update|Install|Agree|Allow|Buy|Pay|Report|Send|Обновить|Установить|Разрешить|Купить|Оплатить|Отправить)$']
+  },
+  {
+    pkg: '^com\\.android\\.vending$',
+    dismiss: ['^(Not now|No thanks|Dismiss|Close|Не сейчас|Позже|Нет, спасибо|Закрыть)$'],
+    destructive: ['^(Update|Install|Agree|Allow|Buy|Pay|Report|Send|Обновить|Установить|Разрешить|Купить|Оплатить|Отправить)$']
   }
 ];
 

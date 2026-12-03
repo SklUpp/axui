@@ -10,10 +10,12 @@ import {
   Journal,
   candidateViews,
   dismissDialog,
+  isOffscreenNode,
   nodeInScope,
   permissionTarget,
   resolveCandidates,
   runWithRecovery,
+  scrollablesWithin,
   type BudgetState,
 } from "../src/recover.ts";
 import { analyzeTree, type ResolvedTarget } from "../src/analyze.ts";
@@ -195,6 +197,93 @@ class BackCancelsBridge extends BridgeClient {
     }
     return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
   }
+}
+
+interface ImeBridgeOptions {
+  imeActive?: boolean;
+  failWindowsAfterBack?: boolean;
+  treeChangesAfterBack?: boolean;
+}
+
+/** An app screen behind an open IME; BACK closes the keyboard and changes the tree. */
+class ImeBridge extends BridgeClient {
+  backCalls = 0;
+  pressed = false;
+  imeVisible: boolean;
+  private readonly imeActive: boolean;
+  private readonly failWindowsAfterBack: boolean;
+  private readonly treeChangesAfterBack: boolean;
+  private windowsFailed = false;
+
+  constructor(imeVisible: boolean, options: ImeBridgeOptions = {}) {
+    super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+    this.imeVisible = imeVisible;
+    this.imeActive = options.imeActive ?? true;
+    this.failWindowsAfterBack = options.failWindowsAfterBack ?? false;
+    this.treeChangesAfterBack = options.treeChangesAfterBack ?? true;
+  }
+
+  override async call<O extends OpName>(op: O): Promise<CommandResult> {
+    if (op === "tree") {
+      const changed = this.pressed && this.treeChangesAfterBack;
+      const root = uiNode("0", "", false, [uiNode("0.0", changed ? "Clean" : "Editing", false)]);
+      const tree: TreeInfo = {
+        pkg: "com.example.app",
+        activity: ".Main",
+        screen: { width: 1080, height: 2400 },
+        rotation: 0,
+        density: 1,
+        ts: 1,
+        hash: changed ? "clean-tree" : "behind-ime",
+        root,
+      };
+      return { ok: true, value: tree, ms: 1 };
+    }
+    if (op === "windows") {
+      if (this.windowsFailed) {
+        return { ok: false, code: "unsupported", error: "windows unavailable", ms: 0 };
+      }
+      const windows = [
+        {
+          id: 1,
+          type: 1,
+          typeName: "application",
+          active: true,
+          focused: true,
+          pkg: "com.example.app",
+          title: "",
+          bounds: [0, 0, 1080, 2400],
+        },
+        ...(this.imeVisible
+          ? [
+              {
+                id: 2,
+                type: 13,
+                typeName: "inputMethod",
+                active: this.imeActive,
+                focused: false,
+                pkg: "com.example.ime",
+                title: "",
+                bounds: [0, 1800, 1080, 2400],
+              },
+            ]
+          : []),
+      ];
+      return { ok: true, value: { activeId: 1, windows }, ms: 1 };
+    }
+    if (op === "key") {
+      this.backCalls++;
+      this.pressed = true;
+      this.imeVisible = false;
+      if (this.failWindowsAfterBack) this.windowsFailed = true;
+      return { ok: true, value: { name: "back" }, ms: 1 };
+    }
+    return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+  }
+}
+
+function unverifiedError(): Error {
+  return Object.assign(new Error("action not verified"), { code: "unverified" });
 }
 
 test("a unique exact goal label wins over substring neighbours", () => {
@@ -1303,5 +1392,260 @@ describe("--allow-permissions", () => {
       "While using the app",
       "Only this time",
     ]);
+  });
+});
+
+describe("offscreen clipping, scroll scope, dialogs and IME recovery", () => {
+  function treeWith(root: UiNode, width = 100, height = 100): TreeInfo {
+    return {
+      pkg: "com.example.app",
+      activity: ".Main",
+      screen: { width, height },
+      rotation: 0,
+      density: 1,
+      ts: 1,
+      hash: `tree:${width}x${height}`,
+      root,
+    };
+  }
+
+  function nodeAt(key: string, bounds: Bounds, extra: Partial<UiNode> = {}): UiNode {
+    return { ...uiNode(key, "", false), bounds, ...extra };
+  }
+
+  test("isOffscreenNode clips against the screen and scrollable ancestors", () => {
+    const far = nodeAt("0.0", [150, 0, 200, 50]);
+    const partial = nodeAt("0.1", [95, -5, 150, 10]);
+    const pane = nodeAt("0.2", [0, 0, 100, 50], {
+      scrollable: true,
+      children: [nodeAt("0.2.0", [0, 60, 50, 80])],
+    });
+    const tree = treeWith(nodeAt("0", [0, 0, 100, 100], { children: [far, partial, pane] }));
+    expect(isOffscreenNode(tree, far)).toBe(true);
+    expect(isOffscreenNode(tree, partial)).toBe(false);
+    expect(isOffscreenNode(tree, pane.children[0]!)).toBe(true);
+  });
+
+  test("isOffscreenNode treats a 0x0 screen as onscreen", () => {
+    const far = nodeAt("0.0", [900, 900, 950, 950]);
+    const tree = treeWith(nodeAt("0", [0, 0, 100, 100], { children: [far] }), 0, 0);
+    expect(isOffscreenNode(tree, far)).toBe(false);
+  });
+
+  test("scrollablesWithin returns every scrollable in pre-order within the scope", () => {
+    const inner = nodeAt("0.1.0", [0, 0, 50, 50], { scrollable: true });
+    const outer = nodeAt("0.1", [0, 0, 100, 100], { scrollable: true, text: "Results", children: [inner] });
+    const other = nodeAt("0.2", [0, 0, 20, 20], { scrollable: true });
+    const tree = treeWith(nodeAt("0", [0, 0, 100, 100], { children: [outer, other] }));
+    expect(scrollablesWithin(tree).map((node) => node.key)).toEqual(["0.1", "0.1.0", "0.2"]);
+    expect(scrollablesWithin(tree, [{ text: "Results" }]).map((node) => node.key)).toEqual(["0.1", "0.1.0"]);
+    expect(scrollablesWithin(tree, [{ text: "Absent" }])).toEqual([]);
+  });
+
+  test("dismissDialog accepts safe EN/RU labels for gms and vending", async () => {
+    for (const [pkg, label] of [
+      ["com.google.android.gms", "Not now"],
+      ["com.google.android.gms", "Не сейчас"],
+      ["com.android.vending", "Нет, спасибо"],
+    ] as const) {
+      const tree = permissionTree(pkg, null, null);
+      tree.root.children = [uiNode("0.0", label)];
+      const client = new DialogBridge([tree]);
+      expect(await dismissDialog(client, tree)).toBe(true);
+      expect(client.clicks).toHaveLength(1);
+    }
+  });
+
+  test("dismissDialog never taps destructive gms/vending controls", async () => {
+    for (const [pkg, label] of [
+      ["com.google.android.gms", "Update"],
+      ["com.google.android.gms", "Обновить"],
+      ["com.android.vending", "Buy"],
+      ["com.android.vending", "Оплатить"],
+    ] as const) {
+      const tree = permissionTree(pkg, null, null);
+      tree.root.children = [uiNode("0.0", label)];
+      const client = new DialogBridge([tree]);
+      expect(await dismissDialog(client, tree)).toBe(false);
+      expect(client.clicks).toHaveLength(0);
+    }
+  });
+
+  test("unverified action behind an IME presses BACK before the ladder", async () => {
+    const client = new ImeBridge(true);
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    let counted = 0;
+    let attempts = 0;
+    const outcome = await runWithRecovery({
+      client,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: {
+        deadline: Number.POSITIVE_INFINITY,
+        maxRecover: 2,
+        maxScroll: 2,
+        maxBack: 1,
+        maxRelaunch: 0,
+        allowBack: true,
+        allowDismiss: false,
+        allowRelaunch: false,
+        state,
+        countAction: () => {
+          counted++;
+        },
+      },
+      attempt: async () => {
+        attempts++;
+        if (attempts === 1) throw unverifiedError();
+        return "ok";
+      },
+    });
+    expect(outcome.value).toBe("ok");
+    expect(outcome.strategies).toEqual(["ime-back"]);
+    expect(client.backCalls).toBe(1);
+    expect(state.backs).toBe(1);
+    expect(state.scrolls).toBe(0);
+    expect(counted).toBe(1);
+    expect(attempts).toBe(2);
+  });
+
+  test("unverified action without an IME keeps the normal BACK rung", async () => {
+    const client = new ImeBridge(false);
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    let attempts = 0;
+    const outcome = await runWithRecovery({
+      client,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: {
+        deadline: Number.POSITIVE_INFINITY,
+        maxRecover: 2,
+        maxScroll: 0,
+        maxBack: 1,
+        maxRelaunch: 0,
+        allowBack: true,
+        allowDismiss: false,
+        allowRelaunch: false,
+        state,
+      },
+      attempt: async () => {
+        attempts++;
+        if (attempts === 1) throw unverifiedError();
+        return "ok";
+      },
+    });
+    expect(outcome.strategies).toEqual(["back"]);
+    expect(client.backCalls).toBe(1);
+    expect(state.backs).toBe(1);
+  });
+
+  test("IME-back respects maxRecover: 0", async () => {
+    const client = new ImeBridge(true);
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    let error: unknown;
+    try {
+      await runWithRecovery({
+        client,
+        journal: new Journal(),
+        step: 1,
+        action: "click",
+        budgets: {
+          deadline: Number.POSITIVE_INFINITY,
+          maxRecover: 0,
+          maxScroll: 2,
+          maxBack: 1,
+          maxRelaunch: 0,
+          allowBack: true,
+          allowDismiss: false,
+          allowRelaunch: false,
+          state,
+        },
+        attempt: async () => {
+          throw unverifiedError();
+        },
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(ExhaustedError);
+    expect(client.backCalls).toBe(0);
+    expect(state.backs).toBe(0);
+  });
+
+  test("inactive input-method window still triggers IME-back", async () => {
+    const client = new ImeBridge(true, { imeActive: false });
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    let attempts = 0;
+    const outcome = await runWithRecovery({
+      client,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: {
+        deadline: Number.POSITIVE_INFINITY,
+        maxRecover: 2,
+        maxScroll: 1,
+        maxBack: 1,
+        maxRelaunch: 0,
+        allowBack: true,
+        allowDismiss: false,
+        allowRelaunch: false,
+        state,
+      },
+      attempt: async () => {
+        attempts++;
+        if (attempts === 1) throw unverifiedError();
+        return "ok";
+      },
+    });
+    expect(outcome.strategies).toEqual(["ime-back"]);
+    expect(client.backCalls).toBe(1);
+  });
+
+  test("failed post-BACK windows query with an unchanged tree is not an IME dismissal", async () => {
+    const client = new ImeBridge(true, { failWindowsAfterBack: true, treeChangesAfterBack: false });
+    const state: BudgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] };
+    let attempts = 0;
+    let error: unknown;
+    try {
+      await runWithRecovery({
+        client,
+        journal: new Journal(),
+        step: 1,
+        action: "click",
+        budgets: {
+          deadline: Number.POSITIVE_INFINITY,
+          maxRecover: 2,
+          maxScroll: 0,
+          maxBack: 1,
+          maxRelaunch: 0,
+          allowBack: true,
+          allowDismiss: false,
+          allowRelaunch: false,
+          state,
+        },
+        attempt: async () => {
+          attempts++;
+          if (attempts === 1) throw unverifiedError();
+          return "ok";
+        },
+      });
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(ExhaustedError);
+    expect(client.backCalls).toBe(1);
+    expect(state.backs).toBe(1);
+    expect(attempts).toBe(1);
+  });
+
+  test("disjoint scrollable ancestors make a spanning child offscreen", () => {
+    const spanning = nodeAt("0.0.0.0", [0, 0, 200, 200]);
+    const inner = nodeAt("0.0.0", [60, 60, 120, 120], { scrollable: true, children: [spanning] });
+    const outer = nodeAt("0.0", [0, 0, 50, 50], { scrollable: true, children: [inner] });
+    const tree = treeWith(nodeAt("0", [0, 0, 100, 100], { children: [outer] }));
+    expect(isOffscreenNode(tree, spanning)).toBe(true);
   });
 });

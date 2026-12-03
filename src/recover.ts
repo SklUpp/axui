@@ -23,6 +23,7 @@ import {
   scroll,
   screenshot,
   swipe,
+  windows,
 } from "./ops.ts";
 import { OpError } from "./ops.ts";
 import { roleOf } from "./screen.ts";
@@ -1017,17 +1018,97 @@ export async function dismissDialog(client: BridgeClient, tree: TreeInfo): Promi
   return false;
 }
 
-function findScrollableIn(node: UiNode, scope: UiNode | null): UiNode | null {
-  const start = scope ?? node;
-  const walk = (current: UiNode): UiNode | null => {
-    if (current.scrollable) return current;
+/** All scrollable nodes inside `within` (or the whole tree), in pre-order. */
+export function scrollablesWithin(tree: TreeInfo, within?: Selector | null): UiNode[] {
+  const scoped = within !== null && within !== undefined && within.length > 0;
+  const start = scoped ? scopeNode(tree.root, within) : tree.root;
+  if (!start) return [];
+  const out: UiNode[] = [];
+  const walk = (current: UiNode): void => {
+    if (current.scrollable) out.push(current);
+    for (const child of current.children) walk(child);
+  };
+  walk(start);
+  return out;
+}
+
+/** True when the node lies outside the screen and its scrollable ancestors' clips. */
+export function isOffscreenNode(tree: TreeInfo, node: UiNode): boolean {
+  const { width, height } = tree.screen;
+  if (width <= 0 || height <= 0) return false;
+  const screenClip: Bounds = [0, 0, width, height];
+  const contains = (current: UiNode): boolean => {
+    if (current === node || (node.key !== "" && current.key === node.key)) return true;
+    return current.children.some(contains);
+  };
+  const walk = (current: UiNode, clip: Bounds): boolean | null => {
+    // Scrollable ancestors that do not intersect produce an empty viewport;
+    // nothing in that subtree can be visible regardless of raw bounds.
+    if (clip[2] <= clip[0] || clip[3] <= clip[1]) return contains(current) ? true : null;
+    const b = current.bounds;
+    const visible =
+      b[2] > b[0] &&
+      b[3] > b[1] &&
+      b[0] < clip[2] &&
+      b[2] > clip[0] &&
+      b[1] < clip[3] &&
+      b[3] > clip[1];
+    if (current === node || (node.key !== "" && current.key === node.key)) return !visible;
+    const childClip: Bounds = current.scrollable
+      ? [
+          Math.max(clip[0], b[0]),
+          Math.max(clip[1], b[1]),
+          Math.min(clip[2], b[2]),
+          Math.min(clip[3], b[3]),
+        ]
+      : clip;
     for (const child of current.children) {
-      const found = walk(child);
-      if (found) return found;
+      const found = walk(child, childClip);
+      if (found !== null) return found;
     }
     return null;
   };
-  return walk(start);
+  return walk(tree.root, screenClip) ?? false;
+}
+
+interface ImeWindowQuery {
+  /** False when the windows query itself failed (older bridge, transport error). */
+  ok: boolean;
+  bounds: Bounds | null;
+}
+
+/**
+ * One windows() query. `windows()` lists present accessibility windows, so a
+ * live IME can report `active: false` while the app window holds focus; only
+ * presence, type and geometry are reliable. `ok` separates "no IME" from "the
+ * query failed".
+ */
+async function queryImeWindow(client: BridgeClient): Promise<ImeWindowQuery> {
+  try {
+    const result = await windows(client);
+    let bounds: Bounds | null = null;
+    for (const w of result.windows) {
+      if (w.typeName !== "inputMethod") continue;
+      const [l, t, r, b] = w.bounds;
+      if (r > l && b > t) {
+        bounds = w.bounds;
+        break;
+      }
+    }
+    return { ok: true, bounds };
+  } catch {
+    return { ok: false, bounds: null };
+  }
+}
+
+/** Best-effort bounds of a visible input-method window; null when absent or on error. */
+export async function imeWindowBounds(client: BridgeClient): Promise<Bounds | null> {
+  return (await queryImeWindow(client)).bounds;
+}
+
+/** True when rectangles have a positive-area intersection. */
+export function boundsOverlap(a: Bounds, b: Bounds): boolean {
+  return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
 }
 
 function scopeNode(root: UiNode, within: Selector | null | undefined): UiNode | null {
@@ -1036,10 +1117,9 @@ function scopeNode(root: UiNode, within: Selector | null | undefined): UiNode | 
   return entry ? entry.node : null;
 }
 
-/** Scrolls one screen inside `within` (or the whole tree). Returns false when nothing scrolls. */
 /** First scrollable node inside the scope (or the whole tree when unscoped). */
 export function scrollableWithin(tree: TreeInfo, within: Selector | null | undefined): UiNode | null {
-  return findScrollableIn(tree.root, scopeNode(tree.root, within));
+  return scrollablesWithin(tree, within)[0] ?? null;
 }
 
 export async function scrollOnce(
@@ -1047,8 +1127,7 @@ export async function scrollOnce(
   tree: TreeInfo,
   within: Selector | null | undefined,
 ): Promise<boolean> {
-  const scope = scopeNode(tree.root, within);
-  const scrollable = findScrollableIn(tree.root, scope);
+  const scrollable = scrollableWithin(tree, within);
   if (!scrollable) return false;
   try {
     const result = await scroll(client, scrollable, "forward");
@@ -1279,6 +1358,47 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
           observedOf(current),
           "could not tap the allow control on the system permission dialog",
         );
+      }
+    }
+
+    // An unverified action behind an open IME usually needs BACK, not a scroll:
+    // the keyboard covers the target and scroll would burn budget on the wrong
+    // surface. One best-effort check per attempt; no IME keeps the rung order.
+    if (
+      !performed &&
+      lastCode === "unverified" &&
+      budgets.allowBack &&
+      state.backs < budgets.maxBack &&
+      recoveries < budgets.maxRecover
+    ) {
+      const imeBefore = await queryImeWindow(client);
+      if (imeBefore.ok && imeBefore.bounds) {
+        const imeStart = imeBefore.bounds;
+        const before = await safeTree(client);
+        budgets.countAction?.();
+        try {
+          await pressKey(client, "back");
+          state.backs++;
+          const after = await safeTree(client);
+          const imeAfter = await queryImeWindow(client);
+          const treeChanged =
+            before !== null &&
+            after !== null &&
+            before.hash !== "" &&
+            after.hash !== "" &&
+            before.hash !== after.hash;
+          // Disappearance only counts when the post-BACK query succeeded; a
+          // failed query proves nothing, so the tree hash must carry the proof.
+          const imeGone = imeAfter.ok && imeAfter.bounds === null;
+          const imeMoved =
+            imeAfter.ok && imeAfter.bounds !== null && !boundsOverlap(imeStart, imeAfter.bounds);
+          if (treeChanged || imeGone || imeMoved) {
+            strategy = "ime-back";
+            performed = true;
+          }
+        } catch {
+          // The back press failed; the normal ladder still gets its turn.
+        }
       }
     }
 
