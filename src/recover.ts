@@ -888,7 +888,9 @@ export async function captureFailureShot(client: BridgeClient): Promise<string |
 export async function safeTree(client: BridgeClient): Promise<TreeInfo | null> {
   try {
     return await dumpTree(client);
-  } catch {
+  } catch (err) {
+    // Auth/API failures will fail every later call too; never mask them as "no tree".
+    if (err instanceof BridgeError && (err.code === "unauthorized" || err.code === "no_bridge")) throw err;
     return null;
   }
 }
@@ -1070,11 +1072,15 @@ export function scrollablesWithin(tree: TreeInfo, within?: Selector | null): UiN
   return out;
 }
 
-/** True when the node lies outside the screen and its scrollable ancestors' clips. */
-export function isOffscreenNode(tree: TreeInfo, node: UiNode): boolean {
+/**
+ * True when the node lies outside the screen, its scrollable ancestors' clips,
+ * or the viewport left above `ime` when input-method bounds are supplied.
+ */
+export function isOffscreenNode(tree: TreeInfo, node: UiNode, ime?: Bounds | null): boolean {
   const { width, height } = tree.screen;
   if (width <= 0 || height <= 0) return false;
-  const screenClip: Bounds = [0, 0, width, height];
+  const bottom = ime ? Math.max(0, Math.min(height, ime[1])) : height;
+  const screenClip: Bounds = [0, 0, width, bottom];
   const walk = (current: UiNode, clip: Bounds): boolean | null => {
     if (current === node || (node.key !== "" && current.key === node.key)) {
       return !isBoundsVisible(current.bounds, clip);
@@ -1156,7 +1162,8 @@ export async function scrollOnce(
     const { x1, y1, x2, y2 } = swipePoints(scrollable.bounds, "up", 4, 1);
     try {
       await swipe(client, x1, y1, x2, y2, 300);
-      return true;
+      // A raw swipe has no bridge verification; the rung cannot claim success.
+      return false;
     } catch {
       return false;
     }
@@ -1208,6 +1215,8 @@ export interface RecoveryHooks {
   budgets: Budgets;
   selector?: Selector;
   attempt: () => Promise<unknown>;
+  /** Fresh tree the caller already dumped; attempt 1 reuses it instead of dumping again. */
+  initialTree?: TreeInfo;
   relaunch?: () => Promise<void>;
   shotOnFail?: boolean;
 }
@@ -1247,7 +1256,8 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
     await budgets.checkAbort?.();
     attemptNo++;
     const started = Date.now();
-    const tree = (await safeTree(client)) ?? emptyTree();
+    const tree =
+      (attemptNo === 1 ? hooks.initialTree : undefined) ?? (await safeTree(client)) ?? emptyTree();
     let latestTree: TreeInfo | null = null;
     try {
       const value = await hooks.attempt();
@@ -1325,7 +1335,9 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
           err.code === "timeout" ||
           err.code === "locked" ||
           err.code === "aborted" ||
-          err.code === "scope_not_found")
+          err.code === "scope_not_found" ||
+          err.code === "loop_detected" ||
+          err.code === "landed_other_pkg")
       ) {
         throw err;
       }
