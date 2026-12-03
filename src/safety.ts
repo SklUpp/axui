@@ -51,3 +51,15 @@ export function isCrawlerUnsafeLabel(text?: string, desc?: string, id?: string):
   if (idWords === "") return false;
   return destructiveIn(idWords) !== undefined || SESSION_ENDING_WORDS.test(idWords);
 }
+
+const MAX_DEVICE_TEXT = 512;
+
+/** Strips C0/C1 controls and zero-width/bidi marks, collapses whitespace, caps length. */
+export function sanitizeDeviceText(raw: string): string {
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
+    .replace(/[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > MAX_DEVICE_TEXT ? cleaned.slice(0, MAX_DEVICE_TEXT) : cleaned;
+}
