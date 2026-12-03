@@ -1903,3 +1903,34 @@ describe("ax_auto alias cache coexistence and early failure", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 });
+
+describe("ax_auto until short-circuit before open", () => {
+  test("a pre-satisfied until does not cache aliases for an unopened app", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    fake.state.pkg = PKG;
+    fake.state.screen = "login";
+    await session.callTool(2, "ax_inspect", {});
+    const short = await session.callTool(3, "ax_auto", {
+      goal: "open com.android.settings; click выйти",
+      aliases: { выйти: "Logout" },
+      until: { text: "Login" },
+      maxAttempts: 1,
+    });
+    expect(short.isError).toBe(false);
+    const doc = obj(short.structuredContent);
+    expect(doc.done).toBe(true);
+    expect(list(doc.steps)).toHaveLength(0);
+
+    fake.state.screen = "welcome";
+    fake.state.lastAction = null;
+    const reused = await session.callTool(4, "ax_auto", {
+      goal: "click выйти",
+      maxScroll: 0,
+      captureOnFail: false,
+    });
+    expect(reused.isError).toBe(true);
+    expect(fake.state.lastAction).not.toBe("click:Logout");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
