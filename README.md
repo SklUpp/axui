@@ -23,13 +23,14 @@ bun install -g axui
 
 Both `ax` and `ax-mcp` land on PATH. If Bun's global bin is missing from PATH the script prints the exact `export PATH=...` line.
 
-2. Install the APK and enable the service. On a PC with an authorized adb device, one command does install + port forward + connect:
+2. Install the APK and enable the accessibility service, then pair once with the token shown in `axbridge` (on a PC with an authorized adb device `ax connect` installs and forwards the port):
 
 ```sh
 ax connect --install ~/.cache/axui/axbridge-release.apk --enable-service
+ax pair <token>
 ```
 
-The release APK is not debuggable: after `--install` runs `ax pair <token>` once with the token shown in the app. `run-as` token import works only with `axbridge-debug.apk`.
+`axbridge-debug.apk` can import the token automatically via `run-as` instead.
 
 Or install manually (`adb install -r <apk>`, or `termux-open <apk>` / tap the file on Termux), open **axbridge**, and enable it in Settings → Accessibility.
 
