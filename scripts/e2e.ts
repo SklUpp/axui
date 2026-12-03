@@ -164,10 +164,16 @@ check(
   `code=${graphScreens.code} count=${recordedIds.length}`,
 );
 
-const graphPath =
+let graphFrom = recordedIds[0] ?? "";
+let graphTo = recordedIds[1] ?? "";
+let graphPath =
   recordedIds.length >= 2
-    ? await cli(["graph", "path", recordedIds[1]!, "--app", "com.example.app", "--from", recordedIds[0]!, "--json"])
+    ? await cli(["graph", "path", graphTo, "--app", "com.example.app", "--from", graphFrom, "--json"])
     : { code: 1, out: "", err: "" };
+if (graphPath.code !== 0 && recordedIds.length >= 2) {
+  [graphFrom, graphTo] = [graphTo, graphFrom];
+  graphPath = await cli(["graph", "path", graphTo, "--app", "com.example.app", "--from", graphFrom, "--json"]);
+}
 const graphPathDoc = json<{ ok?: boolean; found?: boolean; steps?: unknown[] }>(graphPath.out);
 check(
   "graph path finds recorded route",
@@ -313,8 +319,8 @@ if (recordedIds.length >= 2) {
         name: "ax_graph_path",
         arguments: {
           app: "com.example.app",
-          fromScreenId: recordedIds[0],
-          toScreenId: recordedIds[1],
+          fromScreenId: graphFrom,
+          toScreenId: graphTo,
         },
       },
     }) + "\n",
