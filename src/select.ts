@@ -84,6 +84,7 @@ const FIELDS: Readonly<Record<string, FieldSpec>> = {
   desc: { field: "desc", kind: "string" },
   "desc-contains": { field: "descContains", kind: "string" },
   cls: { field: "cls", kind: "string" },
+  role: { field: "role", kind: "string" },
   pkg: { field: "pkg", kind: "string" },
   clickable: { field: "clickable", kind: "bool" },
   scrollable: { field: "scrollable", kind: "bool" },

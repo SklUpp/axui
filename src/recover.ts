@@ -697,14 +697,21 @@ export function findByKey(root: UiNode, key: string): UiNode | null {
 export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): ResolveOutcome {
   const within = opts.within ?? null;
   const observed = observedOf(tree);
+  if (within !== null && AxSelect.first(tree.root, within) === null) {
+    return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
+  }
   const explicit = opts.sid !== undefined ? findSid(tree.root, opts.sid) : opts.node !== undefined ? findByKey(tree.root, opts.node) : null;
   if (explicit) {
+    if (within !== null && !insideScopeWalk(tree.root, explicit, within)) {
+      return { candidate: null, candidates: [], ambiguous: false, scopeMissing: false, observed };
+    }
     const candidate = explicitCandidate(tree, explicit, opts.action);
     return { candidate, candidates: [candidate], ambiguous: false, scopeMissing: false, observed };
   }
 
   if (opts.gid !== undefined) {
-    const matches = findGids(tree.root, opts.gid);
+    const found = findGids(tree.root, opts.gid);
+    const matches = within === null ? found : found.filter((node) => insideScopeWalk(tree.root, node, within));
     if (matches.length === 0) {
       return { candidate: null, candidates: [], ambiguous: false, scopeMissing: false, observed };
     }
@@ -712,16 +719,12 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
     built.sort(compareKeyOrder);
     const ambiguous = built.length > 1;
     return {
-      candidate: ambiguous && opts.first !== true ? null : built[0] ?? null,
+      candidate: ambiguous && opts.first !== true && opts.strict !== false ? null : built[0] ?? null,
       candidates: built,
       ambiguous,
       scopeMissing: false,
       observed,
     };
-  }
-
-  if (within !== null && AxSelect.first(tree.root, within) === null) {
-    return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
   }
 
   const seen = new Set<string>();
