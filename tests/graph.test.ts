@@ -302,8 +302,8 @@ describe("graph queries", () => {
       [node({ key: "0.0", gid: "detail", cls: "android.widget.Button", id: "detail_button", text: "Details", clickable: true })],
       "hash-b",
     );
-    const screenA = recordScreen(graph, a);
-    const screenB = recordScreen(graph, b);
+    const screenA = recordScreen(graph, a, { persistLabels: true });
+    const screenB = recordScreen(graph, b, { persistLabels: true });
     expect(screenA).toBeDefined();
     expect(screenB).toBeDefined();
     screenA!.lastSeen = 2;
@@ -606,18 +606,15 @@ describe("privacy", () => {
     const stored = recordScreen(graph, secret);
     expect(stored).toBeDefined();
     const byGid = new Map(stored!.nodes.map((entry) => [entry.gid, entry]));
-    expect(byGid.get("edit")?.label).toBeUndefined();
-    expect(byGid.get("edit")?.desc).toBeUndefined();
-    for (const gid of ["mail", "code", "long"]) {
+    for (const gid of ["edit", "mail", "code", "long", "safe"]) {
       expect(byGid.get(gid)?.label).toBeUndefined();
       expect(byGid.get(gid)?.desc).toBeUndefined();
     }
-    expect(byGid.get("safe")?.label).toBe("Wi-Fi");
-    expect(stored!.labels).toEqual(["Wi-Fi"]);
+    expect(stored!.labels).toEqual([]);
 
     const path = saveGraph(graph, { dir });
     const raw = readFileSync(path, "utf8");
-    for (const value of ["hunter2", "alice@example.com", "code 123456", "x".repeat(70)]) {
+    for (const value of ["hunter2", "alice@example.com", "code 123456", "x".repeat(70), "Wi-Fi"]) {
       expect(raw).not.toContain(value);
     }
   });
@@ -646,7 +643,7 @@ describe("privacy", () => {
       ],
       "labels",
     );
-    const stored = recordScreen(graph, secret)!;
+    const stored = recordScreen(graph, secret, { persistLabels: true })!;
     const byGid = new Map(stored.nodes.map((entry) => [entry.gid, entry]));
     expect(byGid.get("title")?.label).toBeUndefined();
     expect(byGid.get("wifi")?.label).toBe("Wi-Fi");
@@ -665,12 +662,41 @@ describe("privacy", () => {
       ],
       "after",
     );
-    const recorder = createGraphRecorder(countingClient(["com.example.app"]), { dir, deviceKey: "test-device" });
+    const recorder = createGraphRecorder(countingClient(["com.example.app"]), {
+      dir,
+      deviceKey: "test-device",
+      persistLabels: true,
+    });
     await recorder.recordTransition(before, after, { action: "click", gid: "open" });
     const persisted = loadGraphByKeys("test-device", "com.example.app", { dir });
     expect(persisted.edges[0]?.guards).toEqual(["OK"]);
     expect(JSON.stringify(persisted)).not.toContain("alice@example.com");
     expect(JSON.stringify(persisted)).not.toContain("password");
+  });
+
+  test("stores structure only unless persistLabels is enabled", async () => {
+    const dir = tempDir();
+    const screenTree = tree(
+      [
+        node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true }),
+        node({ key: "0.1", gid: "title", cls: "android.widget.TextView", text: "Settings" }),
+      ],
+      "structure",
+    );
+    const client = countingClient(["com.example.app"]);
+    const recorder = createGraphRecorder(client, { dir, deviceKey: "test-device" });
+    await recorder.recordScreen(screenTree);
+    const plain = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(plain.screens[0]?.labels).toEqual([]);
+    expect(plain.screens[0]?.nodes.every((entry) => entry.label === undefined)).toBe(true);
+    expect(JSON.stringify(plain)).not.toContain("Open");
+    expect(JSON.stringify(plain)).not.toContain("Settings");
+
+    const graph = emptyGraph();
+    recordScreen(graph, screenTree, { persistLabels: true });
+    expect(graph.screens[0]?.labels).toEqual(["Open"]);
+    expect(graph.screens[0]?.nodes.find((entry) => entry.gid === "open")?.label).toBe("Open");
+    expect(findInGraph(graph, "open").some((hit) => hit.matched === "label")).toBe(true);
   });
 
   test("omits sensitive dialog guard labels", async () => {
@@ -763,16 +789,18 @@ describe("storage hardening", () => {
   });
 });
 
-  test("rejects a world-writable graph directory", () => {
-    const dir = tempDir();
-    saveGraph(emptyGraph(), { dir });
-    chmodSync(dir, 0o777);
-    try {
-      expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(0);
-      expect(listGraphs(dir)).toHaveLength(0);
-      expect(() => saveGraph(emptyGraph(), { dir })).toThrow();
-    } finally {
-      chmodSync(dir, 0o700);
+  test("rejects group/world-accessible graph directories", () => {
+    for (const mode of [0o770, 0o777]) {
+      const dir = tempDir();
+      saveGraph(emptyGraph(), { dir });
+      chmodSync(dir, mode);
+      try {
+        expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(0);
+        expect(listGraphs(dir)).toHaveLength(0);
+        expect(() => saveGraph(emptyGraph(), { dir })).toThrow();
+      } finally {
+        chmodSync(dir, 0o700);
+      }
     }
   });
 
@@ -925,6 +953,40 @@ describe("crawler safety", () => {
     expect(client.stats.backs).toBe(1);
     expect(client.current()).toBe("variant");
     expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(2);
+  });
+
+  test("requires the exact fingerprint when backing out", async () => {
+    const dir = tempDir();
+    const home = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
+      "home",
+    );
+    const child = tree(
+      [node({ key: "0.0", gid: "detail", cls: "android.widget.TextView", id: "detail", text: "Detail" })],
+      "child",
+    );
+    const variant = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open again", clickable: true })],
+      "variant",
+    );
+    const client = machineClient({
+      pkg: "com.example.app",
+      states: { home, child, variant },
+      initial: "home",
+      click: (state, key) => (state === "home" && key === "0.0" ? "child" : undefined),
+      back: (state) => (state === "child" ? "variant" : state === "variant" ? "home" : undefined),
+    });
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxScreens: 5,
+      maxActions: 10,
+      timeoutMs: 5000,
+      persistLabels: true,
+    });
+    expect(result.saved).toBe(true);
+    expect(client.stats.backs).toBe(2);
+    expect(client.current()).toBe("home");
   });
 
   test("reports saved:false when the graph directory cannot be written", async () => {

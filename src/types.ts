@@ -601,6 +601,8 @@ export interface GraphBuildOptions {
   dryRun?: boolean;
   /** Flip switches/checkboxes during crawl; default records but does not flip. */
   allowToggles?: boolean;
+  /** Persist vetted static UI labels; default stores structure only. */
+  persistLabels?: boolean;
 }
 
 /** Why a crawl candidate was not followed or a transition was rejected. */

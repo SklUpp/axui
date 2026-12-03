@@ -742,6 +742,8 @@ export interface LaunchOptions {
   onWait?: (tree: TreeInfo) => Promise<boolean | void>;
   /** http(s) URI passed to the bridge launch op; `target` still resolves a package when set. */
   uri?: string;
+  /** Cancels the launch call and stops the readiness wait. */
+  signal?: AbortSignal;
 }
 
 export interface LaunchResult {
@@ -839,7 +841,11 @@ export function hasAppContent(root: UiNode): boolean {
   return false;
 }
 
-async function pollLaunchTree(client: BridgeClient, readyBy: number): Promise<TreeInfo | null> {
+async function pollLaunchTree(
+  client: BridgeClient,
+  readyBy: number,
+  signal?: AbortSignal,
+): Promise<TreeInfo | null> {
   const remaining = Math.max(1, readyBy - Date.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -847,7 +853,7 @@ async function pollLaunchTree(client: BridgeClient, readyBy: number): Promise<Tr
     // and retries busy responses. The race also covers a stalled response body,
     // where the request listener has already been removed.
     const res = await Promise.race([
-      client.call("tree", {}, remaining, { signal: AbortSignal.timeout(remaining) }),
+      client.call("tree", {}, remaining, { signal: signal ?? AbortSignal.timeout(remaining) }),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), remaining);
       }),
@@ -883,7 +889,8 @@ async function waitForAppReady(
   let settleHash = "";
   let settleTicks = 0;
   while (Date.now() < deadline) {
-    const tree = await pollLaunchTree(client, deadline);
+    if (opts.signal?.aborted) return targetTree;
+    const tree = await pollLaunchTree(client, deadline, opts.signal);
     if (tree === null) {
       await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
       continue;
@@ -963,7 +970,7 @@ export async function launchApp(
   if (uri !== undefined) args.uri = uri;
   if (pkg !== undefined) args.pkg = pkg;
   // The bridge enforces timeoutMs device-side; the HTTP deadline must outlast it.
-  const res = await client.call("launch", args, Math.max(15000, timeoutMs + 2000));
+  const res = await client.call("launch", args, Math.max(15000, timeoutMs + 2000), { signal: opts.signal });
   checkResult(res);
   const value = res.value && typeof res.value === "object" ? (res.value as Record<string, unknown>) : {};
   const ms = typeof value.ms === "number" ? value.ms : res.ms;

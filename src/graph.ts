@@ -18,8 +18,8 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { homedir } from "node:os";
-import { dirname, join, resolve as resolvePath } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve as resolvePath, sep } from "node:path";
 import type { BridgeClient } from "./client.ts";
 import {
   checkResult,
@@ -94,28 +94,52 @@ function emptyGraph(device: string, pkg: string, appVersion?: string): GraphFile
   return graph;
 }
 
+/** Stop checking at the private home/tmp root, else at the direct parent. */
+function trustedBoundary(dir: string): string {
+  const target = resolvePath(dir);
+  for (const root of [process.env.HOME, homedir(), tmpdir()]) {
+    if (root === undefined || root === "") continue;
+    const resolved = resolvePath(root);
+    if (target === resolved || target.startsWith(resolved + sep)) return resolved;
+  }
+  return dirname(target);
+}
+
+/** One directory component: no symlink, owned or trusted sticky root, no group/world bits. */
+function assertSafeComponent(entry: ReturnType<typeof lstatSync>, label: string): void {
+  if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${label}`);
+  const uid = process.getuid?.();
+  const mode = entry.mode & 0o7777;
+  // Trust only OS-owned sticky roots such as /tmp even when running as root.
+  if (entry.uid === 0 && (mode & 0o1000) !== 0) return;
+  if (uid !== undefined && entry.uid !== uid) throw new Error(`graph directory not owned by user: ${label}`);
+  if ((mode & 0o077) !== 0) throw new Error(`graph directory is group/world-accessible: ${label}`);
+}
+
+/** Verifies the directory chain up to the trusted boundary. */
+function assertSafeDirChain(dir: string): void {
+  const boundary = trustedBoundary(dir);
+  let cursor = resolvePath(dir);
+  for (;;) {
+    assertSafeComponent(lstatSync(cursor), cursor);
+    if (cursor === boundary) return;
+    const parent = dirname(cursor);
+    if (parent === cursor) return;
+    cursor = parent;
+  }
+}
+
 function dirIsSafe(dir: string): boolean {
   try {
-    const entry = lstatSync(dir);
-    if (entry.isSymbolicLink() || !entry.isDirectory()) return false;
-    const uid = process.getuid?.();
-    if (uid !== undefined && entry.uid !== uid) return false;
-    return (entry.mode & 0o002) === 0;
+    assertSafeDirChain(dir);
+    return true;
   } catch {
     return false;
   }
 }
 
-function assertOwnedDir(dir: string): void {
-  const entry = lstatSync(dir);
-  const uid = process.getuid?.();
-  if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${dir}`);
-  if (uid !== undefined && entry.uid !== uid) throw new Error(`graph directory not owned by user: ${dir}`);
-  if ((entry.mode & 0o002) !== 0) throw new Error(`graph directory is world-writable: ${dir}`);
-}
-
-/** Creates missing components 0700 and verifies every newly created ancestor. */
-function ensureDir(dir: string): void {
+/** Creates missing components 0700 and verifies the chain through the boundary. */
+function ensureSafeGraphDir(dir: string): void {
   const missing: string[] = [];
   let cursor = dir;
   for (;;) {
@@ -133,9 +157,9 @@ function ensureDir(dir: string): void {
   }
   for (const created of missing.reverse()) {
     mkdirSync(created, { mode: 0o700 });
-    assertOwnedDir(created);
+    assertSafeComponent(lstatSync(created), created);
   }
-  assertOwnedDir(dir);
+  assertSafeDirChain(dir);
   chmodSync(dir, 0o700);
 }
 
@@ -434,7 +458,7 @@ export function saveGraph(graph: GraphFile, opts: GraphSaveOptions = {}): string
   graph.updatedAt = Date.now();
   capGraph(graph);
   const dir = opts.dir ?? graphDir();
-  ensureDir(dir);
+  ensureSafeGraphDir(dir);
   const path = graphFilePath(graph.device, graph.pkg, dir);
   try {
     const existing = lstatSync(path);
@@ -622,13 +646,18 @@ interface ScreenIdentity {
   labels: string[];
 }
 
-/** Fingerprint = ordered (depth,role,id) skeleton + sorted static labels. */
-function screenIdentity(tree: TreeInfo): ScreenIdentity {
+/** Structural (or label-aware when enabled) screen fingerprint. */
+export function screenFingerprint(tree: TreeInfo, persistLabels = false): string {
+  return screenIdentity(tree, persistLabels).fingerprint;
+}
+
+/** Fingerprint = ordered (depth,role,id) skeleton + sorted optional static labels. */
+function screenIdentity(tree: TreeInfo, persistLabels = false): ScreenIdentity {
   const parts: string[] = [];
   const labels = new Set<string>();
   const walk = (node: UiNode, insideScrollable: boolean): void => {
     parts.push(`${node.depth}:${roleOf(node)}:${node.id}`);
-    const label = staticLabel(node, insideScrollable);
+    const label = persistLabels ? staticLabel(node, insideScrollable) : undefined;
     if (label !== undefined) labels.add(label);
     const childInside = insideScrollable || node.scrollable;
     for (const child of node.children) walk(child, childInside);
@@ -643,7 +672,7 @@ function screenIdentity(tree: TreeInfo): ScreenIdentity {
   };
 }
 
-function nodeSummary(node: UiNode, insideScrollable: boolean): GraphNodeSummary {
+function nodeSummary(node: UiNode, insideScrollable: boolean, persistLabels: boolean): GraphNodeSummary {
   const summary: GraphNodeSummary = {
     gid: node.gid,
     role: roleOf(node),
@@ -655,15 +684,17 @@ function nodeSummary(node: UiNode, insideScrollable: boolean): GraphNodeSummary 
     editable: node.editable,
     depth: node.depth,
   };
-  const label = staticLabel(node, insideScrollable);
-  if (label !== undefined) summary.label = label;
+  if (persistLabels) {
+    const label = staticLabel(node, insideScrollable);
+    if (label !== undefined) summary.label = label;
+  }
   return summary;
 }
 
-function summarizeTree(tree: TreeInfo): GraphNodeSummary[] {
+function summarizeTree(tree: TreeInfo, persistLabels = false): GraphNodeSummary[] {
   const nodes: GraphNodeSummary[] = [];
   const walk = (node: UiNode, insideScrollable: boolean): void => {
-    nodes.push(nodeSummary(node, insideScrollable));
+    nodes.push(nodeSummary(node, insideScrollable, persistLabels));
     const childInside = insideScrollable || node.scrollable;
     for (const child of node.children) walk(child, childInside);
   };
@@ -683,10 +714,20 @@ function sameGids(nodes: GraphNodeSummary[], fresh: GraphNodeSummary[]): boolean
  * Screens with a shifted label-only fingerprint are recorded as variants when
  * their gid set still matches, instead of creating a duplicate screen.
  */
-export function recordScreen(graph: GraphFile, tree: TreeInfo): GraphScreen | undefined {
+export interface RecordScreenOptions {
+  /** Persist vetted static control labels; default stores structure only. */
+  persistLabels?: boolean;
+}
+
+export function recordScreen(
+  graph: GraphFile,
+  tree: TreeInfo,
+  opts: RecordScreenOptions = {},
+): GraphScreen | undefined {
   if (tree.pkg === "" || tree.pkg !== graph.pkg || isBlockedPkg(tree.pkg)) return undefined;
-  const identity = screenIdentity(tree);
-  const nodes = summarizeTree(tree);
+  const persistLabels = opts.persistLabels === true;
+  const identity = screenIdentity(tree, persistLabels);
+  const nodes = summarizeTree(tree, persistLabels);
   const now = Date.now();
   let screen = graph.screens.find((entry) => entry.id === identity.id);
   if (screen === undefined) {
@@ -714,7 +755,7 @@ export function recordScreen(graph: GraphFile, tree: TreeInfo): GraphScreen | un
   screen.seen += 1;
   screen.lastSeen = now;
   screen.nodes = nodes;
-  if (screen.id === identity.id) screen.labels = identity.labels;
+  if (!persistLabels || screen.id === identity.id) screen.labels = identity.labels;
   graph.updatedAt = now;
   return screen;
 }
@@ -826,6 +867,8 @@ export interface GraphRecorderOptions {
   onWarn?: (msg: string) => void;
   /** Absolute epoch deadline; device and version lookups are capped by it. */
   deadline?: number;
+  /** Persist vetted static UI labels; default stores structure only. */
+  persistLabels?: boolean;
 }
 
 export interface GraphRecorder {
@@ -845,6 +888,7 @@ function transitionIsMeaningful(step: GraphTransitionStep): boolean {
  */
 export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOptions = {}): GraphRecorder {
   const enabled = opts.enabled !== false;
+  const persistLabels = opts.persistLabels === true;
   const dir = opts.dir ?? graphDir();
   const warn = (err: unknown): void => {
     opts.onWarn?.(err instanceof Error ? err.message : String(err));
@@ -899,7 +943,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
       if (!enabled || isBlockedPkg(tree.pkg)) return undefined;
       try {
         const graph = await graphFor(tree.pkg);
-        const screen = recordScreen(graph, tree);
+        const screen = recordScreen(graph, tree, { persistLabels });
         if (screen !== undefined) persist(graph);
         return screen;
       } catch (err) {
@@ -914,8 +958,8 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
         if (beforeTree.pkg === "" || afterTree.pkg === "" || beforeTree.pkg !== afterTree.pkg) return;
         if (isBlockedPkg(beforeTree.pkg) || isBlockedPkg(afterTree.pkg)) return;
         const graph = await graphFor(afterTree.pkg);
-        const beforeScreen = recordScreen(graph, beforeTree);
-        const afterScreen = recordScreen(graph, afterTree);
+        const beforeScreen = recordScreen(graph, beforeTree, { persistLabels });
+        const afterScreen = recordScreen(graph, afterTree, { persistLabels });
         if (beforeScreen === undefined || afterScreen === undefined) return;
         const meaningful =
           beforeScreen.id !== afterScreen.id ||
@@ -924,7 +968,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
 
         const action = actionOf(step, beforeTree, afterTree);
         const delta = deltaOf(beforeTree, afterTree);
-        const guards = guardsOf(beforeTree, afterTree);
+        const guards = persistLabels ? guardsOf(beforeTree, afterTree) : [];
         const now = Date.now();
         const key = edgeKey({ from: beforeScreen.id, to: afterScreen.id, action });
         const existing = graph.edges.find((edge) => edgeKey(edge) === key);
@@ -934,6 +978,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
           existing.lastSeen = now;
           existing.delta = delta;
           if (guards.length > 0) existing.guards = guards;
+          else delete existing.guards;
           if (graph.appVersion !== undefined) existing.appVersion = graph.appVersion;
         } else {
           const edge: GraphEdge = {
@@ -1256,6 +1301,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
   const deadline = started + Math.max(0, timeoutMs);
   const remaining = (): number => deadline - Date.now();
   const onWarn = opts.onWarn ?? (() => {});
+  const persistLabels = opts.persistLabels === true;
   const result: GraphBuildResult = {
     pkg: "",
     dryRun: opts.dryRun === true,
@@ -1300,7 +1346,11 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       }
       if (opts.dryRun !== true) {
         const launchBudget = Math.max(1, Math.min(20_000, remaining()));
-        const launched = await withDeadline(launchApp(client, targetPkg, { timeoutMs: launchBudget }), launchBudget);
+        const launchSignal = AbortSignal.timeout(launchBudget);
+        const launched = await withDeadline(
+          launchApp(client, targetPkg, { timeoutMs: launchBudget, signal: launchSignal }),
+          launchBudget,
+        );
         if (launched === undefined) throw new Error("launch timed out");
         if (Date.now() >= deadline) {
           result.failures.push({ reason: "crawl budget exhausted after launch" });
@@ -1348,6 +1398,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       dir: opts.dir,
       onWarn,
       deadline,
+      persistLabels,
     });
     const visited = new Set<string>();
     const explored = new Map<string, Set<string>>();
@@ -1368,7 +1419,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       }
     };
 
-    const backTo = async (screenId: string): Promise<TreeInfo | undefined> => {
+    const backTo = async (screenId: string, expectedFingerprint: string): Promise<TreeInfo | undefined> => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         if (stopped) return undefined;
         if (actions >= maxActions || remaining() <= 0) return undefined;
@@ -1393,7 +1444,9 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           return undefined;
         }
         const screen = await recorder.recordScreen(current);
-        if (screen?.id === screenId) return current;
+        if (screen?.id === screenId && screenFingerprint(current, persistLabels) === expectedFingerprint) {
+          return current;
+        }
       }
       return undefined;
     };
@@ -1423,6 +1476,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
         "click",
         { key: live.key, expect: { ...expectOf(live), pkg: targetPkg } },
         callMs,
+        { signal: AbortSignal.timeout(callMs) },
       );
       checkResult(res);
     };
@@ -1436,6 +1490,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       }
       const screen = await recorder.recordScreen(current);
       const screenId = screen?.id ?? identity.id;
+      const originFingerprint = screenFingerprint(current, persistLabels);
       if (visited.has(screenId)) return;
       visited.add(screenId);
       result.screens = visited.size;
@@ -1467,7 +1522,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
               reason: "left the target app",
             });
             if (stopped) break;
-            const returned = await backTo(screenId);
+            const returned = await backTo(screenId, originFingerprint);
             if (returned === undefined) {
               stopped = true;
               break;
@@ -1478,7 +1533,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           if (afterIdentity.id !== screenId && !visited.has(afterIdentity.id) && visited.size >= maxScreens) {
             result.skipped += 1;
             if (stopped) break;
-            const returned = await backTo(screenId);
+            const returned = await backTo(screenId, originFingerprint);
             if (returned === undefined) {
               stopped = true;
               break;
@@ -1497,7 +1552,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           result.edges += 1;
           if (!visited.has(afterId)) await explore(after, depth + 1);
           if (stopped) break;
-          const returned = await backTo(screenId);
+          const returned = await backTo(screenId, originFingerprint);
           if (returned === undefined) {
             stopped = true;
             break;
@@ -1513,18 +1568,21 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           try {
             const now = await dump();
             if (now.pkg === "" || isBlockedPkg(now.pkg) || now.pkg !== targetPkg) {
-              const returned = await backTo(screenId);
+              const returned = await backTo(screenId, originFingerprint);
               if (returned === undefined) {
                 stopped = true;
                 break;
               }
               continue;
             }
-            const currentIdentity = screenIdentity(now);
+            const currentIdentity = screenIdentity(now, persistLabels);
             const currentScreen = await recorder.recordScreen(now);
             const currentScreenId = currentScreen?.id ?? currentIdentity.id;
-            if (currentScreenId !== screenId) {
-              const returned = await backTo(screenId);
+            if (
+              currentScreenId !== screenId ||
+              screenFingerprint(now, persistLabels) !== originFingerprint
+            ) {
+              const returned = await backTo(screenId, originFingerprint);
               if (returned === undefined) {
                 stopped = true;
                 break;
