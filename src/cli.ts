@@ -63,11 +63,13 @@ import {
   listScreens,
   loadGraphByKeys,
   pruneGraphs,
+  resolveAppVersion,
   resolveDeviceKey,
   shortestPath,
   showScreen,
 } from "./graph.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
+import { sanitizeDeviceText } from "./safety.ts";
 import { AxSelect, shorthandSelector, treeContainsText } from "./select.ts";
 import type {
   ActAction,
@@ -82,6 +84,7 @@ import type {
   Event,
   Flow,
   FlowStep,
+  GraphFile,
   KeyName,
   LockState,
   ScrollDirection,
@@ -252,20 +255,38 @@ async function cmdInit(rest: string[]): Promise<number> {
   return 0;
 }
 
-/** Parses `--older-than` as days (bare number) or explicit milliseconds. */
+const MAX_GRAPH_AGE_MS = 3650 * 86_400_000;
+
+/** `--older-than` is milliseconds bare, or suffixed Nd/Nh/Nm/Nms. */
 function graphAgeMs(raw: string): number {
-  const match = /^(\d+(?:\.\d+)?)(ms|d)?$/i.exec(raw.trim());
-  if (!match) throw new UsageError("--older-than expects a number of days or Nms");
-  const value = Number(match[1]);
-  if (!Number.isFinite(value)) throw new UsageError("--older-than must be a number");
-  return Math.round(match[2]?.toLowerCase() === "ms" ? value : value * 86_400_000);
+  const match = /^(\d+(?:\.\d+)?)(ms|d|h|m)?$/i.exec(raw.trim());
+  if (!match) throw new UsageError("--older-than expects milliseconds or Nd/Nh/Nm/Nms");
+  const factor = { ms: 1, d: 86_400_000, h: 3_600_000, m: 60_000 }[
+    (match[2]?.toLowerCase() ?? "ms") as "ms" | "d" | "h" | "m"
+  ];
+  const ms = Number(match[1]) * factor;
+  if (!Number.isFinite(ms) || ms > MAX_GRAPH_AGE_MS || !Number.isSafeInteger(Math.round(ms))) {
+    throw new UsageError("--older-than is too large (max 3650d)");
+  }
+  return Math.round(ms);
 }
 
-/** Non-empty flag value; an explicitly empty string is a usage error. */
+/** Non-empty flag value; blank values are usage errors. */
 function graphFlag(parsed: ParsedArgv, name: string): string | undefined {
   const value = flagValue(parsed.flags, name);
-  if (value === "") throw new UsageError(`--${name} needs a value`);
+  if (value !== undefined && value.trim() === "") throw new UsageError(`--${name} needs a value`);
   return value;
+}
+
+/** Reads a graph with a best-effort app version so upgrades invalidate the cache. */
+async function loadGraphForRead(device: string, pkg: string): Promise<GraphFile> {
+  let appVersion: string | undefined;
+  try {
+    appVersion = await resolveAppVersion(clientFromEnv(), pkg, { timeoutMs: 600 });
+  } catch {
+    appVersion = undefined;
+  }
+  return loadGraphByKeys(device, pkg, appVersion === undefined ? {} : { appVersion });
 }
 
 /**
@@ -291,12 +312,7 @@ async function resolveGraphKeys(parsed: ParsedArgv): Promise<{ device: string; p
     if (only !== undefined && forDevice.length === 1) return { device: deviceFlag, pkg: only.pkg };
   }
   const client = clientFromEnv();
-  let pkg: string;
-  try {
-    pkg = (await currentApp(client)).pkg;
-  } catch {
-    throw new OpError("not_found", "cannot read the foreground app; pass --app <pkg>");
-  }
+  const pkg = (await currentApp(client)).pkg;
   const device = deviceFlag ?? (await resolveDeviceKey(client));
   return { device, pkg };
 }
@@ -323,13 +339,15 @@ async function cmdGraph(rest: string[]): Promise<number> {
     accept(READ_FLAGS);
     noExtra(0);
     const { device, pkg } = await resolveGraphKeys(parsed);
-    const graph = loadGraphByKeys(device, pkg);
+    const graph = await loadGraphForRead(device, pkg);
     const screens = listScreens(graph);
     if (json) out(JSON.stringify({ ok: true, device, pkg, screens }) + "\n");
-    else if (screens.length === 0) log(`no screens for ${pkg} on ${device}`);
-    else {
+    else if (screens.length === 0) {
+      log(`no screens for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
+    } else {
       for (const screen of screens) {
-        log(`${screen.id}  ${screen.activity || "-"}  nodes=${screen.nodes.length}  labels=${screen.labels.length}  seen=${screen.seen}`);
+        const activity = screen.activity === "" ? "-" : sanitizeDeviceText(screen.activity);
+        log(`${sanitizeDeviceText(screen.id)}  ${activity}  nodes=${screen.nodes.length}  labels=${screen.labels.length}  seen=${screen.seen}`);
       }
     }
     return 0;
@@ -341,13 +359,17 @@ async function cmdGraph(rest: string[]): Promise<number> {
     const screenId = parsed.positionals[1];
     if (screenId === undefined) throw new UsageError("graph show needs a screen id");
     const { device, pkg } = await resolveGraphKeys(parsed);
-    const screen = showScreen(loadGraphByKeys(device, pkg), screenId);
-    if (screen === undefined) throw new OpError("not_found", `no screen ${screenId} for ${pkg} on ${device}`);
+    const screen = showScreen(await loadGraphForRead(device, pkg), screenId);
+    if (screen === undefined) {
+      throw new OpError("not_found", `no screen ${sanitizeDeviceText(screenId)} for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
+    }
     if (json) out(JSON.stringify({ ok: true, device, pkg, screen }) + "\n");
     else {
-      log(`${screen.id}  ${screen.activity || "-"}  fingerprint=${screen.fingerprint}`);
+      const activity = screen.activity === "" ? "-" : sanitizeDeviceText(screen.activity);
+      log(`${sanitizeDeviceText(screen.id)}  ${activity}  fingerprint=${screen.fingerprint}`);
       for (const node of screen.nodes) {
-        log(`${"  ".repeat(node.depth)}${node.role} ${node.gid}${node.label === undefined ? "" : ` ${node.label}`}`);
+        const label = node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`;
+        log(`${"  ".repeat(node.depth)}${node.role} ${sanitizeDeviceText(node.gid)}${label}`);
       }
     }
     return 0;
@@ -359,13 +381,16 @@ async function cmdGraph(rest: string[]): Promise<number> {
     const query = parsed.positionals[1];
     if (query === undefined || query.trim() === "") throw new UsageError("graph find needs a query");
     const { device, pkg } = await resolveGraphKeys(parsed);
-    const hits = findInGraph(loadGraphByKeys(device, pkg), query);
+    const hits = findInGraph(await loadGraphForRead(device, pkg), query);
     if (json) out(JSON.stringify({ ok: true, device, pkg, hits }) + "\n");
-    else if (hits.length === 0) log(`no matches for ${JSON.stringify(query)} in ${pkg}`);
+    else if (hits.length === 0) log(`no matches for ${JSON.stringify(query)} in ${sanitizeDeviceText(pkg)}`);
     else {
       for (const hit of hits) {
         const node = hit.node;
-        log(`${hit.screenId}  ${hit.matched}  ${node === undefined ? "(screen)" : `${node.role} ${node.gid}${node.label === undefined ? "" : ` ${node.label}`}`}`);
+        const match = node === undefined
+          ? "(screen)"
+          : `${node.role} ${sanitizeDeviceText(node.gid)}${node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`}`;
+        log(`${sanitizeDeviceText(hit.screenId)}  ${hit.matched}  ${match}`);
       }
     }
     return 0;
@@ -379,18 +404,27 @@ async function cmdGraph(rest: string[]): Promise<number> {
     const from = graphFlag(parsed, "from");
     if (from === undefined) throw new UsageError("graph path needs --from <screen-id>");
     const { device, pkg } = await resolveGraphKeys(parsed);
-    const graph = loadGraphByKeys(device, pkg);
+    const graph = await loadGraphForRead(device, pkg);
     if (showScreen(graph, from) === undefined) {
-      throw new OpError("not_found", `no screen ${from} for ${pkg} on ${device}`);
+      throw new OpError("not_found", `no screen ${sanitizeDeviceText(from)} for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
     }
     const steps = shortestPath(graph, from, target);
-    if (steps === null) throw new OpError("not_found", `no verified path from ${from} to ${JSON.stringify(target)}`);
-    if (json) out(JSON.stringify({ ok: true, device, pkg, from, target, steps }) + "\n");
-    else if (steps.length === 0) log(`already at ${from}`);
+    const message = `no verified path from ${sanitizeDeviceText(from)} to ${JSON.stringify(target)}`;
+    if (steps === null) {
+      if (json) {
+        out(JSON.stringify({ ok: false, code: "not_found", error: message, found: false }) + "\n");
+        return 1;
+      }
+      throw new OpError("not_found", message);
+    }
+    if (json) out(JSON.stringify({ ok: true, found: true, device, pkg, from, target, steps }) + "\n");
+    else if (steps.length === 0) log(`already at ${sanitizeDeviceText(from)}`);
     else {
       steps.forEach((step, index) => {
-        const guards = step.guards.length === 0 ? "" : `  guards=${step.guards.join(",")}`;
-        log(`${index + 1}. ${step.action.kind} ${step.from} -> ${step.to}${guards}`);
+        const guards = step.guards.length === 0
+          ? ""
+          : `  guards=${step.guards.map(sanitizeDeviceText).join(",")}`;
+        log(`${index + 1}. ${step.action.kind} ${sanitizeDeviceText(step.from)} -> ${sanitizeDeviceText(step.to)}${guards}`);
       });
     }
     return 0;
@@ -408,11 +442,18 @@ async function cmdGraph(rest: string[]): Promise<number> {
       ...(pkg === undefined ? {} : { pkg }),
       ...(older === undefined ? {} : { olderThanMs: graphAgeMs(older) }),
     });
-    if (json) out(JSON.stringify({ ok: true, ...result }) + "\n");
-    else {
+    const errors = result.errors ?? [];
+    if (json) {
+      out(JSON.stringify({
+        ...result,
+        ok: errors.length === 0,
+        ...(errors.length === 0 ? {} : { code: "internal", error: errors.join("; ") }),
+      }) + "\n");
+    } else {
       log(`pruned ${result.files} graph(s): ${result.removedScreens} screens, ${result.removedEdges} edges, ${result.removedFiles} file(s)`);
+      for (const error of errors) log(`  ${sanitizeDeviceText(error)}`);
     }
-    return 0;
+    return errors.length === 0 ? 0 : 1;
   }
 
   if (sub === "build") {
@@ -440,10 +481,14 @@ async function cmdGraph(rest: string[]): Promise<number> {
       allowToggles: hasFlag(parsed.flags, "allow-toggles"),
       persistLabels: hasFlag(parsed.flags, "persist-labels"),
     });
+    if (!result.saved) result.failures.push({ reason: "graph file was not written" });
     if (json) out(JSON.stringify({ ok: result.saved, ...result }) + "\n");
     else {
-      log(`built ${result.pkg || "(unknown)"}: ${result.screens} screens, ${result.edges} edges, ${result.skipped} skipped`);
-      for (const failure of result.failures) log(`  ${failure.reason}`);
+      log(`built ${sanitizeDeviceText(result.pkg) || "(unknown)"}: ${result.screens} screens, ${result.edges} edges, ${result.skipped} skipped`);
+      for (const failure of result.failures) {
+        const target = failure.label === undefined ? "" : ` ${sanitizeDeviceText(failure.label)}`;
+        log(`  ${sanitizeDeviceText(failure.reason)}${target}`);
+      }
       if (!result.saved) log("graph: not saved");
     }
     return result.saved ? 0 : 1;

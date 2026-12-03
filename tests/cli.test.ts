@@ -1840,9 +1840,16 @@ describe("ax graph", () => {
     expect(path.code).toBe(0);
     const pathDoc = obj(JSON.parse(path.stdout));
     expect(pathDoc.ok).toBe(true);
+    expect(pathDoc.found).toBe(true);
     const steps = list(pathDoc.steps);
     expect(steps).toHaveLength(1);
     expect(obj(steps[0]).to).toBe("screen02");
+
+    const already = await runCli(["graph", "path", "screen01", "--from", "screen01", ...common], env);
+    expect(already.code).toBe(0);
+    const alreadyDoc = obj(JSON.parse(already.stdout));
+    expect(alreadyDoc.found).toBe(true);
+    expect(list(alreadyDoc.steps)).toHaveLength(0);
   });
 
   test("show and path report not_found for an unknown screen", async () => {
@@ -1855,12 +1862,18 @@ describe("ax graph", () => {
     const path = await runCli(["graph", "path", "screen02", "--from", "missing", ...common], env);
     expect(path.code).toBe(1);
     expect(obj(JSON.parse(path.stdout)).code).toBe("not_found");
+
+    const missingTarget = await runCli(["graph", "path", "missing-query", "--from", "screen01", ...common], env);
+    expect(missingTarget.code).toBe(1);
+    const missingDoc = obj(JSON.parse(missingTarget.stdout));
+    expect(missingDoc.code).toBe("not_found");
+    expect(missingDoc.found).toBe(false);
   });
 
   test("prune drops stale screens and edges", async () => {
     const { env } = graphEnv(fixture(10 * 86_400_000));
     const result = await runCli(
-      ["graph", "prune", "--app", PKG, "--device", "dev-a", "--older-than", "1", "--json"],
+      ["graph", "prune", "--app", PKG, "--device", "dev-a", "--older-than", "1d", "--json"],
       env,
     );
     expect(result.code).toBe(0);
@@ -1868,6 +1881,48 @@ describe("ax graph", () => {
     expect(doc.ok).toBe(true);
     expect(doc.removedEdges).toBe(1);
     expect(doc.removedScreens).toBe(2);
+  });
+
+  test("prune treats a bare --older-than as milliseconds", async () => {
+    const { env } = graphEnv(fixture(10 * 86_400_000));
+    const result = await runCli(
+      ["graph", "prune", "--app", PKG, "--device", "dev-a", "--older-than", "1000", "--json"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.removedEdges).toBe(1);
+    expect(doc.removedScreens).toBe(2);
+  });
+
+  test("bridge errors are not masked as not_found", async () => {
+    const { env } = graphEnv(fixture());
+    const result = await runCli(["graph", "screens", "--json"], env);
+    expect(result.code).toBe(3);
+    expect(obj(JSON.parse(result.stdout)).code).toBe("unreachable");
+  });
+
+  test("reads invalidate a stale app version from the bridge", async () => {
+    const fake = await bridge();
+    const { env } = graphEnv({ ...fixture(), appVersion: "stale" });
+    const result = await runCli(
+      ["graph", "screens", "--app", PKG, "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(result.code).toBe(0);
+    expect(list(obj(JSON.parse(result.stdout)).screens)).toHaveLength(0);
+  });
+
+  test("human output strips device control characters", async () => {
+    const graph = fixture();
+    graph.screens[0]!.activity = "Main\u0007\nInjected";
+    graph.screens[0]!.nodes[0]!.label = "Go\u0007";
+    const { env } = graphEnv(graph);
+    const result = await runCli(["graph", "show", "screen01", "--app", PKG, "--device", "dev-a"], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("\u0007");
+    expect(result.stderr).not.toContain("\nInjected");
   });
 
   test("build crawls the bridge and saves a graph", async () => {

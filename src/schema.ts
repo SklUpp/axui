@@ -367,7 +367,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "app", type: "string", note: "package or label; queries filter to it, build launches it" },
         { name: "device", type: "string", note: "device key; default resolved from the bridge" },
         { name: "from", type: "string", note: "path: starting screen id" },
-        { name: "older-than", type: "number", note: "prune: drop screens and edges older than this many ms" },
+        { name: "older-than", type: "number", note: "prune: age in ms or Nd/Nh/Nm/Nms" },
         { name: "max-screens", type: "number", default: 20, note: "build: screen cap" },
         { name: "max-actions", type: "number", default: 60, note: "build: action cap" },
         { name: "timeout", type: "number", default: 60000, note: "build: wall-clock budget in ms" },
