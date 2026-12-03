@@ -497,6 +497,8 @@ export interface ClickOptions {
   requireUnique?: boolean;
   /** Reject when the resolved node's sid differs from this identity. */
   expectedSid?: string;
+  /** Reject when the resolved node is not this exact control (sid, else cls+bounds+gid). */
+  expectedIdentity?: { sid?: string; gid?: string; cls: string; bounds: Bounds };
   /** Reject when the resolved node's label is crawler-unsafe. */
   rejectUnsafe?: boolean;
 }
@@ -532,6 +534,28 @@ export async function clickMatch(
     }
     if (opts.expectedSid !== undefined && entry.node.sid !== opts.expectedSid) {
       throw new OpError("stale_identity", `selector resolved sid ${JSON.stringify(entry.node.sid)}, expected ${JSON.stringify(opts.expectedSid)}`);
+    }
+    const identity = opts.expectedIdentity;
+    if (identity !== undefined) {
+      const node = entry.node;
+      if (identity.sid !== undefined && identity.sid !== "") {
+        if (node.sid !== identity.sid) {
+          throw new OpError("stale_identity", `selector resolved sid ${JSON.stringify(node.sid)}, expected ${JSON.stringify(identity.sid)}`);
+        }
+      } else {
+        const sameBounds =
+          node.bounds[0] === identity.bounds[0] &&
+          node.bounds[1] === identity.bounds[1] &&
+          node.bounds[2] === identity.bounds[2] &&
+          node.bounds[3] === identity.bounds[3];
+        const sameGid = identity.gid === undefined || identity.gid === "" || node.gid === identity.gid;
+        if (node.cls !== identity.cls || !sameBounds || !sameGid) {
+          throw new OpError(
+            "stale_identity",
+            `selector resolved ${node.cls} bounds=[${node.bounds.join(",")}] gid=${JSON.stringify(node.gid)}, expected ${identity.cls} bounds=[${identity.bounds.join(",")}] gid=${JSON.stringify(identity.gid ?? "")}`,
+          );
+        }
+      }
     }
     if (opts.rejectUnsafe === true && isCrawlerUnsafeLabel(entry.node.text, entry.node.desc, entry.node.id)) {
       throw new OpError("unsafe_target", `refusing crawler-unsafe target ${JSON.stringify(entry.node.text || entry.node.desc || entry.node.id)}`);

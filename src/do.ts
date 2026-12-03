@@ -1062,7 +1062,12 @@ async function exploreTabs(
             expectedPkg: tree.pkg,
             requireUnique: true,
             rejectUnsafe: true,
-            ...(original.sid === "" ? {} : { expectedSid: original.sid }),
+            expectedIdentity: {
+              ...(original.sid === "" ? {} : { sid: original.sid }),
+              ...(original.gid === "" ? {} : { gid: original.gid }),
+              cls: original.cls,
+              bounds: original.bounds,
+            },
             timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
           });
           return;
@@ -1104,7 +1109,12 @@ async function exploreTabs(
           expectedPkg: tree.pkg,
           requireUnique: true,
           rejectUnsafe: true,
-          ...(candidate.node.sid === "" ? {} : { expectedSid: candidate.node.sid }),
+          expectedIdentity: {
+            ...(candidate.node.sid === "" ? {} : { sid: candidate.node.sid }),
+            ...(candidate.node.gid === "" ? {} : { gid: candidate.node.gid }),
+            cls: candidate.node.cls,
+            bounds: candidate.node.bounds,
+          },
           timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
         });
       } catch (err) {
