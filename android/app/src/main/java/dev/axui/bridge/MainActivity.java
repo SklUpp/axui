@@ -19,6 +19,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -563,35 +564,29 @@ public final class MainActivity extends Activity {
     private void updateStatus() {
         AxService service = AxService.get();
         boolean connected = service != null;
-        String status = getString(connected ? R.string.status_on : R.string.status_off);
-        if (!status.contentEquals(statusView.getText())) {
-            statusView.setText(status);
-        }
-        int statusColor = connected ? CONNECTED : DISCONNECTED;
-        if (statusView.getCurrentTextColor() != statusColor) {
-            statusView.setTextColor(statusColor);
-        }
+        setStatusText(statusView,
+                getString(connected ? R.string.status_on : R.string.status_off),
+                connected ? CONNECTED : DISCONNECTED);
         String token = tokens.get();
-        if (!token.contentEquals(tokenView.getText())) {
+        if (!TextUtils.equals(tokenView.getText(), token)) {
             tokenView.setText(token);
         }
         boolean overlays = Settings.canDrawOverlays(this);
-        String overlay = overlays ? "Overlay: granted" : "Overlay: not granted";
-        if (!overlay.contentEquals(overlayView.getText())) {
-            overlayView.setText(overlay);
-        }
-        int overlayColor = overlays ? CONNECTED : DISCONNECTED;
-        if (overlayView.getCurrentTextColor() != overlayColor) {
-            overlayView.setTextColor(overlayColor);
-        }
+        setStatusText(overlayView,
+                overlays ? "Overlay: granted" : "Overlay: not granted",
+                overlays ? CONNECTED : DISCONNECTED);
         boolean locked = connected && service.lockActive();
-        String lock = locked ? "Input: locked" : "Input: not locked";
-        if (!lock.contentEquals(lockView.getText())) {
-            lockView.setText(lock);
+        setStatusText(lockView,
+                locked ? "Input: locked" : "Input: not locked",
+                locked ? LOCKED : MUTED);
+    }
+
+    private static void setStatusText(TextView view, CharSequence text, int color) {
+        if (!TextUtils.equals(view.getText(), text)) {
+            view.setText(text);
         }
-        int lockColor = locked ? LOCKED : MUTED;
-        if (lockView.getCurrentTextColor() != lockColor) {
-            lockView.setTextColor(lockColor);
+        if (view.getCurrentTextColor() != color) {
+            view.setTextColor(color);
         }
     }
 
