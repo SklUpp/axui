@@ -315,19 +315,15 @@ describe("launch readiness", () => {
     expect(pollSignals.every((signal) => signal instanceof AbortSignal)).toBe(true);
   });
 
-  test("aborts a stalled readiness poll at the deadline instead of hanging", async () => {
+  test("does not hang when a stalled poll ignores its abort signal", async () => {
     let pollSignal: AbortSignal | undefined;
     const client = {
       async call(op: string, _args?: unknown, _timeoutMs?: number, opts?: { signal?: AbortSignal }) {
         if (op === "launch") return { ok: true, value: { pkg: target }, ms: 1 };
         if (op === "tree") {
           pollSignal = opts?.signal;
-          const signal = opts?.signal;
-          if (signal === undefined) throw new Error("missing signal");
-          await new Promise<void>((_resolve, reject) => {
-            if (signal.aborted) return reject(signal.reason);
-            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-          });
+          // A stalled body that never settles, even after the signal aborts.
+          await new Promise<void>(() => {});
         }
         return { ok: true, value: {}, ms: 1 };
       },
