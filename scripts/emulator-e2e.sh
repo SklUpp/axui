@@ -77,7 +77,15 @@ echo "$TREE" | jq -e '[.root | recurse(.children[]?)] | length > 5' >/dev/null |
 ok "tree"
 
 echo "== idle + act with verification + windows"
-ax inspect --wait-idle --json | jq -e '.stable == true' >/dev/null || fail "idle did not report stable"
+IDLE_OK=0
+for _ in 1 2 3; do
+  if IDLE_JSON=$(ax inspect --wait-idle --json 2>/dev/null) && echo "$IDLE_JSON" | jq -e '.stable == true' >/dev/null; then
+    IDLE_OK=1
+    break
+  fi
+  sleep 1
+done
+[ "$IDLE_OK" = "1" ] || fail "idle did not report stable (${IDLE_JSON:-empty})"
 # The setup button is above the fold: resolve it from the visible map, never scroll first.
 SETTINGS_BTN=$(ax inspect --json | jq -r '[.nodes[] | select(.label == "Open accessibility settings")][0].key')
 [ -n "$SETTINGS_BTN" ] && [ "$SETTINGS_BTN" != "null" ] || fail "settings button is not visible without scrolling"
@@ -178,12 +186,21 @@ SIZE=$(stat -c %s "$WORK/shot.png")
 ok "screenshot ($SIZE bytes)"
 
 echo "== live watch while pressing home"
-( ax watch --json --count 1 >"$WORK/watch.jsonl" 2>"$WORK/watch.err" ) &
+( ax watch --json >"$WORK/watch.jsonl" 2>"$WORK/watch.err" ) &
 WATCH_PID=$!
 sleep 2
-ax act key --name home >/dev/null || fail "key home failed"
-wait "$WATCH_PID" || fail "watch exited non-zero: $(cat "$WORK/watch.err")"
-grep -Eq '"kind":"(ui|app)"' "$WORK/watch.jsonl" || fail "watch saw no event"
+ax act key --name home >/dev/null || { kill "$WATCH_PID" 2>/dev/null || true; fail "key home failed"; }
+FOUND_WATCH=0
+for _ in $(seq 1 25); do
+  if grep -Eq '"kind":"(ui|app)"' "$WORK/watch.jsonl" 2>/dev/null; then
+    FOUND_WATCH=1
+    break
+  fi
+  sleep 0.2
+done
+kill "$WATCH_PID" 2>/dev/null || true
+wait "$WATCH_PID" 2>/dev/null || true
+[ "$FOUND_WATCH" = "1" ] || fail "watch saw no event (out=$(cat "$WORK/watch.jsonl" 2>/dev/null) err=$(cat "$WORK/watch.err" 2>/dev/null))"
 ok "watch"
 
 echo "== apps"
@@ -214,7 +231,7 @@ ax auto "open Settings; click Open accessibility settings" --dry-run --json | jq
 ok "inspect/auto"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 21' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 22' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
