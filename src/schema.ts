@@ -239,7 +239,8 @@ export const SCHEMA: SchemaDoc = {
         'ax auto "<goal>" [--dry-run] [--keep] [--lock|--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
         '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
         '          [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]\n' +
-        '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
+        '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--graph|--no-graph]\n' +
+        '          [--persist-labels] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
@@ -274,6 +275,18 @@ export const SCHEMA: SchemaDoc = {
           note: "disable the default one-shot drawer/overflow probe",
         },
         {
+          name: "graph",
+          type: "boolean",
+          default: true,
+          note: "record verified screens and transitions (default on)",
+        },
+        { name: "no-graph", type: "boolean", note: "disable structural graph recording" },
+        {
+          name: "persist-labels",
+          type: "boolean",
+          note: "persist vetted static UI labels; default stores structure only",
+        },
+        {
           name: "until",
           type: "string",
           note: "selector shorthand (e.g. '#done' or '*Saved') or JSON selector/constraint object; stop when it holds",
@@ -297,7 +310,7 @@ export const SCHEMA: SchemaDoc = {
       name: "flow",
       summary: "Run, record, or scaffold a JSON flow file.",
       usage:
-        "ax flow run <flow.json> [--app <pkg|label>] [--lock|--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--no-dismiss] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
+        "ax flow run <flow.json> [--app <pkg|label>] [--lock|--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--no-dismiss] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--graph|--no-graph] [--persist-labels] [--json]\n" +
         "ax flow record [-o flow.json] [--duration 15000] [--json]\n" +
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
@@ -318,10 +331,56 @@ export const SCHEMA: SchemaDoc = {
           type: "boolean",
           note: "run: default stops on a permission dialog; set to grant Allow (real OS permissions)",
         },
+        {
+          name: "graph",
+          type: "boolean",
+          default: true,
+          note: "run: record verified screens and transitions (default on)",
+        },
+        { name: "no-graph", type: "boolean", note: "run: disable structural graph recording" },
+        {
+          name: "persist-labels",
+          type: "boolean",
+          note: "run: persist vetted static UI labels; default stores structure only",
+        },
         { name: "o", type: "string" },
         { name: "output", type: "string" },
         { name: "duration", type: "number", default: 15000, note: "record: clamped to 500..120000 ms" },
         { name: "force", type: "boolean", note: "scaffold: overwrite an existing -o file" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
+      name: "graph",
+      summary: "Inspect, build, or prune the structural screen graph recorded by auto/flow.",
+      usage:
+        "ax graph screens [--device KEY] [--app PKG] [--json]\n" +
+        "ax graph show <screen-id> [--device KEY] [--app PKG] [--json]\n" +
+        "ax graph find <query> [--device KEY] [--app PKG] [--json]\n" +
+        "ax graph path <target> [--from SCREEN] [--device KEY] [--app PKG] [--json]\n" +
+        "ax graph prune [--device KEY] [--app PKG] [--older-than MS] [--json]\n" +
+        "ax graph build [<pkg|label>] [--max-screens 20] [--max-actions 60] [--timeout 60000]\n" +
+        "          [--allow-toggles] [--persist-labels] [--json]",
+      mutates: true,
+      flags: [
+        { name: "app", type: "string", note: "package or label; queries filter to it, build launches it" },
+        { name: "device", type: "string", note: "device key; default resolved from the bridge" },
+        { name: "from", type: "string", note: "path: starting screen id" },
+        { name: "older-than", type: "number", note: "prune: drop screens and edges older than this many ms" },
+        { name: "max-screens", type: "number", default: 20, note: "build: screen cap" },
+        { name: "max-actions", type: "number", default: 60, note: "build: action cap" },
+        { name: "timeout", type: "number", default: 60000, note: "build: wall-clock budget in ms" },
+        {
+          name: "allow-toggles",
+          type: "boolean",
+          note: "build: flip switches/checkboxes; default records without flipping",
+        },
+        {
+          name: "persist-labels",
+          type: "boolean",
+          note: "persist vetted static UI labels; default stores structure only",
+        },
         JSON_FLAG,
       ],
       output: "both",
