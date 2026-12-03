@@ -884,6 +884,56 @@ describe("flow allowPermissions", () => {
       'permission: granted com.android.permissioncontroller "Allow"',
     );
   });
+
+  test("launch grants a permission dialog before the next step", async () => {
+    const appTree = (): TreeInfo => ({
+      ...permissionDialogTree(),
+      pkg: "com.termux",
+      hash: "flow-app-ready",
+      root: {
+        ...dialogNode("0", "", false),
+        children: [dialogNode("0.0", "Ready", true)],
+      },
+    });
+    class LaunchGrantClient extends BridgeClient {
+      granted = false;
+
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "launch") return { ok: true, value: { pkg: "com.termux", ms: 1 }, ms: 1 };
+        if (op === "tree") return { ok: true, value: this.granted ? appTree() : permissionDialogTree(), ms: 1 };
+        if (op === "click") {
+          this.granted = true;
+          const key = String((args as Record<string, unknown> | undefined)?.key ?? "");
+          return {
+            ok: true,
+            value: { clicked: { key, text: "Allow", bounds: [0, 0, 10, 10], byCoord: false } },
+            ms: 1,
+          };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    const client = new LaunchGrantClient();
+    const file = writeFlow({
+      steps: [
+        { launch: { app: "com.termux" } },
+        { waitFor: { sel: [{ text: "Ready" }], timeoutMs: 1000 } },
+      ],
+    });
+    const { result, output } = await withStdout(() =>
+      runFlow(client, file, { json: true, allowPermissions: true }),
+    );
+    expect(result).toBe(0);
+    expect(client.granted).toBe(true);
+    const records = output.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+    expect(String((records[0]?.warnings as unknown[] | undefined)?.join(" "))).toContain(
+      'permission: granted com.android.permissioncontroller "Allow"',
+    );
+  });
 });
 
 test("whole-run timeout aborts with exit 4 and cleans up", async () => {

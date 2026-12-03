@@ -15,7 +15,7 @@ import {
   WaitTimeoutError,
   type Api,
 } from "./api.ts";
-import { HudSession, OpError, act } from "./ops.ts";
+import { HudSession, OpError, act, launchApp, type LaunchResult } from "./ops.ts";
 import { GuardRunner, isRecoverableAttemptError, scopedEntries, substitute, validateGuards } from "./guards.ts";
 import { exitCodeFor } from "./schema.ts";
 import { AxSelect } from "./select.ts";
@@ -26,7 +26,11 @@ import {
   RecoveryTimeoutError,
   candidateViews,
   captureFailureShot,
+  dismissDialog,
+  grantPermission,
+  isPermissionPackage,
   observedOf,
+  permissionTarget,
   safeTree,
   resolveCandidates,
   runWithRecovery,
@@ -41,6 +45,7 @@ import type {
   FlowVarField,
   KeyName,
   Selector,
+  TreeInfo,
 } from "./types.ts";
 
 export interface FlowOptions {
@@ -64,6 +69,10 @@ export interface FlowOptions {
   lock?: boolean;
   /** Opt-in: tap allow controls on recognized system permission dialogs. */
   allowPermissions?: boolean;
+  /** Dismiss allowlisted dialogs seen while a launch binds; defaults to true. */
+  allowDismiss?: boolean;
+  /** Dialog dismissals allowed per launch; defaults to 2. */
+  maxRecover?: number;
   /** Whole-run deadline in ms (1..600000); undefined means unbounded. */
   timeoutMs?: number;
 }
@@ -543,6 +552,7 @@ async function executeStep(
   jsonMode: boolean,
   vars: Record<string, string>,
   guards: GuardRunner | null,
+  launcher: (app: string, timeoutMs?: number) => Promise<LaunchResult>,
   within?: Selector,
   abort?: () => void,
 ): Promise<unknown> {
@@ -560,7 +570,7 @@ async function executeStep(
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         for (const nested of steps) {
-          await executeStep(client, api, nested, jsonMode, vars, guards, within, abort);
+          await executeStep(client, api, nested, jsonMode, vars, guards, launcher, within, abort);
         }
         return { attempts: attempt };
       } catch (err) {
@@ -574,9 +584,13 @@ async function executeStep(
   const resolved = substitute(step, vars) as FlowStep;
   if (resolved.launch) {
     abort?.();
-    await api.launch(resolved.launch.app, resolved.launch.timeoutMs);
+    const launched = await launcher(resolved.launch.app, resolved.launch.timeoutMs);
     abort?.();
-    return { pkg: resolved.launch.app };
+    const landed = launched.tree ?? (await dumpTree(client));
+    if (landed.pkg !== launched.pkg) {
+      throw new ApiError(`launch landed on ${landed.pkg}, expected ${launched.pkg}`, "not_found");
+    }
+    return { pkg: launched.pkg };
   }
   if (resolved.waitFor) {
     const timeoutMs = resolved.waitFor.timeoutMs ?? 10000;
@@ -854,6 +868,11 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     return 2;
   }
   const deadline = timeoutMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + timeoutMs;
+  const launchDismissCap = opts.maxRecover ?? 2;
+  if (!Number.isInteger(launchDismissCap) || launchDismissCap < 0) {
+    process.stderr.write("ax flow: maxRecover must be a non-negative integer\n");
+    return 2;
+  }
 
   const guardWarnings: string[] = [];
   const api = createApi(client, opts.log === undefined ? {} : { log: opts.log });
@@ -887,6 +906,43 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   };
   /** Guard failures surface once, alongside permission grants. */
   const takeWarnings = (): string[] => [...guardWarnings.splice(0), ...recordGrants()];
+  /** Dismissed dialogs allowed per launch; reset by each launch call. */
+  let launchDismissals = 0;
+  const launchOnWait =
+    opts.allowPermissions === true || opts.allowDismiss !== false
+      ? async (tree: TreeInfo): Promise<boolean> => {
+          const permission = permissionTarget(tree);
+          if (permission !== null) {
+            if (opts.allowPermissions !== true) return false;
+            try {
+              const grant = await grantPermission(client, tree, permission);
+              (budgetState.grants ??= []).push(grant);
+              return true;
+            } catch (err) {
+              if (!(err instanceof OpError)) throw err;
+              return false;
+            }
+          }
+          if (opts.allowDismiss === false || isPermissionPackage(tree.pkg) || launchDismissals >= launchDismissCap) {
+            return false;
+          }
+          try {
+            return await dismissDialog(client, tree, () => {
+              launchDismissals++;
+            });
+          } catch (err) {
+            if (!(err instanceof OpError)) throw err;
+            return false;
+          }
+        }
+      : undefined;
+  const launchWithWait = (app: string, stepTimeoutMs?: number): Promise<LaunchResult> => {
+    launchDismissals = 0;
+    return launchApp(client, app, {
+      ...(stepTimeoutMs === undefined ? {} : { timeoutMs: stepTimeoutMs }),
+      ...(launchOnWait === undefined ? {} : { onWait: launchOnWait }),
+    });
+  };
   const completed: FlowStep[] = [];
   let exitCode = 0;
   const hud = opts.hud === true
@@ -936,21 +992,21 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     const candidates = [flow.app, ...completed.map((entry) => entry.launch?.app)];
     const app = candidates.find((value): value is string => typeof value === "string" && value !== "");
     if (!app) throw new FlowError("relaunch needs a flow-level app or a launch step");
-    await api.launch(app, launchTimeout());
+    await launchWithWait(app, launchTimeout());
     checkDeadline();
     for (const entry of completed) {
       const key = actionKey(entry);
       if (key === "log" || key === "screenshot" || key === "sleep" || key === "toast" || key === "assert" || key === "assertApp") {
         continue;
       }
-      await executeStep(client, api, entry, opts.json === true, vars, guards, within, checkAborted);
+      await executeStep(client, api, entry, opts.json === true, vars, guards, launchWithWait, within, checkAborted);
     }
   };
 
   try {
     if (Date.now() >= deadline) return timeoutResult();
     if (opts.app !== undefined) {
-      await api.launch(opts.app, launchTimeout());
+      await launchWithWait(opts.app, launchTimeout());
     }
     if (hud !== null) {
       await hud.start(opts.app === undefined ? "flow" : `app: ${opts.app}`);
@@ -965,7 +1021,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       }
       const started = Date.now();
       const attempt = (): Promise<unknown> =>
-        executeStep(client, api, step, opts.json === true, vars, guards, within, checkAborted);
+        executeStep(client, api, step, opts.json === true, vars, guards, launchWithWait, within, checkAborted);
       try {
         let value: unknown;
         let attempts = 1;

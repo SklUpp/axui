@@ -1,5 +1,5 @@
 import { BridgeClient } from "./client.ts";
-import { OpError, expectOf, launchApp } from "./ops.ts";
+import { OpError, expectOf, launchApp, type LaunchOptions } from "./ops.ts";
 import type {
   Bounds,
   Clicked,
@@ -392,7 +392,7 @@ export function selectorBuilder(client: BridgeClient, input: SelectorInput): Sel
 
 export interface ApiGlobals {
   tree(): Promise<TreeInfo>;
-  launch(app: string, timeoutMs?: number): Promise<void>;
+  launch(app: string, opts?: number | LaunchOptions): Promise<void>;
   currentPackage(): Promise<string>;
   currentActivity(): Promise<string>;
   click(x: number, y: number): Promise<Clicked>;
@@ -461,9 +461,9 @@ export function createApi(client: BridgeClient, options: ApiOptions = {}): Api {
 
     tree: () => dumpTree(client),
 
-    async launch(app, timeoutMs) {
+    async launch(app, opts) {
       try {
-        await launchApp(client, app, { timeoutMs });
+        await launchApp(client, app, typeof opts === "number" ? { timeoutMs: opts } : opts ?? {});
       } catch (err) {
         // Script callers get the same ApiError surface as every other op.
         if (err instanceof OpError) throw new ApiError(err.message, err.code);
