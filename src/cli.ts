@@ -92,31 +92,31 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
                                            --depth/--interactive/--since require --full
   ax act <action> [target flags] [--json]  one verified action
   ax act --steps '<json|@file|->' [--json] ordered steps (wait pauses locally)
-  ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
+  ax auto "<goal>" [--dry-run] [--keep] [--lock|--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
             [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]
             [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
                                            --no-explore disables the default one-shot drawer/overflow probe;
                                            --until stops when it holds, --max-attempts retries the whole task
-  ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
+  ax flow run <flow.json> [--app <pkg|label>] [--lock|--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
-  ax script <file.js> [args...]
+  ax script <file.js> [args...] [--json]
   ax screenshot [-o file.png] [--scale 0<s<=1] [--crop x,y,w,h] [--json]
-  ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000] [--json]
+  ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 20000] [--json]
                                            start app/URI and wait until its window is active
   ax apps [--json]                         launchable packages
   ax apk index <pkg> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
                                            static APK index in the default cache; pulls base.apk when needed
   ax apk translate <pkg> <text> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
                                            locale strings sharing the resource id of <text>
-  ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
+  ax lock on|off [--message S] [--timeout N] [--json]  block/report/unlock user input
   ax disable [--json]                      stop the bridge and disable the accessibility service
   ax watch [--interval 400] [--count N] [--json]
   ax clipboard [get | set <text>] [--json]
   ax shell
-  ax schema                                machine-readable command catalog (JSON)
+  ax schema [--json]                       machine-readable command catalog (JSON)
   ax mcp                                   MCP stdio server (JSON-RPC, one object per line)
   ax help                                  this text
 
@@ -482,7 +482,7 @@ async function cmdOpen(rest: string[]): Promise<number> {
   if (uri === undefined && parsed.positionals.length !== 1) {
     throw new UsageError("launch needs exactly one package, label, or URI");
   }
-  const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 10000) ?? 10000, 58000);
+  const timeoutMs = Math.min(numberFlag(parsed.flags, "timeout", 20000) ?? 20000, 58000);
   if (timeoutMs < 0) throw new UsageError("--timeout must be non-negative");
   const target = uri ?? parsed.positionals[0];
   const result = await launchApp(clientFromEnv(), uri === undefined ? target : undefined, {

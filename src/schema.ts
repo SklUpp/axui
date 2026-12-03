@@ -236,7 +236,7 @@ export const SCHEMA: SchemaDoc = {
       name: "auto",
       summary: "Execute a deterministic goal (open/click/type/wait/swipe/scroll) with verification.",
       usage:
-        'ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
+        'ax auto "<goal>" [--dry-run] [--keep] [--lock|--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
         '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
         '          [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]\n' +
         '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
@@ -297,7 +297,7 @@ export const SCHEMA: SchemaDoc = {
       name: "flow",
       summary: "Run, record, or scaffold a JSON flow file.",
       usage:
-        "ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout 300000] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
+        "ax flow run <flow.json> [--app <pkg|label>] [--lock|--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
         "ax flow record [-o flow.json] [--duration 15000] [--json]\n" +
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
@@ -389,7 +389,7 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "lock",
       summary: "Block user touches with a full-screen overlay, or report/unlock it.",
-      usage: "ax lock on|off [--message S] [--timeout 60000] [--json]",
+      usage: "ax lock on|off [--message S] [--timeout N] [--json]",
       mutates: true,
       flags: [
         { name: "message", type: "string", note: "text under the overlay title" },
