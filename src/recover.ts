@@ -23,10 +23,11 @@ import {
   scroll,
   screenshot,
   swipe,
+  swipePoints,
   windows,
 } from "./ops.ts";
 import { OpError } from "./ops.ts";
-import { roleOf } from "./screen.ts";
+import { intersectClip, isBoundsVisible, roleOf } from "./screen.ts";
 import { AxSelect } from "./select.ts";
 import type { Bounds, Condition, Observed, Role, Selector, TreeInfo, UiNode } from "./types.ts";
 
@@ -1037,31 +1038,12 @@ export function isOffscreenNode(tree: TreeInfo, node: UiNode): boolean {
   const { width, height } = tree.screen;
   if (width <= 0 || height <= 0) return false;
   const screenClip: Bounds = [0, 0, width, height];
-  const contains = (current: UiNode): boolean => {
-    if (current === node || (node.key !== "" && current.key === node.key)) return true;
-    return current.children.some(contains);
-  };
   const walk = (current: UiNode, clip: Bounds): boolean | null => {
-    // Scrollable ancestors that do not intersect produce an empty viewport;
-    // nothing in that subtree can be visible regardless of raw bounds.
-    if (clip[2] <= clip[0] || clip[3] <= clip[1]) return contains(current) ? true : null;
-    const b = current.bounds;
-    const visible =
-      b[2] > b[0] &&
-      b[3] > b[1] &&
-      b[0] < clip[2] &&
-      b[2] > clip[0] &&
-      b[1] < clip[3] &&
-      b[3] > clip[1];
-    if (current === node || (node.key !== "" && current.key === node.key)) return !visible;
-    const childClip: Bounds = current.scrollable
-      ? [
-          Math.max(clip[0], b[0]),
-          Math.max(clip[1], b[1]),
-          Math.min(clip[2], b[2]),
-          Math.min(clip[3], b[3]),
-        ]
-      : clip;
+    if (current === node || (node.key !== "" && current.key === node.key)) {
+      return !isBoundsVisible(current.bounds, clip);
+    }
+    // An empty clip propagates: nothing in a disjoint scrollable's subtree can be visible.
+    const childClip: Bounds = current.scrollable ? intersectClip(clip, current.bounds) : clip;
     for (const child of current.children) {
       const found = walk(child, childClip);
       if (found !== null) return found;
@@ -1134,12 +1116,9 @@ export async function scrollOnce(
     return result.verified;
   } catch (err) {
     if (!(err instanceof OpError)) throw err;
-    const [l, t, r, b] = scrollable.bounds;
-    const cx = Math.round((l + r) / 2);
-    const cy = Math.round((t + b) / 2);
-    const delta = Math.max(1, Math.round((b - t) * 0.25));
+    const { x1, y1, x2, y2 } = swipePoints(scrollable.bounds, "up", 4, 1);
     try {
-      await swipe(client, cx, cy + delta, cx, cy - delta, 300);
+      await swipe(client, x1, y1, x2, y2, 300);
       return true;
     } catch {
       return false;

@@ -90,6 +90,30 @@ export function toBriefNode(node: UiNode, offscreen = false): BriefNode {
   };
 }
 
+/** Intersection of two rectangles; callers treat non-positive extents as empty. */
+export function intersectClip(clip: Bounds, bounds: Bounds): Bounds {
+  return [
+    Math.max(clip[0], bounds[0]),
+    Math.max(clip[1], bounds[1]),
+    Math.min(clip[2], bounds[2]),
+    Math.min(clip[3], bounds[3]),
+  ];
+}
+
+/** True when both rectangles have positive area and overlap with positive area. */
+export function isBoundsVisible(bounds: Bounds, clip: Bounds): boolean {
+  return (
+    bounds[2] > bounds[0] &&
+    bounds[3] > bounds[1] &&
+    clip[2] > clip[0] &&
+    clip[3] > clip[1] &&
+    bounds[0] < clip[2] &&
+    bounds[2] > clip[0] &&
+    bounds[1] < clip[3] &&
+    bounds[3] > clip[1]
+  );
+}
+
 export const DEFAULT_MAX_NODES = 80;
 
 function topLevelInteractiveGids(root: UiNode): string[] {
@@ -119,24 +143,9 @@ export function buildScreen(tree: TreeInfo, opts: ScreenOptions = {}): ScreenInf
   const walk = (node: UiNode, clip: Bounds): void => {
     if (all || node.clickable || node.longClickable || node.editable || node.scrollable) {
       // Positive-area rects only; touching a clip edge does not count as visible.
-      const b = node.bounds;
-      const visible =
-        b[2] > b[0] &&
-        b[3] > b[1] &&
-        b[0] < clip[2] &&
-        b[2] > clip[0] &&
-        b[1] < clip[3] &&
-        b[3] > clip[1];
-      picked.push({ node, offscreen: !visible });
+      picked.push({ node, offscreen: !isBoundsVisible(node.bounds, clip) });
     }
-    const childClip: Bounds = node.scrollable
-      ? [
-          Math.max(clip[0], node.bounds[0]),
-          Math.max(clip[1], node.bounds[1]),
-          Math.min(clip[2], node.bounds[2]),
-          Math.min(clip[3], node.bounds[3]),
-        ]
-      : clip;
+    const childClip: Bounds = node.scrollable ? intersectClip(clip, node.bounds) : clip;
     for (const child of node.children) walk(child, childClip);
   };
   walk(tree.root, screenClip);

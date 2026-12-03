@@ -188,4 +188,16 @@ describe("offscreen marking", () => {
     expect(capped.truncated).toBe(true);
     expect(toBriefNode(root.children[0]!).offscreen).toBe(false);
   });
+
+  test("marks a child spanning disjoint scrollable ancestors offscreen", () => {
+    const root = rootWith([
+      node({ key: "0.0", gid: "outer", cls: "android.widget.ListView", scrollable: true, bounds: [0, 0, 500, 500] }, [
+        node({ key: "0.0.0", gid: "inner", cls: "android.widget.ListView", scrollable: true, bounds: [600, 600, 900, 900] }, [
+          node({ key: "0.0.0.0", gid: "spanning", cls: "android.widget.Button", clickable: true, bounds: [0, 0, 1000, 1000] }),
+        ]),
+      ]),
+    ]);
+    const byKey = new Map(buildScreen(tree(root)).nodes.map((entry) => [entry.key, entry]));
+    expect(byKey.get("0.0.0.0")?.offscreen).toBe(true);
+  });
 });
