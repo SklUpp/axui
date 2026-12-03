@@ -3,6 +3,8 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { analyzeTree } from "../src/analyze.ts";
+import type { TreeInfo, UiNode } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -168,5 +170,68 @@ describe("ax inspect --query", () => {
     const doc = jsonDoc(result.stdout);
     expect(doc.matched).toBe(0);
     expect(list(doc.matches)).toHaveLength(0);
+  });
+});
+
+describe("analyzeTree aggregation", () => {
+  function node(key: string, extra: Partial<UiNode> = {}): UiNode {
+    return {
+      key,
+      idx: Number(key.split(".").at(-1) ?? 0),
+      depth: key.split(".").length - 1,
+      sid: "",
+      gid: "",
+      cls: "android.widget.TextView",
+      id: "",
+      text: "",
+      desc: "",
+      pkg: "com.example.app",
+      bounds: [0, 0, 10, 10],
+      clickable: false,
+      longClickable: false,
+      scrollable: false,
+      editable: false,
+      checkable: false,
+      checked: false,
+      selected: false,
+      enabled: true,
+      visible: true,
+      focused: false,
+      children: [],
+      ...extra,
+    };
+  }
+
+  test("summary:false skips aggregates but keeps node counts", () => {
+    const tree: TreeInfo = {
+      pkg: "com.example.app",
+      activity: ".Main",
+      screen: { width: 10, height: 10 },
+      rotation: 0,
+      density: 1,
+      ts: 1,
+      hash: "summary-tree",
+      root: node("0", {
+        cls: "android.widget.FrameLayout",
+        children: [
+          node("0.0", { text: "A", clickable: true }),
+          node("0.1", { text: "A", editable: true }),
+        ],
+      }),
+    };
+    const full = analyzeTree(tree);
+    expect(full.nodes).toBe(3);
+    expect(full.duplicates).toHaveLength(1);
+    expect(full.counts.byClass.length).toBeGreaterThan(0);
+
+    const slim = analyzeTree(tree, { summary: false });
+    expect(slim.nodes).toBe(3);
+    expect(slim.interactive).toBe(2);
+    expect(slim.editable).toBe(1);
+    expect(slim.counts.byClass).toEqual([]);
+    expect(slim.counts.byDepth).toEqual([]);
+    expect(slim.interactiveNodes).toEqual([]);
+    expect(slim.editableNodes).toEqual([]);
+    expect(slim.duplicates).toEqual([]);
   });
 });

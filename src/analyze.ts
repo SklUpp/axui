@@ -20,6 +20,8 @@ export interface AnalyzeOptions {
   all?: boolean;
   /** Compute role+anchor `relativeHints` (default true; callers that ignore them pass false). */
   hints?: boolean;
+  /** Compute summary aggregates (`counts`, `interactiveNodes`, `editableNodes`, `duplicates`); default true. */
+  summary?: boolean;
 }
 
 export interface SelectorCandidate {
@@ -106,7 +108,8 @@ export interface AnalyzeResult {
 
 interface WalkEntry {
   node: UiNode;
-  ancestors: UiNode[];
+  /** Ancestor chain, root first; materialized on first access and then reused. */
+  readonly ancestors: UiNode[];
   depth: number;
 }
 
@@ -116,10 +119,33 @@ function labelOf(node: UiNode): string {
   return node.text || node.desc;
 }
 
-function walk(root: UiNode, ancestors: UiNode[] = [], depth = 0): WalkEntry[] {
-  const out: WalkEntry[] = [{ node: root, ancestors, depth }];
-  for (const child of root.children) out.push(...walk(child, [...ancestors, root], depth + 1));
-  return out;
+function walk(root: UiNode): WalkEntry[] {
+  const entries: WalkEntry[] = [];
+  const parents: number[] = [];
+  const chains = new Map<number, UiNode[]>();
+  const stack: { node: UiNode; depth: number; parent: number }[] = [{ node: root, depth: 0, parent: -1 }];
+  while (stack.length > 0) {
+    const { node, depth, parent } = stack.pop()!;
+    const index = entries.length;
+    parents.push(parent);
+    entries.push({
+      node,
+      depth,
+      get ancestors(): UiNode[] {
+        const cached = chains.get(index);
+        if (cached) return cached;
+        const chain: UiNode[] = [];
+        for (let at = parent; at >= 0; at = parents[at]!) chain.push(entries[at]!.node);
+        chain.reverse();
+        chains.set(index, chain);
+        return chain;
+      },
+    });
+    for (let i = node.children.length - 1; i >= 0; i--) {
+      stack.push({ node: node.children[i]!, depth: depth + 1, parent: index });
+    }
+  }
+  return entries;
 }
 
 function nodeRef(node: UiNode): NodeRef {
@@ -373,6 +399,7 @@ function duplicateLabels(entries: WalkEntry[]): DuplicateLabel[] {
 /** Pure analysis over an already fetched tree. */
 export function analyzeTree(tree: TreeInfo, opts: AnalyzeOptions = {}): AnalyzeResult {
   const entries = walk(tree.root);
+  const full = opts.summary !== false;
   const query = opts.query;
   const needle = query === undefined ? "" : query.trim().toLowerCase();
   const selfMatched = new Set<string>();
@@ -392,21 +419,20 @@ export function analyzeTree(tree: TreeInfo, opts: AnalyzeOptions = {}): AnalyzeR
   let editable = 0;
   for (const entry of entries) {
     const node = entry.node;
+    const isInteractive = node.clickable || node.longClickable || node.scrollable || node.editable;
+    if (isInteractive) interactive++;
+    if (node.editable) editable++;
+    if (!full) continue;
     byClass.set(node.cls, (byClass.get(node.cls) ?? 0) + 1);
     byDepth.set(entry.depth, (byDepth.get(entry.depth) ?? 0) + 1);
-    const isInteractive = node.clickable || node.longClickable || node.scrollable || node.editable;
-    if (isInteractive) {
-      interactive++;
-      interactiveNodes.push(nodeRef(node));
-    }
-    if (node.editable) {
-      editable++;
-      editableNodes.push(nodeRef(node));
-    }
+    if (isInteractive) interactiveNodes.push(nodeRef(node));
+    if (node.editable) editableNodes.push(nodeRef(node));
   }
 
   const matches: MatchInfo[] = [];
   if (needle !== "") {
+    const byKey = new Map<string, WalkEntry>();
+    for (const entry of entries) byKey.set(entry.node.key, entry);
     for (const entry of entries) {
       let matchedBy: "self" | "ancestor" | null = null;
       if (selfMatched.has(entry.node.key)) matchedBy = "self";
@@ -415,10 +441,7 @@ export function analyzeTree(tree: TreeInfo, opts: AnalyzeOptions = {}): AnalyzeR
       const node = entry.node;
       const hint = actionHintFor(node);
       const target = targetForAction(entry, hint);
-      const targetEntry =
-        target.node.key === node.key
-          ? entry
-          : entries.find((candidateEntry) => candidateEntry.node.key === target.node.key) ?? entry;
+      const targetEntry = target.node.key === node.key ? entry : byKey.get(target.node.key) ?? entry;
       const recommendation = recommendForTarget(tree.root, target.node, entry.node);
       matches.push({
         key: node.key,
@@ -467,14 +490,18 @@ export function analyzeTree(tree: TreeInfo, opts: AnalyzeOptions = {}): AnalyzeR
     interactiveNodes,
     editableNodes,
     counts: {
-      byDepth: [...byDepth.entries()]
-        .map(([depth, count]) => ({ depth, count }))
-        .sort((a, b) => a.depth - b.depth),
-      byClass: [...byClass.entries()]
-        .map(([cls, count]) => ({ cls, count }))
-        .sort((a, b) => b.count - a.count || a.cls.localeCompare(b.cls)),
+      byDepth: full
+        ? [...byDepth.entries()]
+            .map(([depth, count]) => ({ depth, count }))
+            .sort((a, b) => a.depth - b.depth)
+        : [],
+      byClass: full
+        ? [...byClass.entries()]
+            .map(([cls, count]) => ({ cls, count }))
+            .sort((a, b) => b.count - a.count || a.cls.localeCompare(b.cls))
+        : [],
     },
-    duplicates: duplicateLabels(entries),
+    duplicates: full ? duplicateLabels(entries) : [],
   };
 }
 

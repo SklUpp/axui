@@ -12,6 +12,7 @@ import {
   analyzeTree,
   resolveTarget,
   type AnalyzeResult,
+  type MatchInfo,
   type PlanAction,
   type ResolvedTarget,
 } from "./analyze.ts";
@@ -76,13 +77,35 @@ export function resolveTargetCached(
   matchKey: string,
   action: ResolveOptions["action"],
   cache: Map<string, ResolvedTarget | null> | undefined,
+  match?: MatchInfo,
 ): ResolvedTarget | null {
   // "wait" has no PlanAction equivalent; resolveTarget handles it via its default branch.
   const planAction = action as PlanAction;
-  if (!cache) return resolveTarget(tree, matchKey, planAction);
   const id = `${action}:${matchKey}`;
-  if (!cache.has(id)) cache.set(id, resolveTarget(tree, matchKey, planAction));
-  return cache.get(id) ?? null;
+  if (cache?.has(id)) return cache.get(id) ?? null;
+  const resolved =
+    match !== undefined && match.actionHint === planAction
+      ? resolveTargetFromMatch(tree, match)
+      : resolveTarget(tree, matchKey, planAction);
+  cache?.set(id, resolved);
+  return resolved;
+}
+
+/** Rebuilds a target resolution from analysis the caller already paid for. */
+function resolveTargetFromMatch(tree: TreeInfo, match: MatchInfo): ResolvedTarget | null {
+  if (!match.recommended || !match.recommendedKind) return null;
+  const node = findByKey(tree.root, match.targetKey);
+  if (!node) return null;
+  const chosen = match.candidates.find((entry) => entry.kind === match.recommendedKind);
+  return {
+    key: node.key,
+    node,
+    selector: match.recommended,
+    kind: match.recommendedKind,
+    unique: chosen?.unique ?? false,
+    candidates: match.candidates,
+    warnings: match.warnings,
+  };
 }
 
 export interface ResolvedCandidate {
@@ -674,14 +697,21 @@ export function findByKey(root: UiNode, key: string): UiNode | null {
 export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): ResolveOutcome {
   const within = opts.within ?? null;
   const observed = observedOf(tree);
+  if (within !== null && AxSelect.first(tree.root, within) === null) {
+    return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
+  }
   const explicit = opts.sid !== undefined ? findSid(tree.root, opts.sid) : opts.node !== undefined ? findByKey(tree.root, opts.node) : null;
   if (explicit) {
+    if (within !== null && !insideScopeWalk(tree.root, explicit, within)) {
+      return { candidate: null, candidates: [], ambiguous: false, scopeMissing: false, observed };
+    }
     const candidate = explicitCandidate(tree, explicit, opts.action);
     return { candidate, candidates: [candidate], ambiguous: false, scopeMissing: false, observed };
   }
 
   if (opts.gid !== undefined) {
-    const matches = findGids(tree.root, opts.gid);
+    const found = findGids(tree.root, opts.gid);
+    const matches = within === null ? found : found.filter((node) => insideScopeWalk(tree.root, node, within));
     if (matches.length === 0) {
       return { candidate: null, candidates: [], ambiguous: false, scopeMissing: false, observed };
     }
@@ -689,7 +719,7 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
     built.sort(compareKeyOrder);
     const ambiguous = built.length > 1;
     return {
-      candidate: ambiguous && opts.first !== true ? null : built[0] ?? null,
+      candidate: ambiguous && opts.first !== true && opts.strict !== false ? null : built[0] ?? null,
       candidates: built,
       ambiguous,
       scopeMissing: false,
@@ -709,7 +739,7 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
   if (opts.query !== undefined && opts.query !== "") {
     const analysis = opts.analysis ?? analyzeTree(tree, { query: opts.query });
     for (const match of analysis.matches) {
-      const resolved = resolveTargetCached(tree, match.key, opts.action, opts.targets);
+      const resolved = resolveTargetCached(tree, match.key, opts.action, opts.targets, match);
       if (!resolved) continue;
       if (opts.action === "click" && !resolved.node.clickable) continue;
       if (opts.action === "long" && !resolved.node.clickable && !resolved.node.longClickable) continue;
@@ -734,9 +764,6 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
   const structuralOnly = opts.selector !== undefined && !labelSelector(opts.selector);
   if (structuralOnly) candidates.sort(compareKeyOrder);
   else candidates.sort(sortCandidates);
-  if (within !== null && AxSelect.first(tree.root, within) === null) {
-    return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
-  }
   const pool = within === null ? candidates : candidates.filter((candidate) => candidate.inScope);
   // Goal text ("click Wi-Fi") is exact by intent: if exactly one candidate
   // matches its label exactly, substring neighbours are not ambiguity.
@@ -861,7 +888,9 @@ export async function captureFailureShot(client: BridgeClient): Promise<string |
 export async function safeTree(client: BridgeClient): Promise<TreeInfo | null> {
   try {
     return await dumpTree(client);
-  } catch {
+  } catch (err) {
+    // Auth/API failures will fail every later call too; never mask them as "no tree".
+    if (err instanceof BridgeError && (err.code === "unauthorized" || err.code === "no_bridge")) throw err;
     return null;
   }
 }
@@ -1043,11 +1072,15 @@ export function scrollablesWithin(tree: TreeInfo, within?: Selector | null): UiN
   return out;
 }
 
-/** True when the node lies outside the screen and its scrollable ancestors' clips. */
-export function isOffscreenNode(tree: TreeInfo, node: UiNode): boolean {
+/**
+ * True when the node lies outside the screen, its scrollable ancestors' clips,
+ * or the viewport left above `ime` when input-method bounds are supplied.
+ */
+export function isOffscreenNode(tree: TreeInfo, node: UiNode, ime?: Bounds | null): boolean {
   const { width, height } = tree.screen;
   if (width <= 0 || height <= 0) return false;
-  const screenClip: Bounds = [0, 0, width, height];
+  const bottom = ime ? Math.max(0, Math.min(height, ime[1])) : height;
+  const screenClip: Bounds = [0, 0, width, bottom];
   const walk = (current: UiNode, clip: Bounds): boolean | null => {
     if (current === node || (node.key !== "" && current.key === node.key)) {
       return !isBoundsVisible(current.bounds, clip);
@@ -1129,7 +1162,8 @@ export async function scrollOnce(
     const { x1, y1, x2, y2 } = swipePoints(scrollable.bounds, "up", 4, 1);
     try {
       await swipe(client, x1, y1, x2, y2, 300);
-      return true;
+      // A raw swipe has no bridge verification; the rung cannot claim success.
+      return false;
     } catch {
       return false;
     }
@@ -1181,6 +1215,8 @@ export interface RecoveryHooks {
   budgets: Budgets;
   selector?: Selector;
   attempt: () => Promise<unknown>;
+  /** Fresh tree the caller already dumped; attempt 1 reuses it instead of dumping again. */
+  initialTree?: TreeInfo;
   relaunch?: () => Promise<void>;
   shotOnFail?: boolean;
 }
@@ -1220,7 +1256,8 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
     await budgets.checkAbort?.();
     attemptNo++;
     const started = Date.now();
-    const tree = (await safeTree(client)) ?? emptyTree();
+    const tree =
+      (attemptNo === 1 ? hooks.initialTree : undefined) ?? (await safeTree(client)) ?? emptyTree();
     let latestTree: TreeInfo | null = null;
     try {
       const value = await hooks.attempt();
@@ -1298,7 +1335,9 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
           err.code === "timeout" ||
           err.code === "locked" ||
           err.code === "aborted" ||
-          err.code === "scope_not_found")
+          err.code === "scope_not_found" ||
+          err.code === "loop_detected" ||
+          err.code === "landed_other_pkg")
       ) {
         throw err;
       }

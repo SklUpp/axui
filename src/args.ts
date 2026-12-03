@@ -32,6 +32,7 @@ function deriveValueFlags(): Record<string, true> {
     "text-regex": true,
     "id-contains": true,
     "desc-contains": true,
+    role: true,
     pkg: true,
     bounds: true,
     inside: true,
