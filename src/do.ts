@@ -11,6 +11,7 @@ import {
   checkResult,
   clickMatch,
   dumpTree,
+  idle,
   inputLock,
   launchApp,
   resolveAppPackage,
@@ -422,6 +423,14 @@ function assertScope(tree: TreeInfo, within: Selector | undefined): void {
   if (within === undefined) return;
   if (AxSelect.first(tree.root, within) !== null) return;
   throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(within)}`, "scope_not_found");
+}
+
+/** Vertical, larger scrollables first: horizontal strips are a last resort. */
+function preferredScrollables(tree: TreeInfo, within?: Selector): UiNode[] {
+  const vertical = (node: UiNode): number => (node.bounds[3] - node.bounds[1] > node.bounds[2] - node.bounds[0] ? 1 : 0);
+  return scrollablesWithin(tree, within).sort(
+    (a, b) => vertical(b) - vertical(a) || boundsArea(b.bounds) - boundsArea(a.bounds),
+  );
 }
 
 async function clickNode(client: BridgeClient, node: UiNode, long: boolean, deadline: number): Promise<void> {
@@ -988,7 +997,7 @@ async function locate(
             : `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s)`,
         );
       }
-      const containers = scrollablesWithin(tree, opts.within);
+      const containers = preferredScrollables(tree, opts.within);
       const scrollable = containers[Math.min(containerIndex, containers.length - 1)] ?? null;
       if (!scrollable) {
         return await fail(
@@ -1035,6 +1044,19 @@ async function locate(
           );
           continue;
         }
+      }
+      // A slow transition can land after polling gave up: settle once and
+      // re-check before flipping direction.
+      try {
+        await idle(client, { timeoutMs: 500, quietMs: 50 });
+      } catch {
+        // Older bridges lack idle; the direction flip is still safe.
+      }
+      const settled = await dumpTree(client);
+      tree = settled;
+      if (treeChanged(before, snapshot(settled))) {
+        warnings.push(`screen settled while searching for ${JSON.stringify(query)}`);
+        continue;
       }
       // Forward is exhausted on this container: try backward, then the next one.
       if (direction === "forward") {
@@ -1441,7 +1463,9 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       });
       flowSteps.push({ launch: { app: appPkg } });
       completedSegments.push({ action: "open", app: appPkg });
-      if (!verified) throw new DoAbort(1, `open ${JSON.stringify(options.app)} landed on ${tree.pkg}`);
+      if (!verified) {
+        throw new DoAbort(1, `open ${JSON.stringify(options.app)} landed on ${tree.pkg}`, "landed_other_pkg");
+      }
     }
 
     if (hud !== null) {
@@ -1480,7 +1504,9 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           const verified = tree.pkg === pkg;
           flowSteps.push({ launch: { app: pkg } });
           steps.push({ action: "open", target: pkg, ok: verified, ms: Date.now() - started, verified, warnings: stepWarnings });
-          if (!verified) throw new DoAbort(1, `open ${JSON.stringify(segment.app)} landed on ${tree.pkg}`);
+          if (!verified) {
+            throw new DoAbort(1, `open ${JSON.stringify(segment.app)} landed on ${tree.pkg}`, "landed_other_pkg");
+          }
           break;
         }
         case "sleep": {
@@ -1505,10 +1531,21 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           stepWarnings.push(...located.warnings);
           const primary = located.attempts[0];
           if (!primary) throw new DoAbort(1, `not found: ${JSON.stringify(query)}`);
+          // Fall back to other matches only in --first mode; otherwise keep
+          // alternatives that target the primary node itself.
+          const others = located.attempts
+            .slice(1)
+            .filter(
+              (attempt) =>
+                options.first === true ||
+                (attempt.target !== undefined &&
+                  primary.target !== undefined &&
+                  attempt.target.key === primary.target.key),
+            );
           const alternatives = alternativeSelectors(
             located.tree,
             primary,
-            located.attempts.slice(1),
+            others,
             segment.action === "long" ? "long" : "click",
           );
           const choices: { selector: Selector; target: UiNode | undefined }[] = [
@@ -1521,10 +1558,12 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           }
           let verified = false;
           const selector: Selector | undefined = primary.selector;
+          let carriedTree: TreeInfo | null = null;
           for (const [attemptIndex, choice] of choices.entries()) {
             if (Date.now() >= deadline) throw new DoAbort(4, `timeout during click ${JSON.stringify(query)}`, "timeout");
             countAction();
-            const beforeTree = await dumpTree(client);
+            const beforeTree = carriedTree ?? (await dumpTree(client));
+            carriedTree = null;
             const before = snapshot(beforeTree);
             const beforePresent = AxSelect.first(beforeTree.root, choice.selector) !== null;
             if (options.beforeAct !== undefined) {
@@ -1559,6 +1598,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
             if (verified) break;
             stepWarnings.push(`attempt ${attemptIndex + 1} did not change the screen`);
+            carriedTree = outcome.tree;
           }
           steps.push({
             action: segment.action,
@@ -1598,10 +1638,12 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           }
           let verified = false;
           const selector: Selector | undefined = choices[0]?.selector;
+          let carriedTree: TreeInfo | null = null;
           for (const [attemptIndex, choice] of choices.entries()) {
             if (Date.now() >= deadline) throw new DoAbort(4, `timeout during type ${JSON.stringify(text)}`, "timeout");
             countAction();
-            const beforeTree = await dumpTree(client);
+            const beforeTree = carriedTree ?? (await dumpTree(client));
+            carriedTree = null;
             const previousNode =
               choice.target !== undefined
                 ? findByKey(beforeTree.root, choice.target.key)
@@ -1645,6 +1687,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             flowSteps.push({ type: { sel: choice.selector, text, clear: true } });
             if (verified) break;
             stepWarnings.push(`attempt ${attemptIndex + 1} did not set the expected text`);
+            carriedTree = tree;
           }
           steps.push({
             action: "type",
@@ -1820,8 +1863,12 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     let attemptCompleted = completedSegments.length;
     let finalError: unknown = null;
     for (let attemptNo = 1; ; attemptNo++) {
+      // One dump serves the goal check and loop detection; a single attempt
+      // without `until` needs no tree at all.
+      const stateTree =
+        maxAttempts > 1 || until !== undefined ? await dumpTree(client) : null;
       // A satisfied goal ends the run before any action or retry.
-      if (await checkUntil()) return doneResult();
+      if (stateTree !== null && until !== undefined && untilMatches(stateTree, until)) return doneResult();
       if (attemptNo > 1) {
         truncate(attemptMark);
         completedSegments.length = attemptCompleted;
@@ -1829,12 +1876,13 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       }
       attemptMark = mark();
       attemptCompleted = completedSegments.length;
-      const stateTree = await dumpTree(client);
-      const stateKey = `${stateTree.pkg}\u0000${snapshot(stateTree).stableSignatures}`;
-      if (attemptNo > 1 && seenStates.has(stateKey)) {
-        throw new DoAbort(1, `repeated screen state on attempt ${attemptNo}; aborting`, "loop_detected");
+      if (stateTree !== null) {
+        const stateKey = `${stateTree.pkg}\u0000${snapshot(stateTree).stableSignatures}`;
+        if (attemptNo > 1 && seenStates.has(stateKey)) {
+          throw new DoAbort(1, `repeated screen state on attempt ${attemptNo}; aborting`, "loop_detected");
+        }
+        seenStates.add(stateKey);
       }
-      seenStates.add(stateKey);
 
       try {
         for (const [index, segment] of segments.entries()) {

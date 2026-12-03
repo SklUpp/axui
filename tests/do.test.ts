@@ -754,8 +754,8 @@ describe("runDo task mode and viewport behavior", () => {
     };
     const result = await runDo(stubClient(device), { goal: "click Save", within: [{ id: "panel" }], maxScroll: 0 });
     expect(result.ok).toBe(true);
-    // state tree, recovery pre-attempt tree, scope dump, action snapshot: locate adds none.
-    expect(dumpsAtClick).toBe(4);
+    // recovery pre-attempt tree, scope dump, action snapshot: locate adds none.
+    expect(dumpsAtClick).toBe(3);
     // Only the post-click verification dump follows.
     expect(device.treeDumps).toBe(dumpsAtClick + 1);
   }, 15000);
@@ -777,8 +777,8 @@ describe("runDo task mode and viewport behavior", () => {
     });
     expect(result.ok).toBe(true);
     expect(field.text).toBe("bob");
-    // state tree, recovery pre-attempt tree, scope dump, pre-type snapshot, post-type verify.
-    expect(device.treeDumps).toBe(5);
+    // recovery pre-attempt tree, scope dump, pre-type snapshot, post-type verify.
+    expect(device.treeDumps).toBe(4);
   }, 15000);
 
   test("swipe with within reuses the scope dump instead of dumping the tree again", async () => {
@@ -800,8 +800,8 @@ describe("runDo task mode and viewport behavior", () => {
     const result = await runDo(stubClient(device), { goal: "swipe up", within: [{ id: "panel" }], maxScroll: 0 });
     expect(result.ok).toBe(true);
     expect(device.swipes).toBe(1);
-    // state tree, recovery pre-attempt tree, scope dump; the gesture branch adds none.
-    expect(dumpsAtSwipe).toBe(3);
+    // recovery pre-attempt tree, scope dump; the gesture branch adds none.
+    expect(dumpsAtSwipe).toBe(2);
   }, 15000);
 
   test("scrolls an offscreen match into view before clicking", async () => {
@@ -1051,6 +1051,7 @@ describe("runDo task mode and viewport behavior", () => {
 
     expect(device.clicks).toHaveLength(0);
     expect(result.ok).toBe(false);
+    expect(result.code).toBe("landed_other_pkg");
     expect(result.errors?.join(" ")).toContain("landed on com.android.systemui");
   });
 
