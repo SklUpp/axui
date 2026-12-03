@@ -875,6 +875,7 @@ async function executeStep(
         key: found.key(),
         expect: expectOf(found.node),
         verify,
+        ...(verifyTimeout + 700 <= 55000 ? { settle: { quietMs: 120, timeoutMs: 700 } } : {}),
       });
       abort?.();
       if (!result.verified) throw new AssertionError("verification failed");

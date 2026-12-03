@@ -31,7 +31,7 @@ not on PATH, add `$(bun pm bin -g)` or use the absolute installed path.
 
 `initialize` returns `protocolVersion: "2025-06-18"`,
 `capabilities: {tools: {listChanged: false}}`, `serverInfo: {name: "axui",
-version: "0.1.9"}`, and `instructions`. `notifications/initialized` is silent and
+version: "0.2.0"}`, and `instructions`. `notifications/initialized` is silent and
 `ping` returns `{}`. `tools/list` returns all tools in one page (no cursor).
 
 ## Tools
@@ -42,12 +42,12 @@ The surface is intentionally eight tools: inspect, act, auto, screenshot, app, s
 | ------------ | -------------------------------------------------------------- | -------------------------------- | ------------- |
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
 | `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm`, `inspect`, `max` |
-| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions`, `visual`, `graph` (default `true`), `persistLabels` |
+| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions`, `visual`, `emitFlow`, `graph` (default `true`), `persistLabels` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs`, `inspect`, `max` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
 | `ax_flow`    | Run a flow from a file or inline steps                          | destructive, not idempotent      | `file` or `steps`, `vars`, `confirm`, `allowPermissions`, `timeoutMs`, `graph` (default `true`), `persistLabels` |
-| `ax_graph_path` | Read-only stored route to a screen id or text query         | read-only, idempotent, open-world | `app`, `toScreenId` \| `query`, `fromScreenId`, `device` |
+| `ax_graph_path` | Read-only stored route to a screen id or text query         | read-only, idempotent, open-world | `app`, `toScreenId` \| `query`, `fromScreenId`, `device`, `appVersion` |
 
 Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) and an `outputSchema`. Every `outputSchema` root is
@@ -209,6 +209,7 @@ Graph recording: `graph` defaults to `true` and records verified transitions int
 structural graph; set `graph:false` or `AX_GRAPH=0` to keep the old behavior. The graph
 stores structure only by default; `persistLabels:true` opts into vetted static control
 labels (never editable/secret fields). Recording is best effort and never fails the run.
+Flow emission & visual fallback: `emitFlow: true` returns the reproducible `flow` JSON on success or `dryRun` (strings are kept verbatim for replay and `"flow"` is listed in `untrusted.fields`). Leaving `visual` unset enables bounded automatic visual crop verification on checkable/custom controls; `visual: false` disables screenshot fallback completely.
 
 ### `ax_app`
 
@@ -228,7 +229,7 @@ and staleness it may make read-only bridge calls: `currentApp` when `app` is omi
 a label or the current app version. Accepts `toScreenId` or `query` (at least one; both
 may be combined), optional `app` (package or case-insensitive label; defaults to the
 foreground app), optional `device` (raw device key; defaults to the connected device key),
-and optional `fromScreenId`. All supplied string arguments must be non-empty strings;
+and optional `fromScreenId` and `appVersion`. All supplied string arguments must be non-empty strings;
 `app` is capped at 256 characters.
 
 Returns `{ok, pkg, device, fromScreenId, toScreenId?, query?, found, steps, untrusted}`.
@@ -243,7 +244,9 @@ edges, each `{from, to, action, guards, delta?}`. `found` is `true` whenever a p
 result exists, including `steps:[]` when already at the target; `found:false` with
 `steps:[]` means the start screen is unknown, no verified route exists, or the stored
 graph is empty/stale. The app version is fetched (best effort, 1 s) so a graph recorded
-for another version is invalidated instead of returned. `pkg`, `device`, and non-empty
+for another version is invalidated instead of returned. When `device` and `appVersion` are
+omitted, `ax_graph_path` reuses the client's warm in-memory graph cache (`mtimeMs`-checked)
+while still checking the live app version. `pkg`, `device`, and non-empty
 `steps` are device-derived and listed under `untrusted.fields`. Argument failures are
 `bad_request`; a failed app-label lookup returns a structured `{ok:false, code, error,
 suggestions, untrusted}` result. The tool is idempotent

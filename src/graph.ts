@@ -1047,6 +1047,7 @@ function clientDeviceKey(
 ): Promise<string> {
   if (cache.deviceKey !== undefined) return cache.deviceKey;
   const ms = deadline === undefined ? 500 : Math.max(1, Math.min(500, deadline - Date.now()));
+  if (typeof client.health !== "function") return Promise.resolve("default");
   const probe = client
     .health(ms)
     .then((health) => {

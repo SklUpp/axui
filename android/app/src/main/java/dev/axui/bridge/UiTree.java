@@ -425,11 +425,8 @@ final class UiTree {
         Rect bounds = new Rect();
         n.getBoundsInScreen(bounds);
 
-        String signature = gidSignature(cls, viewId);
-        if (sameSigSiblings > 1) {
-            signature = signature + "[" + ordinal + "]";
-        }
-        String gidPath = parentPath + lengthPrefix(signature);
+        String gidPath = gidPathFor(gidSignature(cls, viewId), parentPath, ordinal,
+                sameSigSiblings);
         String gid = sha1(gidPath, 12);
 
         JSONObject out = Json.obj();
@@ -659,6 +656,203 @@ final class UiTree {
         return null;
     }
 
+    /**
+     * True when any node in the tree carries this structural id. Walks the same
+     * gidPath/sha1 math as node() so the check needs no JSON dump. The visible
+     * pass finds on-screen nodes without spending budget on invisible subtrees;
+     * the full pass still sees invisible nodes when the visible tree is large.
+     */
+    static boolean containsGid(AccessibilityNodeInfo root, String targetGid) {
+        if (root == null || targetGid == null || targetGid.isEmpty()) {
+            return false;
+        }
+        return locateGid(root, null, targetGid, "", 0, 1, 0, new int[]{MAX_NODES},
+                true, true) != null
+                || locateGid(root, null, targetGid, "", 0, 1, 0, new int[]{MAX_NODES},
+                false, true) != null;
+    }
+
+    /** Structural id of a node instance, or "" when it is not in this tree. */
+    static String gidOf(AccessibilityNodeInfo root, AccessibilityNodeInfo target) {
+        if (root == null || target == null) {
+            return "";
+        }
+        String gid = locateGid(root, target, null, "", 0, 1, 0, new int[]{MAX_NODES},
+                false, true);
+        return gid == null ? "" : gid;
+    }
+
+    /**
+     * Returns the matched gid when the node equals {@code target}, or when the
+     * node's gid equals {@code targetGid}; null otherwise. Child ordinals mirror
+     * node() exactly so ids stay stable across a dump and this walk. visibleOnly
+     * skips invisible subtrees before charging the node budget, matching dump().
+     */
+    private static String locateGid(AccessibilityNodeInfo node, AccessibilityNodeInfo target,
+                                    String targetGid, String parentPath, int ordinal,
+                                    int sameSigSiblings, int depth, int[] budget,
+                                    boolean visibleOnly, boolean force) {
+        if (visibleOnly && !force && !node.isVisibleToUser()) {
+            return null;
+        }
+        if (budget[0] <= 0) {
+            return null;
+        }
+        budget[0]--;
+        String path = gidPathFor(gidSignatureOf(node), parentPath, ordinal, sameSigSiblings);
+        String gid = sha1(path, 12);
+        if (target != null ? (node == target || node.equals(target)) : targetGid.equals(gid)) {
+            return gid;
+        }
+        if (depth >= MAX_DEPTH) {
+            return null;
+        }
+        int count = node.getChildCount();
+        if (count == 1) {
+            AccessibilityNodeInfo child;
+            try {
+                child = node.getChild(0);
+            } catch (RuntimeException e) {
+                child = null;
+            }
+            if (child != null) {
+                return locateGid(child, target, targetGid, path, 0, 1, depth + 1, budget,
+                        visibleOnly, false);
+            }
+        } else if (count > 1) {
+            List<AccessibilityNodeInfo> childNodes =
+                    new ArrayList<AccessibilityNodeInfo>(count);
+            List<String> childSignatures = new ArrayList<String>(count);
+            Map<String, Integer> totals = new HashMap<String, Integer>();
+            for (int i = 0; i < count; i++) {
+                AccessibilityNodeInfo child;
+                try {
+                    child = node.getChild(i);
+                } catch (RuntimeException e) {
+                    child = null;
+                }
+                if (child == null) {
+                    continue;
+                }
+                String childSignature = gidSignatureOf(child);
+                childNodes.add(child);
+                childSignatures.add(childSignature);
+                Integer seen = totals.get(childSignature);
+                totals.put(childSignature, seen == null ? 1 : seen.intValue() + 1);
+            }
+            Map<String, Integer> used = new HashMap<String, Integer>();
+            for (int j = 0; j < childNodes.size(); j++) {
+                String childSignature = childSignatures.get(j);
+                Integer seen = used.get(childSignature);
+                int childOrdinal = seen == null ? 0 : seen.intValue();
+                used.put(childSignature, childOrdinal + 1);
+                Integer total = totals.get(childSignature);
+                String found = locateGid(childNodes.get(j), target, targetGid, path,
+                        childOrdinal, total == null ? 1 : total.intValue(), depth + 1, budget,
+                        visibleOnly, false);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * First node (pre-order) matching every non-empty condition, or null.
+     * Empty strings mean "no constraint".
+     */
+    static AccessibilityNodeInfo findFirstMatch(AccessibilityNodeInfo root, String text,
+                                                String textContains, String desc,
+                                                String descContains, String id) {
+        if (root == null) {
+            return null;
+        }
+        return findFirstMatch(root, text, textContains, desc, descContains, id, 0,
+                new int[]{MAX_NODES});
+    }
+
+    private static AccessibilityNodeInfo findFirstMatch(AccessibilityNodeInfo node, String text,
+                                                        String textContains, String desc,
+                                                        String descContains, String id,
+                                                        int depth, int[] budget) {
+        if (budget[0] <= 0) {
+            return null;
+        }
+        budget[0]--;
+        if (node.isVisibleToUser()
+                && matchesConditions(node, text, textContains, desc, descContains, id)) {
+            return node;
+        }
+        if (depth >= MAX_DEPTH) {
+            return null;
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child;
+            try {
+                child = node.getChild(i);
+            } catch (RuntimeException e) {
+                child = null;
+            }
+            if (child == null) {
+                continue;
+            }
+            AccessibilityNodeInfo found = findFirstMatch(child, text, textContains, desc,
+                    descContains, id, depth + 1, budget);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static boolean matchesConditions(AccessibilityNodeInfo node, String matchText,
+                                             String matchTextContains, String matchDesc,
+                                             String matchDescContains, String matchId) {
+        String nodeText = text(node.getText());
+        String nodeDesc = text(node.getContentDescription());
+        if (matchText != null && !matchText.isEmpty() && !matchText.equals(nodeText)) {
+            return false;
+        }
+        if (matchTextContains != null && !matchTextContains.isEmpty()
+                && !nodeText.contains(matchTextContains)) {
+            return false;
+        }
+        if (matchDesc != null && !matchDesc.isEmpty() && !matchDesc.equals(nodeDesc)) {
+            return false;
+        }
+        if (matchDescContains != null && !matchDescContains.isEmpty()
+                && !nodeDesc.contains(matchDescContains)) {
+            return false;
+        }
+        if (matchId != null && !matchId.isEmpty()
+                && !matchId.equals(text(node.getViewIdResourceName()))) {
+            return false;
+        }
+        return true;
+    }
+
+    /** Compact in-process node summary; matches the `found` payload of scrollUntil. */
+    static JSONObject summarizeNode(AccessibilityNodeInfo root, AccessibilityNodeInfo target,
+                                    DisplayState display) {
+        if (target == null) {
+            return null;
+        }
+        String key = findKey(root, target);
+        Rect bounds = new Rect();
+        target.getBoundsInScreen(bounds);
+        JSONObject out = Json.obj();
+        Json.put(out, "key", key == null ? "" : key);
+        Json.put(out, "sid", sidOf(target));
+        Json.put(out, "gid", gidOf(root, target));
+        Json.put(out, "cls", text(target.getClassName()));
+        Json.put(out, "text", text(target.getText()));
+        Json.put(out, "desc", text(target.getContentDescription()));
+        Json.put(out, "bounds", boundsArray(bounds));
+        return out;
+    }
+
     // Mirrors shared/selector.js ROLE_CLASS/ROLE_WORD, minus the desc fallback:
     // gid must not depend on text/desc, so only class and id feed the role.
     private static final Map<String, String> ROLE_CLASS = new HashMap<String, String>();
@@ -725,6 +919,15 @@ final class UiTree {
 
     private static String gidSignatureOf(AccessibilityNodeInfo node) {
         return gidSignature(text(node.getClassName()), text(node.getViewIdResourceName()));
+    }
+
+    /** Same path math as node(): sibling ordinals only when signatures collide. */
+    private static String gidPathFor(String signature, String parentPath, int ordinal,
+                                     int sameSigSiblings) {
+        if (sameSigSiblings > 1) {
+            signature = signature + "[" + ordinal + "]";
+        }
+        return parentPath + lengthPrefix(signature);
     }
 
     private static String gidSignature(String cls, String id) {
@@ -1076,6 +1279,94 @@ final class UiTree {
             }
         }
         return null;
+    }
+
+    /**
+     * First visible scrollable node advertising the requested axis, else the
+     * first visible scrollable, else the first scrollable in pre-order.
+     */
+    static AccessibilityNodeInfo firstScrollable(AccessibilityNodeInfo root, boolean vertical) {
+        if (root == null) {
+            return null;
+        }
+        AccessibilityNodeInfo preferred =
+                firstScrollable(root, vertical, true, 0, new int[]{MAX_NODES});
+        if (preferred != null) {
+            return preferred;
+        }
+        AccessibilityNodeInfo visible =
+                firstScrollable(root, vertical, false, 0, new int[]{MAX_NODES});
+        if (visible != null) {
+            return visible;
+        }
+        return firstScrollable(root);
+    }
+
+    private static AccessibilityNodeInfo firstScrollable(AccessibilityNodeInfo node,
+                                                         boolean vertical,
+                                                         boolean matchDirection, int depth,
+                                                         int[] budget) {
+        if (budget[0] <= 0) {
+            return null;
+        }
+        budget[0]--;
+        if (node.isScrollable() && node.isVisibleToUser()
+                && (!matchDirection || supportsScrollDirection(node, vertical))) {
+            return node;
+        }
+        if (depth >= MAX_DEPTH) {
+            return null;
+        }
+        int count = node.getChildCount();
+        for (int i = 0; i < count; i++) {
+            AccessibilityNodeInfo child;
+            try {
+                child = node.getChild(i);
+            } catch (RuntimeException e) {
+                child = null;
+            }
+            if (child == null) {
+                continue;
+            }
+            AccessibilityNodeInfo found =
+                    firstScrollable(child, vertical, matchDirection, depth + 1, budget);
+            if (found != null) {
+                return found;
+            }
+        }
+        return null;
+    }
+
+    private static boolean supportsScrollDirection(AccessibilityNodeInfo node, boolean vertical) {
+        List<AccessibilityNodeInfo.AccessibilityAction> list;
+        try {
+            list = node.getActionList();
+        } catch (RuntimeException e) {
+            return false;
+        }
+        if (list == null) {
+            return false;
+        }
+        for (int i = 0; i < list.size(); i++) {
+            AccessibilityNodeInfo.AccessibilityAction action = list.get(i);
+            if (action == null) {
+                continue;
+            }
+            int id = action.getId();
+            if (vertical) {
+                if (id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                        || id == AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD) {
+                    return true;
+                }
+            } else if (Build.VERSION.SDK_INT >= 23) {
+                if (id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT.getId()
+                        || id == AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT
+                        .getId()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /** FNV-1a over the visible text of the active window (bounded traversal). */

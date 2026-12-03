@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { ApiError, createApi } from "../src/api.ts";
-import type { BridgeClient } from "../src/client.ts";
+import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
-import { appsFromValue, clickMatch, launchApp, resolveAppPackage, typeText } from "../src/ops.ts";
+import { startFakeBridge } from "./fake-device.ts";
+import { act, appsFromValue, clickMatch, launchApp, resolveAppPackage, scrollUntil, typeText } from "../src/ops.ts";
 import type { CommandResult, TreeInfo, UiNode } from "../src/types.ts";
 
 function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
@@ -393,5 +394,206 @@ describe("launch readiness", () => {
       clickMatch(client, [{ text: "Close" }], { expectedPkg: "com.android.systemui", timeoutMs: 500 }),
     ).rejects.toMatchObject({ code: "landed_other_pkg" });
     expect(sentExpect?.pkg).toBe("com.android.systemui");
+  });
+});
+
+describe("protocol v3.4 additions", () => {
+  const observed = { pkg: "com.example.app", activity: "com.example.app/.Main", hash: "hash-new" };
+  const acted = {
+    key: "0",
+    sid: "sid-1",
+    action: "click",
+    text: "Go",
+    bounds: [0, 0, 10, 10] as [number, number, number, number],
+    byCoord: false,
+  };
+  const actReply = (extra: Record<string, unknown> = {}): CommandResult => ({
+    ok: true,
+    value: { acted, verified: true, observed, ms: 5, ...extra },
+    ms: 5,
+  });
+
+  test("act preserves a settle window result", async () => {
+    const settled = { stable: true, hash: "hash-old", waitedMs: 120 };
+    const { client, calls } = stubClient(
+      tree(node({ cls: "android.widget.FrameLayout" })),
+      (op) => (op === "act" ? actReply({ settled }) : undefined),
+    );
+
+    const result = await act(client, {
+      key: "0",
+      action: "click",
+      settle: { quietMs: 50, timeoutMs: 900 },
+    });
+
+    expect(result.settled).toEqual(settled);
+    expect(result.observed).toEqual(observed);
+    expect(calls[0]?.op).toBe("act");
+    expect(calls[0]?.args.settle).toEqual({ quietMs: 50, timeoutMs: 900 });
+  });
+
+  test("act forwards goneGid and changedFromHash verify conditions", async () => {
+    const verify = { goneGid: "gid-old", changedFromHash: "hash-old", timeoutMs: 100 };
+    const { client, calls } = stubClient(
+      tree(node({ cls: "android.widget.FrameLayout" })),
+      (op) => (op === "act" ? actReply() : undefined),
+    );
+
+    const result = await act(client, { key: "0", action: "click", verify });
+
+    expect(result.verified).toBe(true);
+    expect(calls[0]?.args.verify).toEqual(verify);
+  });
+
+  test("scrollUntil returns the matched node", async () => {
+    const match = {
+      key: "0.1",
+      sid: "sid-2",
+      gid: "gid-2",
+      cls: "android.widget.TextView",
+      text: "Item 9",
+      desc: "",
+      bounds: [0, 0, 10, 10] as [number, number, number, number],
+    };
+    const { client, calls } = stubClient(
+      tree(node({ cls: "android.widget.FrameLayout" })),
+      (op) =>
+        op === "scrollUntil"
+          ? { ok: true, value: { found: true, scrolls: 3, node: match, observed }, ms: 7 }
+          : undefined,
+    );
+
+    const result = await scrollUntil(client, { text: "Item 9", maxScrolls: 6 });
+
+    expect(result).toEqual({ found: true, scrolls: 3, node: match, observed });
+    expect(calls[0]?.op).toBe("scrollUntil");
+    expect(calls[0]?.args).toEqual({ text: "Item 9", maxScrolls: 6 });
+  });
+
+  test("scrollUntil omits node when the budget runs out", async () => {
+    const { client } = stubClient(
+      tree(node({ cls: "android.widget.FrameLayout" })),
+      (op) =>
+        op === "scrollUntil"
+          ? { ok: true, value: { found: false, scrolls: 5, observed }, ms: 7 }
+          : undefined,
+    );
+
+    const result = await scrollUntil(client, { descContains: "Missing" });
+
+    expect(result).toEqual({ found: false, scrolls: 5, observed });
+    expect("node" in result).toBe(false);
+  });
+
+  test("scrollUntil maps an older bridge's unknown op to unsupported", async () => {
+    const { client } = stubClient(
+      tree(node({ cls: "android.widget.FrameLayout" })),
+      (op) =>
+        op === "scrollUntil"
+          ? { ok: false, code: "bad_request", error: "unknown op scrollUntil", ms: 1 }
+          : undefined,
+    );
+
+    await expect(scrollUntil(client, { text: "Item" })).rejects.toMatchObject({
+      name: "OpError",
+      code: "unsupported",
+    });
+  });
+
+  test("act budgets the settle window into its HTTP timeout", async () => {
+    const timeouts: number[] = [];
+    const client = {
+      async call(_op: string, _args?: unknown, timeoutMs?: number) {
+        timeouts.push(timeoutMs ?? 0);
+        return actReply();
+      },
+    } as unknown as BridgeClient;
+
+    await act(client, {
+      key: "0",
+      action: "click",
+      verify: { timeoutMs: 12000 },
+      settle: { timeoutMs: 900 },
+    });
+
+    expect(timeouts[0]).toBeGreaterThanOrEqual(12000 + 900 + 5000);
+  });
+
+  test("act caps the HTTP timeout at the 60 s command ceiling", async () => {
+    const timeouts: number[] = [];
+    const client = {
+      async call(_op: string, _args?: unknown, timeoutMs?: number) {
+        timeouts.push(timeoutMs ?? 0);
+        return actReply();
+      },
+    } as unknown as BridgeClient;
+
+    await act(client, {
+      key: "0",
+      action: "click",
+      verify: { timeoutMs: 50000 },
+      settle: { timeoutMs: 5000 },
+    });
+
+    expect(timeouts[0]).toBe(60000);
+  });
+
+  test("act rejects verify plus settle budgets above 55 s", async () => {
+    const client = {
+      async call() {
+        throw new Error("act must validate before calling the bridge");
+      },
+    } as unknown as BridgeClient;
+
+    await expect(
+      act(client, {
+        key: "0",
+        action: "click",
+        verify: { timeoutMs: 50000 },
+        settle: { timeoutMs: 10000 },
+      }),
+    ).rejects.toMatchObject({ name: "OpError", code: "bad_request" });
+  });
+
+  test("scrollUntil finds a row revealed by a fake-device scroll", async () => {
+    const bridge = startFakeBridge();
+    try {
+      const client = new BridgeClient({ url: bridge.url, token: bridge.token });
+      const result = await scrollUntil(client, { text: "Hidden action", maxScrolls: 2 });
+
+      expect(result.found).toBe(true);
+      expect(result.scrolls).toBe(1);
+      expect(result.node?.text).toBe("Hidden action");
+      expect(bridge.state.swipes).toBe(1);
+    } finally {
+      bridge.stop();
+    }
+  });
+
+  test("scrollUntil reports not-found when the fake scroll budget runs out", async () => {
+    const bridge = startFakeBridge();
+    try {
+      const client = new BridgeClient({ url: bridge.url, token: bridge.token });
+      const result = await scrollUntil(client, { text: "Missing row", maxScrolls: 1 });
+
+      expect(result.found).toBe(false);
+      expect(result.scrolls).toBe(1);
+      expect(result.node).toBeUndefined();
+      expect(bridge.state.swipes).toBe(1);
+    } finally {
+      bridge.stop();
+    }
+  });
+
+  test("scrollUntil rejects an unresolved explicit container", async () => {
+    const bridge = startFakeBridge();
+    try {
+      const client = new BridgeClient({ url: bridge.url, token: bridge.token });
+      await expect(
+        scrollUntil(client, { key: "0.99", text: "Hidden action" }),
+      ).rejects.toMatchObject({ code: "stale_key" });
+    } finally {
+      bridge.stop();
+    }
   });
 });

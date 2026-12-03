@@ -19,6 +19,9 @@ import type {
   LockArgs,
   LockState,
   ScrollDirection,
+  ScrollUntilArgs,
+  ScrollUntilNode,
+  ScrollUntilResult,
   Selector,
   TreeArgs,
   TreeInfo,
@@ -165,11 +168,12 @@ export async function withLock<T>(
 /** Maps an old bridge's "unknown op" reply to an actionable unsupported error. */
 function checkV3Result(res: { ok: boolean; code?: string; error?: string }, op: string): void {
   if (!res.ok && res.code === "bad_request" && (res.error ?? "").toLowerCase().includes("unknown op")) {
-    const lock = op === "lock";
-    throw new OpError(
-      "unsupported",
-      `${op} needs axbridge >= ${lock ? "0.3.0 (input lock)" : "0.2.0 (protocol v3)"}; reinstall the APK`,
-    );
+    const minimum = op === "lock"
+      ? "0.3.0 (input lock)"
+      : op === "scrollUntil"
+        ? "0.3.4 (scrollUntil)"
+        : "0.2.0 (protocol v3)";
+    throw new OpError("unsupported", `${op} needs axbridge >= ${minimum}; reinstall the APK`);
   }
   checkResult(res);
 }
@@ -1167,11 +1171,37 @@ export async function idle(client: BridgeClient, opts: IdleOptions = {}): Promis
 
 /** Performs one verified action. See docs/PROTOCOL.md §3.3. */
 export async function act(client: BridgeClient, args: ActArgs): Promise<ActResult> {
-  // Leave room for the 1 s check poll and the observed dump inside the 60 s cap.
+  // Leave room for the 1 s check poll, the settle window and the observed dump.
   const verifyTimeout = Math.min(args.verify?.timeoutMs ?? 0, 55000);
-  const res = await client.call("act", args, Math.max(15000, verifyTimeout + 5000));
+  const settleTimeout = args.settle
+    ? Math.min(Math.max(args.settle.timeoutMs ?? 700, 0), 10000)
+    : 0;
+  if (verifyTimeout + settleTimeout > 55000) {
+    throw new OpError(
+      "bad_request",
+      "verify.timeoutMs + settle.timeoutMs must be <= 55000",
+    );
+  }
+  const res = await client.call(
+    "act",
+    args,
+    Math.min(60000, Math.max(15000, verifyTimeout + settleTimeout + 5000)),
+  );
   checkV3Result(res, "act");
   return actFromValue(res.value);
+}
+
+/** Scrolls until a predicate matches, or the scroll budget runs out. */
+export async function scrollUntil(
+  client: BridgeClient,
+  args: ScrollUntilArgs,
+  opts: { timeoutMs?: number } = {},
+): Promise<ScrollUntilResult> {
+  // 25 scrolls with a settle window each need more than the default 15 s.
+  const timeoutMs = Math.min(Math.max(opts.timeoutMs ?? 30000, 1), 60000);
+  const res = await client.call("scrollUntil", args, timeoutMs);
+  checkV3Result(res, "scrollUntil");
+  return scrollUntilFromValue(res.value);
 }
 
 /** Convenience wrapper: scroll the node (or its nearest scrollable ancestor). */
@@ -1287,6 +1317,71 @@ function actFromValue(value: unknown): ActResult {
     ms,
   };
   if (rec.deduped === true) result.deduped = true;
+  if (rec.settled !== undefined) result.settled = idleFromValue(rec.settled);
+  return result;
+}
+
+function scrollUntilNodeFromValue(value: unknown): ScrollUntilNode | null {
+  if (!value || typeof value !== "object") return null;
+  const rec = value as Record<string, unknown>;
+  const bounds = boundsFromValue(rec.bounds);
+  if (
+    typeof rec.key !== "string" ||
+    typeof rec.sid !== "string" ||
+    typeof rec.gid !== "string" ||
+    typeof rec.cls !== "string" ||
+    typeof rec.text !== "string" ||
+    typeof rec.desc !== "string" ||
+    !bounds
+  ) {
+    return null;
+  }
+  return {
+    key: rec.key,
+    sid: rec.sid,
+    gid: rec.gid,
+    cls: rec.cls,
+    text: rec.text,
+    desc: rec.desc,
+    bounds,
+  };
+}
+
+function scrollUntilFromValue(value: unknown): ScrollUntilResult {
+  if (!value || typeof value !== "object") {
+    throw new OpError("bad_response", "scrollUntil op returned no value");
+  }
+  const rec = value as Record<string, unknown>;
+  const found = rec.found;
+  const scrolls = rec.scrolls;
+  const rawObserved = rec.observed;
+  if (
+    typeof found !== "boolean" ||
+    typeof scrolls !== "number" ||
+    !Number.isFinite(scrolls) ||
+    !rawObserved ||
+    typeof rawObserved !== "object"
+  ) {
+    throw new OpError("bad_response", "scrollUntil op returned a malformed value");
+  }
+  const observed = rawObserved as Record<string, unknown>;
+  if (
+    typeof observed.pkg !== "string" ||
+    typeof observed.activity !== "string" ||
+    typeof observed.hash !== "string"
+  ) {
+    throw new OpError("bad_response", "scrollUntil op returned malformed observed state");
+  }
+  const result: ScrollUntilResult = {
+    found,
+    scrolls,
+    observed: { pkg: observed.pkg, activity: observed.activity, hash: observed.hash },
+  };
+  if (rec.node !== undefined) {
+    const node = scrollUntilNodeFromValue(rec.node);
+    if (!node) throw new OpError("bad_response", "scrollUntil op returned a malformed node");
+    result.node = node;
+  }
   return result;
 }
 

@@ -1097,6 +1097,61 @@ function badWindowId(args: Record<string, unknown>): OpResult | null {
   return null;
 }
 
+function scrollUntilMatch(root: UiNode, args: Record<string, unknown>): UiNode | null {
+  const text = textOf(args, "text");
+  const textContains = textOf(args, "textContains");
+  const desc = textOf(args, "desc");
+  const descContains = textOf(args, "descContains");
+  const id = textOf(args, "id");
+  const has = (value: string | undefined): value is string => value !== undefined && value !== "";
+  const matches = (n: UiNode): boolean => {
+    if (has(text) && n.text !== text) return false;
+    if (has(textContains) && !n.text.includes(textContains)) return false;
+    if (has(desc) && n.desc !== desc) return false;
+    if (has(descContains) && !n.desc.includes(descContains)) return false;
+    if (has(id) && n.id !== id) return false;
+    return true;
+  };
+  const walk = (n: UiNode): UiNode | null => {
+    if (!n.visible) return null;
+    if (matches(n)) return n;
+    for (const child of n.children) {
+      const found = walk(child);
+      if (found) return found;
+    }
+    return null;
+  };
+  return walk(root);
+}
+
+function firstScrollableFake(root: UiNode): UiNode | null {
+  if (!root.visible) return null;
+  if (root.scrollable) return root;
+  for (const child of root.children) {
+    const found = firstScrollableFake(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+function scrollableAncestorFake(root: UiNode, node: UiNode): UiNode | null {
+  let key = node.key;
+  while (key.includes(".")) {
+    key = key.slice(0, key.lastIndexOf("."));
+    const parent = byKey(root, key);
+    if (parent?.scrollable) return parent;
+  }
+  return null;
+}
+
+function summarizeFakeNode(n: UiNode): Record<string, unknown> {
+  return { key: n.key, sid: n.sid, gid: n.gid, cls: n.cls, text: n.text, desc: n.desc, bounds: n.bounds };
+}
+
+function fakeObserved(tree: TreeInfo): Record<string, unknown> {
+  return { pkg: tree.pkg, activity: tree.activity, hash: tree.hash };
+}
+
 export function handleOp(state: FakeState, op: OpName, args: Record<string, unknown> = {}): OpResult {
   state.opLog.push(op);
   const tree = treeForArgs(
@@ -1590,6 +1645,70 @@ export function handleOp(state: FakeState, op: OpName, args: Record<string, unkn
       };
       if (idem !== undefined) state.idempotency.set(idem, value);
       return { ok: true, value };
+    }
+    case "scrollUntil": {
+      const invalidWindow = badWindowId(args);
+      if (invalidWindow) return invalidWindow;
+      const text = textOf(args, "text");
+      const textContains = textOf(args, "textContains");
+      const desc = textOf(args, "desc");
+      const descContains = textOf(args, "descContains");
+      const id = textOf(args, "id");
+      if (![text, textContains, desc, descContains, id].some((v) => v !== undefined && v !== "")) {
+        return { ok: false, code: "bad_request", error: "scrollUntil needs at least one match condition" };
+      }
+      const direction = textOf(args, "direction") ?? "forward";
+      if (!["forward", "backward", "left", "right"].includes(direction)) {
+        return { ok: false, code: "bad_request", error: `unknown direction ${direction}` };
+      }
+      if (Object.hasOwn(args, "maxScrolls")) {
+        const raw = args.maxScrolls;
+        if (typeof raw !== "number" || !Number.isInteger(raw)) {
+          return { ok: false, code: "bad_request", error: "maxScrolls must be an integer" };
+        }
+      }
+      const maxScrolls = Math.min(Math.max(numOf(args, "maxScrolls") ?? 5, 1), 25);
+      const sid = textOf(args, "sid");
+      const key = textOf(args, "key");
+      const explicit = (sid !== undefined && sid !== "") || (key !== undefined && key !== "");
+      let scrolls = 0;
+      for (;;) {
+        const current = treeForArgs(state, args, true, false);
+        const root = current.root;
+        let container: UiNode | null = null;
+        if (explicit) {
+          const node = sid !== undefined && sid !== ""
+            ? findBySid(root, sid)
+            : key !== undefined && key !== ""
+              ? byKey(root, key)
+              : null;
+          if (node === null) {
+            return { ok: false, code: "stale_key", error: "target node no longer exists" };
+          }
+          container = node.scrollable ? node : scrollableAncestorFake(root, node);
+          if (container === null) container = firstScrollableFake(root);
+        }
+        const match = scrollUntilMatch(root, args);
+        if (match !== null) {
+          return {
+            ok: true,
+            value: {
+              found: true,
+              scrolls,
+              node: summarizeFakeNode(match),
+              observed: fakeObserved(current),
+            },
+          };
+        }
+        if (scrolls >= maxScrolls) break;
+        if (!explicit) container = firstScrollableFake(root);
+        if (container === null) break;
+        state.swipes += 1;
+        state.lastAction = `scrollUntil:${direction}`;
+        scrolls += 1;
+      }
+      const final = treeForArgs(state, args, true, false);
+      return { ok: true, value: { found: false, scrolls, observed: fakeObserved(final) } };
     }
     case "batch": {
       const started = Date.now();
@@ -2154,6 +2273,7 @@ const OP_NAMES: Record<OpName, true> = {
   apps: true,
   idle: true,
   act: true,
+  scrollUntil: true,
   windows: true,
   batch: true,
   disable: true,

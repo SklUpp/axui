@@ -165,6 +165,7 @@ export interface OpArgs {
   apps: Record<string, never>;
   idle: { timeoutMs?: number; quietMs?: number };
   act: ActArgs;
+  scrollUntil: ScrollUntilArgs;
   windows: Record<string, never>;
   batch: BatchArgs;
   disable: Record<string, never>;
@@ -275,6 +276,14 @@ export interface ActVerify {
   goneGid?: string;
   appearText?: string;
   pkg?: string;
+  /** The active-screen hash must differ from this value. */
+  changedFromHash?: string;
+  timeoutMs?: number;
+}
+
+/** Opt-in quiet-window wait after an action; omitted leaves `act` unchanged. */
+export interface ActSettle {
+  quietMs?: number;
   timeoutMs?: number;
 }
 
@@ -286,6 +295,7 @@ export interface ActArgs {
   direction?: ScrollDirection;
   checked?: boolean;
   verify?: ActVerify;
+  settle?: ActSettle;
   idempotencyKey?: string;
   /** Accessibility window id for key/sid resolution; absent/unknown uses the active root. */
   windowId?: number;
@@ -310,8 +320,41 @@ export interface ActResult {
   acted: Acted;
   verified: boolean;
   deduped?: boolean;
+  settled?: IdleResult;
   observed: Observed;
   ms: number;
+}
+
+/** Predicates are ANDed; at least one must be present. */
+export interface ScrollUntilArgs {
+  key?: string;
+  sid?: string;
+  direction?: ScrollDirection;
+  maxScrolls?: number;
+  text?: string;
+  textContains?: string;
+  desc?: string;
+  descContains?: string;
+  id?: string;
+  windowId?: number;
+}
+
+/** Compact in-process node summary returned when the target is found. */
+export interface ScrollUntilNode {
+  key: string;
+  sid: string;
+  gid: string;
+  cls: string;
+  text: string;
+  desc: string;
+  bounds: Bounds;
+}
+
+export interface ScrollUntilResult {
+  found: boolean;
+  scrolls: number;
+  node?: ScrollUntilNode;
+  observed: Observed;
 }
 
 export interface IdleResult {

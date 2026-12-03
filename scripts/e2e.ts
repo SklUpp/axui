@@ -146,6 +146,29 @@ check(
 const doDry = await cli(["auto", "open com.example.app; click Login", "--dry-run", "--json"]);
 const doDryDoc = json<{ ok: boolean; steps: unknown[] }>(doDry.out);
 check("do dry-run", doDry.code === 0 && doDryDoc?.ok === true && (doDryDoc?.steps.length ?? 0) === 2, `code=${doDry.code}`);
+const flowOutPath = join(dir, "emitted-flow.json");
+const doFlowOut = await cli([
+  "auto",
+  "open com.example.app; click Login",
+  "--dry-run",
+  "--no-visual",
+  "--emit-flow",
+  "--flow-out",
+  flowOutPath,
+  "--json",
+]);
+const doFlowOutDoc = json<{ ok?: boolean; flowOut?: string; flow?: { steps?: { click?: unknown }[] } }>(doFlowOut.out);
+const emittedFlowFile = await Bun.file(flowOutPath).exists();
+check(
+  "auto --emit-flow --flow-out --no-visual",
+  doFlowOut.code === 0 &&
+    doFlowOutDoc?.ok === true &&
+    doFlowOutDoc?.flowOut === flowOutPath &&
+    (doFlowOutDoc?.flow?.steps?.length ?? 0) === 3 &&
+    doFlowOutDoc?.flow?.steps?.[2]?.click !== undefined &&
+    emittedFlowFile,
+  `code=${doFlowOut.code} flowSteps=${doFlowOutDoc?.flow?.steps?.length ?? 0}`,
+);
 
 const doRun = await cli(["auto", "open com.example.app; введи eve в username; нажми Login", "--json"]);
 const doRunDoc = json<{ ok: boolean; steps: { verified: boolean }[] }>(doRun.out);
@@ -299,6 +322,23 @@ check(
   "batch json",
   batchRes.code === 0 && batchDoc?.ok === true && (batchDoc?.results?.length ?? 0) === 1,
   `code=${batchRes.code}`,
+);
+const scrollUntilRes = await fetch(`${bridge.url}/cmd`, {
+  method: "POST",
+  headers: { "content-type": "application/json", "x-ax-token": bridge.token },
+  body: JSON.stringify({ op: "scrollUntil", args: { text: "Login", maxScrolls: 2 } }),
+});
+const scrollUntilDoc = (await scrollUntilRes.json()) as {
+  ok?: boolean;
+  value?: { found?: boolean; scrolls?: number; node?: { text?: string } };
+};
+check(
+  "scrollUntil op round trip",
+  scrollUntilRes.status === 200 &&
+    scrollUntilDoc.ok === true &&
+    scrollUntilDoc.value?.found === true &&
+    scrollUntilDoc.value?.node?.text === "Login",
+  `status=${scrollUntilRes.status}`,
 );
 
 const mcp = Bun.spawn(["bun", "src/cli.ts", "mcp"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });

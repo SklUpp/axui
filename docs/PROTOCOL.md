@@ -238,6 +238,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `apps` | `{}` | `{apps:[{pkg, label, versionName?, versionCode?}]}` |
 | `idle` | `{timeoutMs?, quietMs?}` | `{stable, hash, waitedMs}` |
 | `act` | see §4.1 | `{acted, verified, deduped?, observed, ms}` |
+| `scrollUntil` | `{key?, sid?, direction?, maxScrolls?, text?, textContains?, desc?, descContains?, id?, windowId?}` | `{found, scrolls, node?, observed}` |
 | `windows` | `{}` | `{activeId, windows:[WindowInfo]}` |
 | `batch` | `{steps:[{op,args?}], continueOnError?, timeoutMs?}` | `{results:[{op,ok,result?,code?,error?,ms}], ok, ms, timedOut?}` |
 | `disable` | `{}` | `{ok:true, action:"disable", disabling:true, ms}` — then the port closes |
@@ -330,7 +331,8 @@ across two samples separated by `max(quietMs, 80)` ms **and** for no accessibili
  "action":"click|longClick|setText|scroll|check|imeEnter|paste|copy|cut|focus",
  "direction?":"forward|backward|left|right","checked?":true,
  "windowId?":2,
- "verify?":{"goneKey?":"0.3","appearText?":"Welcome","pkg?":"com.example.app","timeoutMs?":3000},
+ "verify?":{"goneKey?":"0.3","goneGid?":"0f1e2d3c4b5a","appearText?":"Welcome","pkg?":"com.example.app","changedFromHash?":"a1b2c3d4e5f60718","timeoutMs?":3000},
+ "settle?":{"quietMs?":120,"timeoutMs?":700},
  "idempotencyKey?":"op-1"}
 ```
 - Exactly one of `key`/`sid`. `key` uses the normal `expect` guard (`stale_key`); `sid` is looked up in the
@@ -338,7 +340,7 @@ across two samples separated by `max(quietMs, 80)` ms **and** for no accessibili
 - `windowId` resolves `key`/`sid` against that accessibility window's root instead of the active
   root; an absent or unknown id falls back to the active root. `verify` and `observed` keep using
   the active root.
-- `verify.timeoutMs` is capped at 55000 and `idle.timeoutMs` at 58000 so the result still fits the
+- `verify.timeoutMs` is capped at 55000 (`verify.timeoutMs + settle.timeoutMs <= 55000`) and `idle.timeoutMs` at 58000 so the result still fits the
   server's 60 s command cap; a long verify yields `verified:false`, not a `504`.
 - `click`/`longClick` follow the existing click semantics (action, coordinate fallback).
 - `scroll` uses the target, its nearest scrollable ancestor, or the first scrollable node; `forward` /
@@ -351,12 +353,20 @@ across two samples separated by `max(quietMs, 80)` ms **and** for no accessibili
 - `idempotencyKey` is an in-memory LRU (128): a repeat returns the stored value with `deduped:true` and
   performs no action.
 - `verify` polls every 120 ms until `timeoutMs` (default 3000): `goneKey` must not resolve in the tree,
-  `appearText` must match a node's text/desc exactly or else as a substring, and `pkg` must be the active
-  package — all provided conditions ANDed. `verified:false` on timeout; the action itself still succeeded.
+  `goneGid` must not appear in either visible-budget or unpruned structural traversal,
+  `appearText` must match a node's text/desc exactly or else as a substring, `pkg` must be the active
+  package, and `changedFromHash` must differ from the active-root hash — all provided conditions ANDed.
+  `verified:false` on timeout; the action itself still succeeded.
   A keyed `goneKey` resolves against the **unpruned** tree, while client tree dumps default to
   `visibleOnly`; a node that is merely hidden still counts as present for `goneKey`.
-- Result: `{acted:{key,sid,action,text,bounds,byCoord}, verified, deduped?, observed:{pkg,activity,hash}, ms}`.
-  `observed` is the tree after action/verification.
+- `settle` (optional `{quietMs?, timeoutMs?}`, defaults 120/700, axbridge 0.3.4+) waits in-process after
+  action/verification using `idle` on the target window and attaches `settled:{stable, hash, waitedMs}`;
+  `observed` is sampled after settling.
+- Result: `{acted:{key,sid,action,text,bounds,byCoord}, verified, deduped?, settled?, observed:{pkg,activity,hash}, ms}`.
+  `observed` is the tree after action/verification/settle.
+- `scrollUntil` (axbridge 0.3.4+) scrolls in-process (`maxScrolls` 1..25, default 5) until a visible
+  node matches all supplied non-empty predicates (`text`, `textContains`, `desc`, `descContains`, `id`)
+  and settles (`350ms/80ms`) between scrolls; explicit unresolved `key`/`sid` returns `409 stale_key`.
 
 `windows {}` → `{activeId, windows:[{id,type,typeName,active,focused,pkg,title,bounds}]}` from
 `getWindows()`; null windows are skipped, unknown bounds are `[0,0,0,0]`, `activeId` is `-1` when none.
@@ -475,7 +485,7 @@ ax act <action> [target flags] [--json]  one verified action; actions: click lon
 ax act --steps <json|@file|-> [--json]   ordered steps (wait pauses locally)
 ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
           [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
-          [--no-back] [--no-dismiss] [--allow-permissions] [--explore] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
+          [--no-back] [--no-dismiss] [--allow-permissions] [--explore] [--visual|--no-visual] [--emit-flow] [--flow-out PATH] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
 ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout 300000] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]

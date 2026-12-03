@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Base64;
 import android.view.Display;
@@ -43,7 +44,7 @@ final class Actions {
     static final String[] OPS = {
             "ping", "tree", "click", "setText", "swipe", "gesture", "key",
             "launch", "currentApp", "screenshot", "clipboard", "apps",
-            "idle", "act", "windows", "batch", "disable", "lock", "hud", "abort"
+            "idle", "act", "scrollUntil", "windows", "batch", "disable", "lock", "hud", "abort"
     };
 
     private static final long DEFAULT_CMD_TIMEOUT_MS = 10000L;
@@ -173,6 +174,9 @@ final class Actions {
         }
         if ("act".equals(op)) {
             return act(a);
+        }
+        if ("scrollUntil".equals(op)) {
+            return scrollUntil(a);
         }
         if ("windows".equals(op)) {
             return windows();
@@ -1267,6 +1271,15 @@ final class Actions {
     private Result idle(JSONObject a) {
         long timeoutMs = clampMillis(a, "timeoutMs", 2000L, 1L, 58000L);
         long quietMs = clampMillis(a, "quietMs", 300L, 0L, MAX_CMD_TIMEOUT_MS);
+        JSONObject settled = idleWait(timeoutMs, quietMs, null);
+        if (settled == null) {
+            return Result.fail("timeout", "idle interrupted", 504);
+        }
+        return Result.ok(settled);
+    }
+
+    /** Shared idle sample loop; null means the thread was interrupted. */
+    private JSONObject idleWait(long timeoutMs, long quietMs, Integer windowId) {
         long started = System.currentTimeMillis();
         long deadline = started + timeoutMs;
         long gap = Math.max(quietMs, MIN_IDLE_GAP_MS);
@@ -1283,34 +1296,34 @@ final class Actions {
                     }
                     Thread.sleep(Math.min(quietAt, deadline) - now);
                 }
-                String first = screenHash();
+                String first = screenHash(windowId);
                 lastHash = first;
                 long now = System.currentTimeMillis();
                 if (now >= deadline) {
-                    return Result.ok(idleValue(false, lastHash, now - started));
+                    return idleValue(false, lastHash, now - started);
                 }
                 // Two hashes separated by (at least) quietMs: equal values are
                 // only stable if no event arrived during that gap either.
                 Thread.sleep(Math.min(deadline, now + gap) - now);
-                String second = screenHash();
+                String second = screenHash(windowId);
                 lastHash = second;
                 now = System.currentTimeMillis();
                 long sinceEvent = now - service.lastAccessibilityEventMs();
                 if (now < deadline && first.equals(second) && sinceEvent >= quietMs) {
-                    return Result.ok(idleValue(true, second, now - started));
+                    return idleValue(true, second, now - started);
                 }
                 if (now >= deadline) {
-                    return Result.ok(idleValue(false, lastHash, now - started));
+                    return idleValue(false, lastHash, now - started);
                 }
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return Result.fail("timeout", "idle interrupted", 504);
+            return null;
         }
     }
 
-    private String screenHash() {
-        AccessibilityNodeInfo root = activeRoot();
+    private String screenHash(Integer windowId) {
+        AccessibilityNodeInfo root = windowRoot(windowId);
         return root == null ? "" : UiTree.hash(root, DisplayState.read(service));
     }
 
@@ -1323,6 +1336,7 @@ final class Actions {
     }
 
     private Result act(JSONObject a) {
+        long startMs = SystemClock.uptimeMillis();
         long started = System.currentTimeMillis();
         String idem = Json.optString(a, "idempotencyKey");
         if (idem != null && !idem.isEmpty()) {
@@ -1511,6 +1525,21 @@ final class Actions {
         JSONObject verify = Json.optObj(a, "verify");
         boolean verified = verify == null || verifyConditions(verify, windowId);
 
+        JSONObject settle = Json.optObj(a, "settle");
+        JSONObject settled = null;
+        if (settle != null) {
+            long settleTimeout = clampMillis(settle, "timeoutMs", 700L, 0L, 10000L);
+            long elapsed = SystemClock.uptimeMillis() - startMs;
+            settleTimeout = Math.max(0L, Math.min(settleTimeout, 55000L - elapsed));
+            settled = idleWait(
+                    settleTimeout,
+                    clampMillis(settle, "quietMs", 120L, 0L, 5000L),
+                    windowId);
+            if (settled == null) {
+                return Result.fail("timeout", "settle interrupted", 504);
+            }
+        }
+
         JSONObject acted = Json.obj();
         Json.put(acted, "key", outKey);
         Json.put(acted, "sid", outSid);
@@ -1522,6 +1551,9 @@ final class Actions {
         JSONObject value = Json.obj();
         Json.put(value, "acted", acted);
         Json.put(value, "verified", verified);
+        if (settled != null) {
+            Json.put(value, "settled", settled);
+        }
         Json.put(value, "observed", observed());
         Json.put(value, "ms", System.currentTimeMillis() - started);
 
@@ -1531,6 +1563,129 @@ final class Actions {
             }
         }
         return Result.ok(value);
+    }
+
+    private Result scrollUntil(JSONObject a) {
+        String text = Json.optString(a, "text");
+        String textContains = Json.optString(a, "textContains");
+        String desc = Json.optString(a, "desc");
+        String descContains = Json.optString(a, "descContains");
+        String id = Json.optString(a, "id");
+        if (!nonEmpty(text) && !nonEmpty(textContains) && !nonEmpty(desc)
+                && !nonEmpty(descContains) && !nonEmpty(id)) {
+            return Result.fail("bad_request", "scrollUntil needs at least one match condition", 400);
+        }
+        String direction = Json.optString(a, "direction");
+        if (direction == null || direction.isEmpty()) {
+            direction = "forward";
+        }
+        if (!"forward".equals(direction) && !"backward".equals(direction)
+                && !"left".equals(direction) && !"right".equals(direction)) {
+            return Result.fail("bad_request", "unknown direction " + direction, 400);
+        }
+        int maxScrolls = 5;
+        Integer requested = Json.optInt(a, "maxScrolls");
+        if (a.has("maxScrolls") && requested == null) {
+            return Result.fail("bad_request", "maxScrolls must be an integer", 400);
+        }
+        if (requested != null) {
+            maxScrolls = requested.intValue();
+            if (maxScrolls < 1) {
+                maxScrolls = 1;
+            }
+            if (maxScrolls > 25) {
+                maxScrolls = 25;
+            }
+        }
+        Integer windowId = Json.optInt(a, "windowId");
+        if (a.has("windowId") && windowId == null) {
+            return Result.fail("bad_request", "windowId must be an integer", 400);
+        }
+        String key = Json.optString(a, "key");
+        String sid = Json.optString(a, "sid");
+        boolean explicitContainer = nonEmpty(key) || nonEmpty(sid);
+        boolean vertical = !"left".equals(direction) && !"right".equals(direction);
+        int scrolls = 0;
+        for (;;) {
+            AccessibilityNodeInfo root = windowRoot(windowId);
+            if (root == null) {
+                return Result.fail("device_error", "no active window");
+            }
+            AccessibilityNodeInfo explicitNode = null;
+            if (explicitContainer) {
+                explicitNode = nonEmpty(sid) ? UiTree.findBySid(root, sid) : UiTree.resolve(root, key);
+                if (explicitNode == null) {
+                    return Result.fail("stale_key", "target node no longer exists", 409);
+                }
+            }
+            AccessibilityNodeInfo match = UiTree.findFirstMatch(root, text, textContains, desc,
+                    descContains, id);
+            if (match != null) {
+                JSONObject node = UiTree.summarizeNode(root, match, DisplayState.read(service));
+                return Result.ok(scrollUntilValue(true, scrolls, node));
+            }
+            if (scrolls >= maxScrolls) {
+                break;
+            }
+            AccessibilityNodeInfo container = scrollContainer(root, explicitNode, vertical);
+            if (container == null) {
+                break;
+            }
+            AccessibilityNodeInfo.AccessibilityAction action = scrollAction(direction);
+            if (action == null || !container.performAction(action.getId())) {
+                break;
+            }
+            scrolls++;
+            // Let layout settle before the next match check.
+            if (idleWait(350L, 80L, windowId) == null) {
+                return Result.fail("timeout", "scrollUntil interrupted", 504);
+            }
+        }
+        return Result.ok(scrollUntilValue(false, scrolls, null));
+    }
+
+    private static boolean nonEmpty(String value) {
+        return value != null && !value.isEmpty();
+    }
+
+    private static AccessibilityNodeInfo scrollContainer(AccessibilityNodeInfo root,
+                                                         AccessibilityNodeInfo node,
+                                                         boolean vertical) {
+        if (node != null) {
+            AccessibilityNodeInfo scrollable = node.isScrollable()
+                    ? node : UiTree.scrollableAncestor(root, node);
+            if (scrollable != null) {
+                return scrollable;
+            }
+        }
+        return UiTree.firstScrollable(root, vertical);
+    }
+
+    private static AccessibilityNodeInfo.AccessibilityAction scrollAction(String direction) {
+        if ("forward".equals(direction)) {
+            return AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD;
+        }
+        if ("backward".equals(direction)) {
+            return AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_BACKWARD;
+        }
+        if ("left".equals(direction) && Build.VERSION.SDK_INT >= 23) {
+            return AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_LEFT;
+        }
+        if ("right".equals(direction) && Build.VERSION.SDK_INT >= 23) {
+            return AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_RIGHT;
+        }
+        return null;
+    }
+
+    private JSONObject scrollUntilValue(boolean found, int scrolls, JSONObject node) {
+        JSONObject value = Json.obj();
+        Json.put(value, "found", found);
+        Json.put(value, "scrolls", scrolls);
+        if (node != null) {
+            Json.put(value, "node", node);
+        }
+        Json.put(value, "observed", observed());
+        return value;
     }
 
     private Result windows() {
@@ -1796,6 +1951,10 @@ final class Actions {
         return UiTree.activeRoot(service);
     }
 
+    private AccessibilityNodeInfo windowRoot(Integer windowId) {
+        return windowId == null ? activeRoot() : UiTree.rootForWindow(service, windowId.intValue());
+    }
+
     private JSONObject observed() {
         AccessibilityNodeInfo root = activeRoot();
         String pkg = root == null ? service.lastPkg() : UiTree.text(root.getPackageName());
@@ -1860,10 +2019,12 @@ final class Actions {
         long timeoutMs = clampMillis(verify, "timeoutMs", 3000L, 0L, 55000L);
         long deadline = System.currentTimeMillis() + timeoutMs;
         String goneKey = Json.optString(verify, "goneKey");
+        String goneGid = Json.optString(verify, "goneGid");
         String appearText = Json.optString(verify, "appearText");
+        String changedFromHash = Json.optString(verify, "changedFromHash");
         String pkg = Json.optString(verify, "pkg");
         for (;;) {
-            if (verifySatisfied(goneKey, appearText, pkg, windowId)) {
+            if (verifySatisfied(goneKey, goneGid, appearText, changedFromHash, pkg, windowId)) {
                 return true;
             }
             long now = System.currentTimeMillis();
@@ -1879,11 +2040,27 @@ final class Actions {
         }
     }
 
-    private boolean verifySatisfied(String goneKey, String appearText, String pkg, Integer windowId) {
+    private boolean verifySatisfied(String goneKey, String goneGid, String appearText,
+                                    String changedFromHash, String pkg, Integer windowId) {
         AccessibilityNodeInfo root = windowId == null
                 ? activeRoot() : UiTree.rootForWindow(service, windowId.intValue());
         if (goneKey != null && !goneKey.isEmpty()) {
             if (root != null && UiTree.resolve(root, goneKey) != null) {
+                return false;
+            }
+        }
+        if (goneGid != null && !goneGid.isEmpty()) {
+            if (root != null && UiTree.containsGid(root, goneGid)) {
+                return false;
+            }
+        }
+        if (changedFromHash != null && !changedFromHash.isEmpty()) {
+            AccessibilityNodeInfo active = activeRoot();
+            if (active == null) {
+                return false;
+            }
+            String hash = UiTree.hash(active, DisplayState.read(service));
+            if (hash.equals(changedFromHash)) {
                 return false;
             }
         }
