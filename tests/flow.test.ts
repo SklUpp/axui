@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient, BridgeError } from "../src/client.ts";
 import { runFlow } from "../src/flow.ts";
+import { runDo } from "../src/do.ts";
 import { graphScreenIdOf, listGraphs } from "../src/graph.ts";
 import type { CommandResult, GraphFile, OpArgs, OpName, TreeInfo, UiNode } from "../src/types.ts";
 import { PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
@@ -1632,4 +1633,139 @@ describe("flow graph edge accuracy and privacy", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 20000);
+});
+
+describe("graph capture isolation", () => {
+  function node(spec: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
+    return {
+      key: "",
+      idx: 0,
+      depth: 0,
+      sid: "",
+      gid: "",
+      id: "",
+      text: "",
+      desc: "",
+      pkg: PKG,
+      clickable: false,
+      longClickable: false,
+      scrollable: false,
+      editable: false,
+      checkable: false,
+      checked: false,
+      selected: false,
+      enabled: true,
+      visible: true,
+      focused: false,
+      bounds: [0, 0, 0, 0],
+      ...spec,
+      children,
+    };
+  }
+
+  function tree(hash: string, children: UiNode[]): TreeInfo {
+    return {
+      pkg: PKG,
+      activity: ".Main",
+      screen: { width: 1080, height: 2400 },
+      rotation: 0,
+      density: 1,
+      ts: 1,
+      hash,
+      root: node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, children),
+    };
+  }
+
+  test("a stalled post-action tree clears the cached screen and never blocks the flow", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-stall-"));
+    const first = tree("c1", [node({ cls: "android.widget.Button", text: "Go", id: "go", clickable: true, bounds: [0, 0, 100, 100] })]);
+    const second = tree("c2", [node({ cls: "android.widget.TextView", text: "Next", id: "next", bounds: [0, 0, 100, 100] })]);
+    class StalledCaptureClient extends BridgeClient {
+      stallNextTree = false;
+      current = first;
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "tree") {
+          if (this.stallNextTree) {
+            this.stallNextTree = false;
+            return new Promise<never>(() => {});
+          }
+          return { ok: true, value: this.current, ms: 1 };
+        }
+        if (op === "click") {
+          this.stallNextTree = true;
+          return { ok: true, value: { clicked: { key: "0.0", text: "Go", bounds: [0, 0, 100, 100], byCoord: false } }, ms: 1 };
+        }
+        if (op === "key") {
+          this.current = second;
+          return { ok: true, value: { name: "back" }, ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const started = Date.now();
+      const result = await withStdout(() =>
+        runFlow(
+          new StalledCaptureClient(),
+          writeFlow({ steps: [{ click: { sel: [{ text: "Go" }] } }, { key: { name: "back" } }] }),
+          { graphDir: dir, timeoutMs: 3000 },
+        ),
+      );
+      expect(result.result).toBe(0);
+      expect(Date.now() - started).toBeLessThan(3000);
+      const graph = JSON.parse(readFileSync(listGraphs(dir)[0]!.path, "utf8")) as GraphFile;
+      // The stalled capture cleared `last`, so `back` cannot claim a stale source screen.
+      expect(graph.edges.some((edge) => edge.action.kind === "key")).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("slow health/apps probes never consume do or flow action budget", async () => {
+    const flowDir = mkdtempSync(join(tmpdir(), "axui-graph-probe-flow-"));
+    const doDir = mkdtempSync(join(tmpdir(), "axui-graph-probe-do-"));
+    class SlowProbeClient extends BridgeClient {
+      private readonly current = tree("p1", [node({ cls: "android.widget.TextView", text: "Ready", bounds: [0, 0, 100, 100] })]);
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override health(): Promise<never> {
+        return new Promise<never>(() => {});
+      }
+      override async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "apps") return new Promise<never>(() => {});
+        if (op === "launch") return { ok: true, value: { pkg: PKG, ms: 1 }, ms: 1 };
+        if (op === "idle") return { ok: true, value: { stable: true, hash: this.current.hash, waitedMs: 0 }, ms: 1 };
+        if (op === "tree") return { ok: true, value: this.current, ms: 1 };
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const flowStarted = Date.now();
+      const flow = await withStdout(() =>
+        runFlow(
+          new SlowProbeClient(),
+          writeFlow({ steps: [{ launch: { app: PKG } }, { sleep: 10 }] }),
+          { graphDir: flowDir, timeoutMs: 1200 },
+        ),
+      );
+      expect(flow.result).toBe(0);
+      expect(Date.now() - flowStarted).toBeLessThan(1200);
+
+      const doStarted = Date.now();
+      const done = await runDo(new SlowProbeClient(), {
+        steps: [{ action: "open", app: PKG }],
+        graphDir: doDir,
+        timeoutMs: 1200,
+      });
+      expect(done.ok).toBe(true);
+      expect(Date.now() - doStarted).toBeLessThan(1200);
+    } finally {
+      rmSync(flowDir, { recursive: true, force: true });
+      rmSync(doDir, { recursive: true, force: true });
+    }
+  }, 30000);
 });

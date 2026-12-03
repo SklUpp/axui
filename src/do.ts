@@ -1245,21 +1245,28 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         onWarn: (message) => warnings.push(message),
       })
     : null;
+  /** Bounds a recorder await so slow bridge probes never consume action budget. */
+  const boundedGraph = async (work: Promise<unknown>): Promise<void> => {
+    const ms = Math.min(300, Math.max(50, deadline - Date.now()));
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        work.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   const recordScreen = async (tree: TreeInfo): Promise<void> => {
     if (recorder === null) return;
-    try {
-      await recorder.recordScreen(tree);
-    } catch (err) {
-      warnings.push(err instanceof Error ? err.message : String(err));
-    }
+    await boundedGraph(recorder.recordScreen(tree));
   };
   const recordTransition = async (beforeTree: TreeInfo, afterTree: TreeInfo, step: Parameters<GraphRecorder["recordTransition"]>[2]): Promise<void> => {
     if (recorder === null) return;
-    try {
-      await recorder.recordTransition(beforeTree, afterTree, step);
-    } catch (err) {
-      warnings.push(err instanceof Error ? err.message : String(err));
-    }
+    await boundedGraph(recorder.recordTransition(beforeTree, afterTree, step));
   };
   const failureWarnings: string[] = [];
   /** A throwing beforeAct hook must reach the caller, not the retry ladder. */
@@ -2128,11 +2135,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     throw err;
   } finally {
     if (Date.now() < deadline) {
-      try {
-        await recorder?.flush();
-      } catch (err) {
-        warnings.push(err instanceof Error ? err.message : String(err));
-      }
+      if (recorder !== null) await boundedGraph(recorder.flush());
     }
     await hud?.end();
   }

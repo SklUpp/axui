@@ -19,7 +19,7 @@ import { HudSession, OpError, act, launchApp, type LaunchResult } from "./ops.ts
 import { createGraphRecorder, type GraphTransitionStep } from "./graph.ts";
 import { GuardRunner, isRecoverableAttemptError, scopedEntries, substitute, validateGuards } from "./guards.ts";
 import { exitCodeFor } from "./schema.ts";
-import { AxSelect } from "./select.ts";
+import { AxSelect, treeFromValue } from "./select.ts";
 import {
   AmbiguousError,
   ExhaustedError,
@@ -595,12 +595,51 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
     onWarn: (message) => process.stderr.write(`graph: ${message}\n`),
   });
   let last: TreeInfo | null = null;
-  const capture = async (): Promise<TreeInfo | null> => {
-    if (Date.now() >= deadline) return null;
+  const budget = (): number =>
+    Number.isFinite(deadline) ? Math.min(300, Math.max(50, deadline - Date.now())) : 300;
+  /** Bounds a recorder await so slow bridge probes never consume action budget. */
+  const bounded = async (work: Promise<unknown>): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      return await dumpTree(client);
-    } catch {
+      await Promise.race([
+        work.catch(() => undefined),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, budget());
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  const capture = async (): Promise<TreeInfo | null> => {
+    const capMs = Number.isFinite(deadline) ? Math.min(500, deadline - Date.now()) : 500;
+    if (capMs <= 20) {
+      last = null;
       return null;
+    }
+    const signal = AbortSignal.timeout(capMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const res = await Promise.race([
+        client.call("tree", {}, capMs, { signal }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), capMs);
+        }),
+      ]);
+      if (res === null || !res.ok) {
+        last = null;
+        return null;
+      }
+      if (Number.isFinite(deadline) && Date.now() >= deadline) {
+        last = null;
+        return null;
+      }
+      return treeFromValue(res.value);
+    } catch {
+      last = null;
+      return null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
     }
   };
   const remember = (tree: TreeInfo | null | undefined): void => {
@@ -612,11 +651,7 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
   const screen = async (tree: TreeInfo | null | undefined): Promise<void> => {
     if (!tree) return;
     last = tree;
-    try {
-      await recorder.recordScreen(tree);
-    } catch {
-      // Graph persistence must never fail the flow.
-    }
+    await bounded(recorder.recordScreen(tree));
   };
   return {
     remember,
@@ -624,24 +659,19 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
     peek: () => last,
     screen,
     async transition(step, after) {
-      if (Date.now() >= deadline) return;
+      if (Number.isFinite(deadline) && Date.now() >= deadline) return;
       const afterTree = after ?? (await capture());
       if (!afterTree) return;
-      try {
-        if (last !== null) await recorder.recordTransition(last, afterTree, step);
-        else await recorder.recordScreen(afterTree);
-      } catch {
-        // Graph persistence must never fail the flow.
+      if (Number.isFinite(deadline) && Date.now() >= deadline) {
+        last = null;
+        return;
       }
+      await bounded(last !== null ? recorder.recordTransition(last, afterTree, step) : recorder.recordScreen(afterTree));
       last = afterTree;
     },
     async flush() {
-      if (Date.now() >= deadline) return;
-      try {
-        await recorder.flush();
-      } catch {
-        // Graph persistence must never fail the flow.
-      }
+      if (Number.isFinite(deadline) && Date.now() >= deadline) return;
+      await bounded(recorder.flush());
     },
   };
 }
