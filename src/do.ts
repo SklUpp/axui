@@ -28,7 +28,8 @@ import {
 import { readApkIndex, translatePhrase } from "./apk.ts";
 import { createGraphRecorder, findInGraph, graphScreenIdOf, shortestPath, type GraphRecorder } from "./graph.ts";
 import { GuardRunner, isRecoverableAttemptError, validateGuards } from "./guards.ts";
-import { DESTRUCTIVE_WORDS } from "./safety.ts";
+import { DESTRUCTIVE_WORDS, isCrawlerUnsafeLabel } from "./safety.ts";
+import { roleOf } from "./screen.ts";
 import { expectOf } from "./api.ts";
 import { AxSelect } from "./select.ts";
 import {
@@ -492,6 +493,24 @@ function visualCropFor(node: UiNode, tree: TreeInfo): { x: number; y: number; wi
   return { x: left, y: top, width, height };
 }
 
+/**
+ * Custom-drawn controls can change pixels without any tree delta. Auto-visual
+ * fallback is limited to checks/toggles, label-less leaves, and Canvas-like
+ * surfaces so ordinary buttons keep the strict tree-only contract.
+ */
+function isVisualFallbackCandidate(node: UiNode): boolean {
+  if (node.checkable) return true;
+  if (
+    /(?:^|[^\p{L}\p{N}_])(?:check(?:box)?\b|toggle\b|switch\b|radio\b|галоч\p{L}*|переключ\p{L}*)/iu.test(
+      `${node.text ?? ""} ${node.desc ?? ""}`,
+    )
+  ) {
+    return true;
+  }
+  if ((node.text ?? "") === "" && (node.desc ?? "") === "" && node.children.length === 0) return true;
+  return /canvas|surface|custom/i.test(node.cls) && !node.editable;
+}
+
 function sameSelector(a: Selector, b: Selector): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
@@ -799,6 +818,8 @@ interface Located {
   attempts: Attempt[];
   scrolls: number;
   warnings: string[];
+  /** Device actions already performed while locating (e.g. a tab switch to replay). */
+  flowSteps?: FlowStep[];
 }
 
 function actionable(
@@ -927,6 +948,218 @@ async function openHiddenContainer(
   return outcome.changed ? { tree: outcome.tree, label } : null;
 }
 
+interface TabExploreOptions {
+  deadline: number;
+  scrollAction: () => void;
+  aborted?: () => void;
+  beforeAct?: NonNullable<DoOptions["beforeAct"]>;
+  strict?: boolean;
+  first?: boolean;
+  sid?: string;
+  node?: string;
+  onTransition?: (before: TreeInfo, after: TreeInfo, step: Parameters<GraphRecorder["recordTransition"]>[2]) => void;
+}
+
+/**
+ * Unique selector for a tab/restore target: id/desc/text/cls+text first, then
+ * the node bounds. AxSelect.find is the matcher `resolveCandidates` uses; the
+ * key/sid identity check keeps a duplicate label from selecting a sibling.
+ */
+function uniqueTabSelector(tree: TreeInfo, node: UiNode): Selector {
+  const attempts: Selector[] = [];
+  if (node.id !== "") attempts.push([{ id: node.id }]);
+  if (node.desc !== "") attempts.push([{ desc: node.desc }]);
+  if (node.text !== "") attempts.push([{ text: node.text }]);
+  attempts.push([{ cls: node.cls, ...(node.text !== "" ? { text: node.text } : {}) }]);
+  attempts.push([{ cls: node.cls, boundsInside: node.bounds }]);
+  for (const selector of attempts) {
+    const matches = AxSelect.find(tree.root, selector, { limit: 2 });
+    if (matches.length !== 1) continue;
+    const match = matches[0]!;
+    if (match.node.key === node.key || (node.sid !== "" && match.node.sid === node.sid)) return selector;
+  }
+  return [{ cls: node.cls, boundsInside: node.bounds }];
+}
+
+/**
+ * Bounded tab/segment exploration: click up to two unselected tab controls that
+ * sit next to a selected sibling, look for `query` on each reached screen, and
+ * restore the original tab when nothing matches. Returns the attempts and the
+ * executed switch steps on the first screen that reveals the target, or null
+ * after best-effort restore.
+ */
+async function exploreTabs(
+  client: BridgeClient,
+  tree: TreeInfo,
+  query: string,
+  action: "click" | "long" | "type" | "wait",
+  opts: TabExploreOptions,
+  warnings: string[],
+): Promise<{ tree: TreeInfo; attempts: Attempt[]; flowSteps: FlowStep[] } | null> {
+  interface Candidate {
+    node: UiNode;
+    selector: Selector;
+    selectedSibling: UiNode | null;
+  }
+  const candidates: Candidate[] = [];
+  const seen = new Set<string>();
+  const visit = (node: UiNode, siblings: UiNode[]): void => {
+    const selectedSibling = siblings.find((sibling) => sibling !== node && sibling.selected) ?? null;
+    const segment =
+      node.selected === false &&
+      node.clickable &&
+      (node.text !== "" || node.desc !== "") &&
+      selectedSibling !== null;
+    if (
+      node.enabled &&
+      node.clickable &&
+      !node.selected &&
+      (roleOf(node) === "tab" || segment) &&
+      node.pkg === tree.pkg &&
+      !isCrawlerUnsafeLabel(node.text, node.desc, node.id)
+    ) {
+      const id = node.sid !== "" ? node.sid : node.key;
+      if (!seen.has(id)) {
+        seen.add(id);
+        candidates.push({ node, selector: uniqueTabSelector(tree, node), selectedSibling });
+      }
+    }
+    for (const child of node.children) visit(child, node.children);
+  };
+  visit(tree.root, []);
+  if (candidates.length === 0) return null;
+  const pending = candidates.slice(0, 2);
+  const original = pending.find((entry) => entry.selectedSibling !== null)?.selectedSibling ?? null;
+  const originalSelector =
+    original === null || isCrawlerUnsafeLabel(original.text, original.desc, original.id)
+      ? null
+      : uniqueTabSelector(tree, original);
+  const tabFlowSteps: FlowStep[] = [];
+  let touched = false;
+  const restore = async (): Promise<void> => {
+    if (!touched) return;
+    try {
+      const current = await dumpTree(client);
+      if (originalSelector !== null && original !== null) {
+        const matches = AxSelect.find(current.root, originalSelector, { limit: 2 });
+        const match = matches.length === 1 ? matches[0]!.node : null;
+        const same =
+          match !== null &&
+          (match.key === original.key || (original.sid !== "" && match.sid === original.sid));
+        if (match !== null && same) {
+          opts.beforeAct?.({
+            action: "click",
+            target: (original.text || original.desc || "").trim(),
+            selector: originalSelector,
+            node: match,
+          });
+          opts.aborted?.();
+          opts.scrollAction();
+          await clickMatch(client, originalSelector, {
+            expectedPkg: current.pkg,
+            timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
+          });
+          return;
+        }
+      }
+      if (current.hash !== tree.hash || current.pkg !== tree.pkg) {
+        opts.aborted?.();
+        opts.scrollAction();
+        await pressKey(client, "back");
+      }
+    } catch (err) {
+      // Budget, abort, and hook failures must surface; stale controls are best effort.
+      if (err instanceof DoAbort || !(err instanceof OpError)) throw err;
+    }
+  };
+  try {
+    for (const candidate of pending) {
+      opts.aborted?.();
+      if (Date.now() >= opts.deadline) {
+        throw new DoAbort(4, `timeout while exploring tabs for ${JSON.stringify(query)}`);
+      }
+      const label = (candidate.node.text || candidate.node.desc || "").trim();
+      const selector = candidate.selector;
+      const beforeTabTree = await dumpTree(client);
+      if (AxSelect.first(beforeTabTree.root, selector) === null) continue;
+      opts.beforeAct?.({ action: "click", target: label, selector, node: candidate.node });
+      opts.aborted?.();
+      opts.scrollAction();
+      touched = true;
+      const before = snapshot(beforeTabTree);
+      try {
+        await clickMatch(client, selector, {
+          expectedPkg: beforeTabTree.pkg,
+          timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
+        });
+      } catch (err) {
+        if (!(err instanceof OpError)) throw err;
+        warnings.push(`explore: could not switch tab ${JSON.stringify(label)}: ${err.message}`);
+        continue;
+      }
+      const outcome = await pollForChange(client, before, selector, true, opts.deadline, opts.aborted);
+      if (outcome.tree.pkg !== beforeTabTree.pkg) {
+        warnings.push(
+          `explore: tab ${JSON.stringify(label)} left package ${JSON.stringify(beforeTabTree.pkg)} for ${JSON.stringify(outcome.tree.pkg)}`,
+        );
+        try {
+          opts.aborted?.();
+          opts.scrollAction();
+          await pressKey(client, "back");
+        } catch (err) {
+          if (err instanceof DoAbort || !(err instanceof OpError)) throw err;
+        }
+        return null;
+      }
+      if (!outcome.changed) {
+        warnings.push(`explore: tab ${JSON.stringify(label)} did not change the screen`);
+        continue;
+      }
+      tabFlowSteps.push({ click: { sel: selector } });
+      opts.onTransition?.(beforeTabTree, outcome.tree, {
+        action: "click",
+        selector,
+        target: label,
+        gid: candidate.node.gid,
+      });
+      warnings.push(`explore: switched tab ${JSON.stringify(label)}`);
+      const targets = new Map<string, ResolvedTarget | null>();
+      const analysis = analyzeTree(outcome.tree, { query, hints: false });
+      const resolved = resolveCandidates(outcome.tree, {
+        query,
+        action,
+        strict: opts.strict !== false,
+        first: opts.first === true,
+        analysis,
+        targets,
+        ...(opts.sid === undefined ? {} : { sid: opts.sid }),
+        ...(opts.node === undefined ? {} : { node: opts.node }),
+      });
+      if (resolved.ambiguous && opts.first !== true) continue;
+      let attempts = buildAttempts(outcome.tree, analysis.matches, action, targets);
+      if (resolved.candidate) {
+        const chosen = resolved.candidate;
+        const primaryAttempt: Attempt = {
+          selector: chosen.selector,
+          unique: true,
+          matchKey: chosen.matchNode.key,
+          warnings: resolved.ambiguous ? ["ambiguous target; acted on the top candidate (--first)"] : [],
+          target: chosen.node,
+          direct: chosen.node.key === chosen.matchNode.key,
+          area: boundsArea(chosen.node.bounds),
+        };
+        attempts = [primaryAttempt, ...attempts.filter((entry) => entry.matchKey !== chosen.matchNode.key)];
+      }
+      if (attempts.length > 0) return { tree: outcome.tree, attempts, flowSteps: [...tabFlowSteps] };
+    }
+  } catch (err) {
+    await restore();
+    throw err;
+  }
+  await restore();
+  return null;
+}
+
 async function locate(
   client: BridgeClient,
   query: string,
@@ -955,6 +1188,12 @@ async function locate(
     graphNavigate?: (tree: TreeInfo, query: string) => Promise<TreeInfo | null>;
     /** Caller's scope-check tree, so the first search round trip is not a second dump. */
     initialTree?: TreeInfo;
+    /** Set false to skip bounded tab/segment exploration on hard not-found. */
+    exploreTabs?: boolean;
+    /** Receives graph edges discovered while exploring tabs. */
+    onTransition?: (before: TreeInfo, after: TreeInfo, step: Parameters<GraphRecorder["recordTransition"]>[2]) => void;
+    /** Observes automatic exploration/restore clicks before they execute. */
+    beforeAct?: NonNullable<DoOptions["beforeAct"]>;
   },
 ): Promise<Located> {
   const warnings: string[] = [];
@@ -1026,6 +1265,42 @@ async function locate(
           await rollback();
           throw err;
         }
+      }
+    }
+    if (
+      opts.explore === true &&
+      opts.exploreTabs !== false &&
+      opts.within === undefined &&
+      !opts.locked &&
+      action !== "wait" &&
+      analyzeTree(tree, { query, hints: false }).matches.length === 0
+    ) {
+      const found = await exploreTabs(
+        client,
+        tree,
+        query,
+        action,
+        {
+          deadline: opts.deadline,
+          scrollAction: opts.scrollAction,
+          ...(opts.aborted === undefined ? {} : { aborted: opts.aborted }),
+          strict: opts.strict,
+          first: opts.first,
+          ...(opts.sid === undefined ? {} : { sid: opts.sid }),
+          ...(opts.node === undefined ? {} : { node: opts.node }),
+          ...(opts.onTransition === undefined ? {} : { onTransition: opts.onTransition }),
+          ...(opts.beforeAct === undefined ? {} : { beforeAct: opts.beforeAct }),
+        },
+        warnings,
+      );
+      if (found !== null) {
+        return {
+          tree: found.tree,
+          attempts: found.attempts,
+          scrolls,
+          warnings,
+          ...(found.flowSteps.length === 0 ? {} : { flowSteps: found.flowSteps }),
+        };
       }
     }
     await rollback();
@@ -1720,6 +1995,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         ...(options.node === undefined ? {} : { node: options.node }),
         explore: options.explore !== false,
         graphNavigate,
+        onTransition: recordTransition,
+        beforeAct: callBeforeAct,
         aborted: checkAborted,
         warn: (message: string) => {
           failureWarnings.push(message);
@@ -1763,6 +2040,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             ...(scopeTree === undefined ? {} : { initialTree: scopeTree }),
           });
           stepWarnings.push(...located.warnings);
+          if (located.flowSteps !== undefined) flowSteps.push(...located.flowSteps);
           const primary = located.attempts[0];
           if (!primary) throw new DoAbort(1, `not found: ${JSON.stringify(query)}`);
           // Fall back to other matches only in --first mode; otherwise keep
@@ -1841,7 +2119,14 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             const before = snapshot(currentTree);
             const beforePresent = AxSelect.first(currentTree.root, choice.selector) !== null;
             if (originPkg === "" && currentTree.pkg !== "") originPkg = currentTree.pkg;
-            const visualCrop = options.visual === true ? visualCropFor(liveTarget, currentTree) : undefined;
+            const autoVisual =
+              options.visual === undefined &&
+              segment.action === "click" &&
+              options.explore !== false &&
+              !locked &&
+              isVisualFallbackCandidate(liveTarget);
+            const visualCrop =
+              options.visual === true || autoVisual ? visualCropFor(liveTarget, currentTree) : undefined;
             const beforeShot = visualCrop ? await screenshot(client, { crop: visualCrop }).catch(() => null) : null;
             if (options.beforeAct !== undefined) {
               callBeforeAct({
@@ -1861,11 +2146,14 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             }
             const outcome = await pollForChange(client, before, choice.selector, beforePresent, deadline, checkAborted);
             verified = outcome.changed;
-            if (!verified && beforeShot !== null && visualCrop !== undefined) {
+            if (!verified && beforeShot !== null && beforeShot.png.length > 0 && visualCrop !== undefined) {
+              await idle(client, { timeoutMs: 250, quietMs: 80 }).catch(() => {});
               const afterShot = await screenshot(client, { crop: visualCrop }).catch(() => null);
-              if (afterShot !== null && afterShot.png !== beforeShot.png) {
+              if (afterShot !== null && afterShot.png.length > 0 && afterShot.png !== beforeShot.png) {
                 verified = true;
-                stepWarnings.push("verified by visual bounds diff");
+                stepWarnings.push(
+                  autoVisual ? "verified by visual bounds diff (auto fallback)" : "verified by visual bounds diff",
+                );
               }
             }
             flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
@@ -1907,6 +2195,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               ...(scopeTree === undefined ? {} : { initialTree: scopeTree }),
             });
             stepWarnings.push(...located.warnings);
+            if (located.flowSteps !== undefined) flowSteps.push(...located.flowSteps);
             const primary = located.attempts[0];
             if (!primary) throw new DoAbort(1, `not found: ${JSON.stringify(query)}`);
             choices.push({ selector: primary.selector, target: primary.target });

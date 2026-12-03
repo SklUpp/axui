@@ -1929,6 +1929,556 @@ describe("visual diff and graph detour navigation", () => {
     expect(result.steps[0]?.warnings?.some((w) => w.includes("visual bounds diff"))).toBe(true);
   }, 15000);
 
+  test("auto-verifies a custom checkbox click when --visual is not set", async () => {
+    const custom = uiNode({
+      cls: "android.view.View",
+      desc: "Custom checkbox control",
+      clickable: true,
+      bounds: [100, 300, 200, 400],
+    });
+    const tree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [custom]), "h-static");
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    let shots = 0;
+    class AutoVisualClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "screenshot") {
+          shots += 1;
+          const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, device.clicks.length]).toString(
+            "base64",
+          );
+          const raw = (args ?? {}) as Record<string, unknown>;
+          return { ok: true, value: { png, width: 100, height: 100, scale: 1, bytes: 9, seq: shots, crop: raw.crop }, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    const result = await runDo(new AutoVisualClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Custom checkbox control",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.steps[0]?.verified).toBe(true);
+    expect(result.steps[0]?.warnings?.some((w) => w.includes("auto fallback"))).toBe(true);
+    expect(shots).toBe(2);
+  }, 15000);
+
+  test("auto-visual leaves ordinary labeled buttons on the strict tree path", async () => {
+    const btn = uiNode({ cls: "android.widget.Button", text: "Continue", clickable: true, bounds: [100, 200, 400, 300] });
+    const tree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [btn]), "h-static");
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    let shots = 0;
+    class NoShotClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "screenshot") {
+          shots += 1;
+          const png = Buffer.alloc(9).toString("base64");
+          return { ok: true, value: { png, width: 100, height: 100, scale: 1, bytes: 9, seq: shots }, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    const result = await runDo(new NoShotClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Continue",
+      timeoutMs: 6000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.errors?.join(" ")).toContain("unverified");
+    expect(shots).toBe(0);
+  }, 15000);
+
+  test("--no-visual never captures even for a custom control", async () => {
+    const custom = uiNode({
+      cls: "android.view.View",
+      desc: "Custom checkbox control",
+      clickable: true,
+      bounds: [100, 300, 200, 400],
+    });
+    const tree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [custom]), "h-static");
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    let shots = 0;
+    class NoShotClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "screenshot") {
+          shots += 1;
+          const png = Buffer.alloc(9).toString("base64");
+          return { ok: true, value: { png, width: 100, height: 100, scale: 1, bytes: 9, seq: shots }, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    const result = await runDo(new NoShotClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Custom checkbox control",
+      visual: false,
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(shots).toBe(0);
+  }, 15000);
+
+  test("ordinary empty-onClick button still fails when --visual PNG does not change", async () => {
+    const btn = uiNode({ cls: "android.widget.Button", text: "Continue", clickable: true, bounds: [100, 200, 400, 300] });
+    const tree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [btn]), "h-static");
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    let shots = 0;
+    class SamePngClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "screenshot") {
+          shots += 1;
+          const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString("base64");
+          const raw = (args ?? {}) as Record<string, unknown>;
+          return { ok: true, value: { png, width: 100, height: 100, scale: 1, bytes: 9, seq: shots, crop: raw.crop }, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    const result = await runDo(new SamePngClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Continue",
+      visual: true,
+      timeoutMs: 6000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.errors?.join(" ")).toContain("unverified");
+    expect(shots).toBeGreaterThanOrEqual(2);
+  }, 15000);
+
+  test("--explore switches to an unselected tab when the target lives there", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const homeBody = uiNode({ cls: "android.widget.TextView", text: "Welcome", bounds: [100, 400, 500, 460] });
+    const exportBtn = uiNode({ cls: "android.widget.Button", text: "Export", clickable: true, bounds: [100, 500, 500, 600] });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab, homeBody]),
+      "h-home",
+    );
+    const settingsTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab, exportBtn]),
+      "h-settings",
+    );
+    const exportedTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+        homeTab,
+        settingsTab,
+        uiNode({ cls: "android.widget.TextView", text: "Exported", bounds: [100, 500, 500, 600] }),
+      ]),
+      "h-exported",
+    );
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    const exportKey = exportBtn.key;
+    device.onClick = (key) => {
+      if (device.tree.hash === "h-home" && key === settingsTab.key) device.tree = settingsTree;
+      else if (device.tree.hash === "h-settings" && key === exportKey) device.tree = exportedTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(device.clicks).toContain(settingsTab.key);
+    expect(result.steps[0]?.warnings?.some((w) => w.includes('explore: switched tab "Settings"'))).toBe(true);
+  }, 15000);
+
+  test("--explore never taps crawler-unsafe tabs", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const logoutTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Log out",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const deleteTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Delete",
+      clickable: true,
+      selected: false,
+      bounds: [270, 100, 540, 180],
+    });
+    const tree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, logoutTab, deleteTab]),
+      "h-home",
+    );
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).toHaveLength(0);
+  }, 15000);
+
+  test("--explore presses back when a tab leaves the package", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-home",
+    );
+    const foreignTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-foreign",
+    );
+    foreignTree.pkg = "com.other.app";
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      if (key === settingsTab.key) device.tree = foreignTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 6000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.keys).toContain("back");
+  }, 15000);
+
+  test("--explore restores the original tab after a fruitless switch", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+        homeTab,
+        settingsTab,
+        uiNode({ cls: "android.widget.TextView", text: "Welcome", bounds: [100, 400, 500, 460] }),
+      ]),
+      "h-home",
+    );
+    const settingsTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+        homeTab,
+        settingsTab,
+        uiNode({ cls: "android.widget.TextView", text: "Preferences", bounds: [100, 400, 500, 460] }),
+      ]),
+      "h-settings",
+    );
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      if (key === settingsTab.key) device.tree = settingsTree;
+      else if (key === homeTab.key) device.tree = homeTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).toEqual([settingsTab.key, homeTab.key]);
+    expect(device.tree.hash).toBe("h-home");
+  }, 15000);
+
+  test("--explore picks a unique selector when a safe and an unsafe tab share an id", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      id: "com.example.app:id/tab",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 360, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      id: "com.example.app:id/tab",
+      clickable: true,
+      selected: false,
+      bounds: [360, 100, 720, 180],
+    });
+    const logoutTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Log out",
+      id: "com.example.app:id/tab",
+      clickable: true,
+      selected: false,
+      bounds: [720, 100, 1080, 180],
+    });
+    const exportBtn = uiNode({ cls: "android.widget.Button", text: "Export", clickable: true, bounds: [100, 500, 500, 600] });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab, logoutTab]),
+      "h-home",
+    );
+    const settingsTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab, logoutTab, exportBtn]),
+      "h-settings",
+    );
+    const exportedTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab, logoutTab]),
+      "h-exported",
+    );
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    const exportKey = exportBtn.key;
+    device.onClick = (key) => {
+      if (device.tree.hash === "h-home" && key === settingsTab.key) device.tree = settingsTree;
+      else if (device.tree.hash === "h-settings" && key === exportKey) device.tree = exportedTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(device.clicks[0]).toBe(settingsTab.key);
+    expect(device.clicks).not.toContain(logoutTab.key);
+  }, 15000);
+
+  test("beforeAct veto stops an exploratory tab click", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const tree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-home",
+    );
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    const veto = new Error("veto tab");
+    await expect(
+      runDo(stubClient(device), {
+        goal: "click Export",
+        timeoutMs: 4000,
+        maxScroll: 0,
+        maxRecover: 0,
+        beforeAct: () => {
+          throw veto;
+        },
+      }),
+    ).rejects.toThrow("veto tab");
+    expect(device.clicks).toHaveLength(0);
+  }, 15000);
+
+  test("restore skips a crawler-unsafe original tab and presses back", async () => {
+    const deleteTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Delete",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [deleteTab, settingsTab]),
+      "h-home",
+    );
+    const settingsTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [deleteTab, settingsTab]),
+      "h-settings",
+    );
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      if (key === settingsTab.key) device.tree = settingsTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).toEqual([settingsTab.key]);
+    expect(device.keys).toContain("back");
+  }, 15000);
+
+  test("maxActions budget blocks an uncounted restore click", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-home",
+    );
+    const settingsTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-settings",
+    );
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      if (key === settingsTab.key) device.tree = settingsTree;
+      else if (key === homeTab.key) device.tree = homeTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+      maxActions: 1,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("budget");
+    expect(device.clicks).toEqual([settingsTab.key]);
+  }, 15000);
+
+  test("foreground package drift blocks the exploratory tab click", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const tree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-home",
+    );
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    class DriftClient extends BridgeClient {
+      private dumps = 0;
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        const res = await stubClient(device).call(op, args);
+        if (op === "tree") {
+          this.dumps += 1;
+          if (this.dumps >= 4 && res.ok && res.value !== undefined) {
+            const value = structuredClone(res.value) as TreeInfo;
+            value.pkg = "com.other.app";
+            return { ...res, value };
+          }
+        }
+        return res;
+      }
+    }
+    const result = await runDo(new DriftClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).not.toContain(settingsTab.key);
+  }, 15000);
+
+  test("flow replay contains the explored tab click", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const exportBtn = uiNode({ cls: "android.widget.Button", text: "Export", clickable: true, bounds: [100, 500, 500, 600] });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-home",
+    );
+    const settingsTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab, exportBtn]),
+      "h-settings",
+    );
+    const exportedTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-exported",
+    );
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    const exportKey = exportBtn.key;
+    device.onClick = (key) => {
+      if (device.tree.hash === "h-home" && key === settingsTab.key) device.tree = settingsTree;
+      else if (device.tree.hash === "h-settings" && key === exportKey) device.tree = exportedTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.flow.steps[0]).toEqual({ click: { sel: [{ text: "Settings" }] } });
+    expect(JSON.stringify(result.flow.steps[1])).toContain("Export");
+  }, 15000);
+
   test("follows a recorded graph click edge when target is absent on the current screen", async () => {
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-detour-"));
     const tabBtn = uiNode({
