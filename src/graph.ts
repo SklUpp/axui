@@ -17,6 +17,7 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
+  type Stats,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve as resolvePath, sep } from "node:path";
@@ -101,7 +102,7 @@ function androidSandboxRoot(): string | undefined {
 }
 
 /** The leaf graph directory must stay private to the current user. */
-function assertLeafDir(entry: ReturnType<typeof lstatSync>, label: string): void {
+function assertLeafDir(entry: Stats, label: string): void {
   if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${label}`);
   const uid = process.getuid?.();
   if (uid !== undefined && entry.uid !== uid) throw new Error(`graph directory not owned by user: ${label}`);
@@ -109,7 +110,7 @@ function assertLeafDir(entry: ReturnType<typeof lstatSync>, label: string): void
 }
 
 /** Ancestors may be standard 0755, but never group/world-writable or symlinked. */
-function assertSafeAncestor(entry: ReturnType<typeof lstatSync>, label: string): void {
+function assertSafeAncestor(entry: Stats, label: string): void {
   if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${label}`);
   const mode = entry.mode & 0o7777;
   if (entry.uid === 0 && (mode & 0o1000) !== 0) return;
