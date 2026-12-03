@@ -199,6 +199,7 @@ export const SCHEMA: SchemaDoc = {
       summary: "Perform one action on a target, or run an ordered step batch.",
       usage:
         'ax act <action> [--node K | --sid S | --gid G | --text/--desc/--id/--cls/--role S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--gone-gid G] [--appear S] [--verify-pkg P] [--first] [--timeout 5000] [--json]\n' +
+        'ax act scrollUntil [--node K | --sid S] [--direction up|down|left|right] [--max-scrolls 5] [--text S] [--text-contains S] [--desc S] [--desc-contains S] [--id S] [--timeout 5000] [--json]\n' +
         "ax act --steps '<json|@file|->' [--json]",
       mutates: true,
       flags: [
@@ -225,6 +226,9 @@ export const SCHEMA: SchemaDoc = {
         { name: "appear", type: "string", note: "verification: this text must appear" },
         { name: "verify-pkg", type: "string", note: "verification: foreground package" },
         { name: "first", type: "boolean", note: "act on the first match when a selector is ambiguous" },
+        { name: "max-scrolls", type: "number", default: 5, note: "scrollUntil: scroll budget (1..25)" },
+        { name: "text-contains", type: "string", note: "scrollUntil: text substring predicate" },
+        { name: "desc-contains", type: "string", note: "scrollUntil: description substring predicate" },
         { name: "timeout", type: "number", default: 5000 },
         { name: "steps", type: "string", note: "JSON batch steps, @file, or - for stdin" },
         { name: "idem", type: "string", note: "device-side idempotency key for act-based actions" },

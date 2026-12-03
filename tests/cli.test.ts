@@ -197,6 +197,71 @@ describe("ax CLI", () => {
     expect(fake.state.lastAction).toBeNull();
   });
 
+  test("act scrollUntil finds a row revealed by scrolling", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const result = await runCli(
+      ["act", "scrollUntil", "--node", "0.4", "--text-contains", "Hidden", "--direction", "down", "--max-scrolls", "2", "--json"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc).toMatchObject({ ok: true, action: "scrollUntil", found: true, scrolls: 1 });
+    expect(obj(doc.node).text).toBe("Hidden action");
+    expect(obj(doc.observed).pkg).toBe(PKG);
+    expect(fake.state.swipes).toBe(1);
+    expect(fake.state.lastAction).toBe("scrollUntil:forward");
+  });
+
+  test("act scrollUntil reports not_found and gates its flags to the action", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+
+    const missing = await runCli(
+      ["act", "scrollUntil", "--text", "No such row", "--max-scrolls", "1", "--json"],
+      env,
+    );
+    expect(missing.code).toBe(1);
+    expect(obj(JSON.parse(missing.stdout)).code).toBe("not_found");
+
+    const forbidden = await runCli(["act", "click", "--text", "Login", "--desc-contains", "x"], env);
+    expect(forbidden.code).toBe(2);
+    expect(forbidden.stderr).toContain("only valid for scrollUntil");
+
+    const noPredicate = await runCli(["act", "scrollUntil", "--sid", "abc"], env);
+    expect(noPredicate.code).toBe(2);
+    expect(noPredicate.stderr).toContain("at least one");
+  });
+
+  test("act scrollUntil honors --appear verification", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const failed = await runCli(
+      [
+        "act",
+        "scrollUntil",
+        "--text-contains",
+        "Hidden",
+        "--appear",
+        "definitely-absent",
+        "--timeout",
+        "200",
+        "--json",
+      ],
+      env,
+    );
+    expect(failed.code).toBe(5);
+    const doc = obj(JSON.parse(failed.stdout));
+    expect(doc).toMatchObject({
+      ok: false,
+      action: "scrollUntil",
+      found: true,
+      scrolls: 1,
+      verified: false,
+      code: "assertion",
+    });
+  });
+
   test("type --key targets an editable node directly", async () => {
     const fake = await bridge();
     const env = envFor(fake);

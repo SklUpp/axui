@@ -41,6 +41,7 @@ import {
   launchApp,
   pressKey,
   screenshot,
+  scrollUntil,
   sleep,
   swipe,
   treeQuery,
@@ -90,6 +91,7 @@ import type {
   KeyName,
   LockState,
   ScrollDirection,
+  ScrollUntilArgs,
   Selector,
   TreeInfo,
   UiNode,
@@ -1604,6 +1606,13 @@ async function cmdAct(rest: string[]): Promise<number> {
   if (parsed.positionals.length > 2 || (parsed.positionals.length === 2 && action !== "key")) {
     throw new UsageError(`unexpected argument ${parsed.positionals[2] ?? parsed.positionals[1]}`);
   }
+  if (action !== "scrollUntil") {
+    for (const name of ["max-scrolls", "text-contains", "desc-contains"] as const) {
+      if (flagValue(parsed.flags, name) !== undefined) {
+        throw new UsageError(`--${name} is only valid for scrollUntil`);
+      }
+    }
+  }
 
   const nodeKey = flagValue(parsed.flags, "node");
   const sid = flagValue(parsed.flags, "sid");
@@ -1649,6 +1658,61 @@ async function cmdAct(rest: string[]): Promise<number> {
       throw new UsageError(`--gid is not valid for ${action}`);
     }
   }
+  if (action === "scrollUntil") {
+    if (gid !== undefined) throw new UsageError("--gid is not valid for scrollUntil");
+    if (atRaw !== undefined) throw new UsageError("--at is not valid for scrollUntil");
+    if (flagValue(parsed.flags, "cls") !== undefined) throw new UsageError("--cls is not valid for scrollUntil");
+    if (flagValue(parsed.flags, "role") !== undefined) throw new UsageError("--role is not valid for scrollUntil");
+    if (nodeKey !== undefined && sid !== undefined) {
+      throw new UsageError("scrollUntil takes --node or --sid, not both");
+    }
+    const directionRaw = flagValue(parsed.flags, "direction") ?? "down";
+    const direction = SCROLL_BY_DIRECTION[directionRaw];
+    if (!direction) throw new UsageError("--direction expects up, down, left, or right");
+    const maxScrolls = intFlag(parsed.flags, "max-scrolls", 5) ?? 5;
+    if (maxScrolls < 1 || maxScrolls > 25) {
+      throw new UsageError("--max-scrolls must be an integer from 1 to 25");
+    }
+    const args: ScrollUntilArgs = { direction, maxScrolls };
+    if (nodeKey !== undefined) args.key = nodeKey;
+    if (sid !== undefined) args.sid = sid;
+    const predicates = [
+      ["text", "text"],
+      ["desc", "desc"],
+      ["id", "id"],
+      ["text-contains", "textContains"],
+      ["desc-contains", "descContains"],
+    ] as const;
+    for (const [flag, field] of predicates) {
+      const value = flagValue(parsed.flags, flag);
+      if (value === "") throw new UsageError(`--${flag} needs a value`);
+      if (value !== undefined) args[field] = value;
+    }
+    if (
+      args.text === undefined &&
+      args.desc === undefined &&
+      args.id === undefined &&
+      args.textContains === undefined &&
+      args.descContains === undefined
+    ) {
+      throw new UsageError("scrollUntil needs at least one of --text, --desc, --id, --text-contains, --desc-contains");
+    }
+    const explicitTimeout = flagValue(parsed.flags, "timeout") !== undefined;
+    const res = await scrollUntil(client, args, explicitTimeout ? { timeoutMs } : {});
+    if (!res.found) {
+      throw new OpError("not_found", `no match after ${res.scrolls} scrolls`);
+    }
+    return emitAction(
+      client,
+      json,
+      "scrollUntil",
+      { found: true, scrolls: res.scrolls, node: res.node, observed: res.observed },
+      verification,
+      timeoutMs,
+      `scrollUntil found ${res.node?.key ?? "node"} after ${res.scrolls} scrolls`,
+    );
+  }
+
   const deviceAct = deviceAction[action];
   if (deviceAct !== undefined) {
     if (atRaw !== undefined) {

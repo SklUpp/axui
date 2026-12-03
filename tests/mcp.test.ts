@@ -411,6 +411,8 @@ describe("ax mcp server", () => {
     const actInput = obj(obj(byName.get("ax_act")?.inputSchema).properties);
     expect(actInput.xy).toBeUndefined();
     expect(actInput.confirm).toBeDefined();
+    expect(actInput.maxScrolls).toBeDefined();
+    expect(list(obj(actInput.action).enum)).toContain("scrollUntil");
     expect(obj(obj(byName.get("ax_inspect")?.inputSchema).properties).since).toBeDefined();
     expect(obj(byName.get("ax_inspect")?.annotations).readOnlyHint).toBe(true);
     expect(obj(byName.get("ax_screenshot")?.annotations).readOnlyHint).toBe(true);
@@ -1436,6 +1438,121 @@ describe("ax_act verify placement", () => {
   }, 20000);
 });
 
+describe("ax_act scrollUntil", () => {
+  test("finds an offscreen row and reports scrolls in the output schema", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const listed = await session.request(1, "tools/list");
+    const schemas = new Map(
+      list(obj(listed.result).tools).map((entry) => {
+        const tool = obj(entry);
+        return [String(tool.name), obj(tool.outputSchema)] as const;
+      }),
+    );
+
+    const value = obj(
+      (await session.callTool(2, "ax_act", {
+        action: "scrollUntil",
+        target: { textContains: "Hidden" },
+        maxScrolls: 2,
+      })).structuredContent,
+    );
+    expect(value).toMatchObject({ ok: true, action: "scrollUntil", verified: true, found: true, scrolls: 1 });
+    expect(obj(value.observed).pkg).toBe(PKG);
+    expect(typeof value.key).toBe("string");
+    expect(fake.state.swipes).toBe(1);
+    const schema = obj(schemas.get("ax_act"));
+    expect(validateAgainst(value, schema, schema)).toBeNull();
+
+    const missing = await session.callTool(3, "ax_act", {
+      action: "scrollUntil",
+      target: { descContains: "No such row" },
+      maxScrolls: 1,
+    });
+    expect(missing.isError).toBe(true);
+    expect(obj(missing.structuredContent)).toMatchObject({
+      ok: false,
+      action: "scrollUntil",
+      code: "not_found",
+    });
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("accepts a container key and rejects unsupported targets and budgets", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+
+    const found = obj(
+      (await session.callTool(1, "ax_act", {
+        action: "scrollUntil",
+        key: "0.4",
+        target: { text: "Hidden action" },
+        direction: "down",
+        maxScrolls: 1,
+      })).structuredContent,
+    );
+    expect(found).toMatchObject({ found: true, scrolls: 1 });
+    expect(fake.state.lastAction).toBe("scrollUntil:forward");
+
+    const invalid = [
+      { target: { key: "0.4", text: "x" } },
+      { target: { gid: "abcdef123456", text: "x" } },
+      { target: { cls: "android.widget.TextView", text: "x" } },
+      { target: { text: "" } },
+      { target: {} },
+      { target: { text: "x" }, maxScrolls: 26 },
+      { target: { text: "x" }, direction: "sideways" },
+    ];
+    let id = 2;
+    for (const args of invalid) {
+      const result = await session.callTool(id++, "ax_act", { action: "scrollUntil", ...args });
+      expect(result.isError).toBe(true);
+      const body = obj(JSON.parse(String(obj(list(result.content)[0]).text)));
+      expect(body.code).toBe("bad_request");
+    }
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
+
+describe("ax_act selector contains clauses", () => {
+  test("resolves textContains/descContains and rejects empty values", async () => {
+    const fake = await bridge();
+    fake.state.fields.username = "bob";
+    const session = await initialized(fake);
+
+    const waited = obj(
+      (await session.callTool(1, "ax_act", {
+        action: "wait",
+        target: { descContains: "unicod" },
+        timeoutMs: 1000,
+      })).structuredContent,
+    );
+    expect(waited.found).toBe(true);
+
+    const clicked = await session.callTool(2, "ax_act", {
+      action: "click",
+      target: { textContains: "Logi" },
+    });
+    expect(clicked.isError).toBe(false);
+    expect(obj(clicked.structuredContent).ok).toBe(true);
+    expect(fake.state.screen).toBe("welcome");
+
+    const invalidTargets: Record<string, unknown>[] = [
+      { textContains: "" },
+      { descContains: "" },
+      { selector: [{ text: "Login" }], textContains: "L" },
+    ];
+    let id = 3;
+    for (const target of invalidTargets) {
+      const result = await session.callTool(id++, "ax_act", { action: "click", target });
+      expect(result.isError).toBe(true);
+      const body = obj(JSON.parse(String(obj(list(result.content)[0]).text)));
+      expect(body.code).toBe("bad_request");
+    }
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
+
 describe("gid targets, single-dump gates, and URI launch", () => {
   function gidAt(screen: FakeState["screen"], index: number): string {
     return buildTree(createFakeState({ screen }), false).root.children[index]?.gid ?? "";
@@ -1616,6 +1733,70 @@ describe("ax_graph_path", () => {
     expect(obj(steps[0].action)).toEqual({ kind: "click", gid: "abc123" });
     expect(obj(value.untrusted).provenance).toBe("device-ui");
     expect(list(obj(value.untrusted).fields)).toEqual(["pkg", "device", "steps"]);
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
+  test("emitFlow attaches the verbatim path flow and marks it untrusted", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    const fixture = graphFixture("device-1", PKG);
+    fixture.screens[0].nodes = [
+      {
+        gid: "abc123",
+        role: "button",
+        cls: "android.widget.Button",
+        id: "",
+        label: "Save\nDraft",
+        clickable: true,
+        longClickable: false,
+        scrollable: false,
+        editable: false,
+        depth: 1,
+      },
+    ];
+    saveGraph(fixture, { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+    const listed = await session.request(1, "tools/list");
+    const schemas = new Map(
+      list(obj(listed.result).tools).map((entry) => {
+        const tool = obj(entry);
+        return [String(tool.name), obj(tool.outputSchema)] as const;
+      }),
+    );
+
+    const result = await session.callTool(2, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      fromScreenId: "screen-a",
+      toScreenId: "screen-b",
+      emitFlow: true,
+    });
+    expect(result.isError).toBe(false);
+    const value = obj(result.structuredContent);
+    const flow = obj(value.flow);
+    expect(flow.name).toBe(`graph path ${PKG}`);
+    expect(obj(list(flow.steps)[0])).toEqual({ launch: { app: PKG } });
+    const click = obj(list(flow.steps)[1]).click;
+    const selector = list(obj(click).sel).map(obj);
+    // pathToFlow output is verbatim: the control character survives, unlike sanitized device text.
+    expect(selector[0]?.text).toBe("Save\nDraft");
+    expect(sanitizeDeviceText("Save\nDraft")).toBe("Save Draft");
+    expect(list(obj(value.untrusted).fields)).toContain("flow");
+    const schema = obj(schemas.get("ax_graph_path"));
+    expect(validateAgainst(value, schema, schema)).toBeNull();
+
+    const miss = await session.callTool(3, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      fromScreenId: "screen-a",
+      query: "no-such-control",
+      emitFlow: true,
+    });
+    expect(miss.isError).toBe(false);
+    const missValue = obj(miss.structuredContent);
+    expect(missValue.flow).toBeUndefined();
+    expect(list(obj(missValue.untrusted).fields)).not.toContain("flow");
     expect(await session.end()).toBe(0);
     rmSync(dir, { recursive: true, force: true });
   }, 20000);

@@ -24,6 +24,7 @@ import {
   pressKey,
   resolveAppPackage,
   screenshot,
+  scrollUntil,
   sleep,
   swipe,
   swipePoints,
@@ -45,6 +46,7 @@ import { buildScreen, type BriefNode } from "./screen.ts";
 import {
   graphScreenIdOf,
   loadGraphByKeys,
+  pathToFlow,
   peekClientGraph,
   resolveAppVersion,
   resolveDeviceKey,
@@ -65,6 +67,7 @@ import type {
   KeyName,
   LockState,
   ScrollDirection,
+  ScrollUntilArgs,
   Selector,
   TreeInfo,
   UiNode,
@@ -112,6 +115,7 @@ const ACT_ACTIONS = [
   "swipe",
   "key",
   "scroll",
+  "scrollUntil",
   "check",
   "uncheck",
   "imeEnter",
@@ -213,7 +217,9 @@ const TARGET_SCHEMA = objectSchema({
   gid: STRING,
   selector: SELECTOR_SCHEMA,
   text: STRING,
+  textContains: STRING,
   desc: STRING,
+  descContains: STRING,
   id: STRING,
   cls: STRING,
   clickable: BOOLEAN,
@@ -359,6 +365,7 @@ const ACT_SCHEMA = objectSchema(
     ms: INTEGER,
     direction: STRING,
     found: BOOLEAN,
+    scrolls: INTEGER,
     code: STRING,
     error: STRING,
     candidates: { type: "array", items: CANDIDATE_SCHEMA },
@@ -557,6 +564,7 @@ const GRAPH_PATH_SCHEMA = objectSchema(
     query: STRING,
     found: BOOLEAN,
     steps: { type: "array", items: GRAPH_PATH_STEP_SCHEMA },
+    flow: FLOW_JSON_SCHEMA,
     code: STRING,
     exitCode: INTEGER,
     error: STRING,
@@ -621,6 +629,7 @@ const TOOLS: ToolDef[] = [
         confirm: { ...BOOLEAN, description: "Confirm a verified destructive target." },
         inspect: { ...BOOLEAN, description: "Return the post-action screen snapshot." },
         max: { ...INTEGER, description: "Snapshot node cap; default 40." },
+        maxScrolls: { ...INTEGER, description: "scrollUntil scroll budget (1..25); default 5." },
       },
       ["action"],
     ),
@@ -794,6 +803,7 @@ const TOOLS: ToolDef[] = [
       fromScreenId: STRING,
       device: STRING,
       appVersion: { ...STRING, description: "App version fingerprint; skips the apps lookup when known." },
+      emitFlow: { ...BOOLEAN, description: "When a path is found, attach it as runnable Flow JSON." },
     }),
     outputSchema: GRAPH_PATH_SCHEMA,
     annotations: annotations(true, false, true, true),
@@ -894,7 +904,11 @@ function selectorFromArgs(args: Record<string, unknown>): Selector {
     ) {
       throw new OpError("bad_request", "target.selector must be an array of condition objects");
     }
-    if (["text", "desc", "id", "cls", "clickable", "editable", "scrollable"].some((name) => args[name] !== undefined)) {
+    if (
+      ["text", "textContains", "desc", "descContains", "id", "cls", "clickable", "editable", "scrollable"].some(
+        (name) => args[name] !== undefined,
+      )
+    ) {
       throw new OpError("bad_request", "use either target.selector or target fields, not both");
     }
     return rawSelector as Selector;
@@ -902,8 +916,18 @@ function selectorFromArgs(args: Record<string, unknown>): Selector {
   const cond: Condition = {};
   const text = strArg(args, "text");
   if (text !== undefined) cond.text = text;
+  const textContains = strArg(args, "textContains");
+  if (textContains !== undefined) {
+    if (textContains === "") throw new OpError("bad_request", "target.textContains must be a non-empty string");
+    cond.textContains = textContains;
+  }
   const desc = strArg(args, "desc");
   if (desc !== undefined) cond.desc = desc;
+  const descContains = strArg(args, "descContains");
+  if (descContains !== undefined) {
+    if (descContains === "") throw new OpError("bad_request", "target.descContains must be a non-empty string");
+    cond.descContains = descContains;
+  }
   const id = strArg(args, "id");
   if (id !== undefined) cond.id = id;
   const cls = strArg(args, "cls");
@@ -1677,6 +1701,68 @@ async function performAct(
   verify?: ActVerify,
   precheck?: ResolvedPrecheck,
 ): Promise<ActDetail> {
+  if (action === "scrollUntil") {
+    const rawTarget = args.target;
+    if (rawTarget !== undefined && (rawTarget === null || typeof rawTarget !== "object" || Array.isArray(rawTarget))) {
+      throw new OpError("bad_request", "target must be an object");
+    }
+    const targetRec = rawTarget === undefined ? {} : (rawTarget as Record<string, unknown>);
+    const allowed: Record<string, true> = {
+      sid: true,
+      text: true,
+      textContains: true,
+      desc: true,
+      descContains: true,
+      id: true,
+    };
+    for (const name of Object.keys(targetRec)) {
+      if (allowed[name] !== true) {
+        throw new OpError("bad_request", `target.${name} is not supported for scrollUntil`);
+      }
+    }
+    const containerKey = strArg(args, "key");
+    const rawSid = targetRec.sid;
+    if (rawSid !== undefined && (typeof rawSid !== "string" || rawSid === "")) {
+      throw new OpError("bad_request", "target.sid must be a non-empty string");
+    }
+    if (containerKey !== undefined && rawSid !== undefined) {
+      throw new OpError("bad_request", "scrollUntil takes key or target.sid, not both");
+    }
+    const direction = requireScrollDirection(strArg(args, "direction") ?? "forward");
+    const maxScrolls = args.maxScrolls === undefined ? 5 : intArg(args, "maxScrolls");
+    if (maxScrolls === undefined || maxScrolls < 1 || maxScrolls > 25) {
+      throw new OpError("bad_request", "maxScrolls must be an integer from 1 to 25");
+    }
+    const scrollArgs: ScrollUntilArgs = { direction, maxScrolls };
+    if (containerKey !== undefined) scrollArgs.key = containerKey;
+    if (rawSid !== undefined) scrollArgs.sid = rawSid;
+    const predicates = ["text", "textContains", "desc", "descContains", "id"] as const;
+    let predicateCount = 0;
+    for (const name of predicates) {
+      const value = targetRec[name];
+      if (value === undefined) continue;
+      if (typeof value !== "string" || value === "") {
+        throw new OpError("bad_request", `target.${name} must be a non-empty string`);
+      }
+      scrollArgs[name] = value;
+      predicateCount += 1;
+    }
+    if (predicateCount === 0) {
+      throw new OpError(
+        "bad_request",
+        "scrollUntil needs at least one of target.text, target.textContains, target.desc, target.descContains, target.id",
+      );
+    }
+    const timeoutMs = timeoutArg(args, "timeoutMs");
+    const res = await scrollUntil(client, scrollArgs, timeoutMs === undefined ? {} : { timeoutMs });
+    if (!res.found) throw new OpError("not_found", `no match after ${res.scrolls} scrolls`);
+    const detail: Record<string, unknown> = { found: true, scrolls: res.scrolls };
+    if (res.node !== undefined) {
+      detail.key = res.node.key;
+      detail.sid = res.node.sid;
+    }
+    return { detail, observed: { pkg: res.observed.pkg, hash: res.observed.hash } };
+  }
   const target = targetFromArgs(args);
   const detail: Record<string, unknown> = {};
   const first = boolArg(args, "first") === true;
@@ -2819,10 +2905,14 @@ async function callTool(
         found: steps !== null,
         steps: sanitizeStrings(path) as Record<string, unknown>[],
       };
+      if (boolArg(args, "emitFlow") === true && steps !== null) {
+        value.flow = pathToFlow(graph, path);
+      }
       return outcome(markUntrusted(value, [
         "pkg",
         "device",
         ...(path.length > 0 ? ["steps"] : []),
+        ...(value.flow === undefined ? [] : ["flow"]),
       ]));
     }
     default:
