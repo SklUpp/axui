@@ -96,7 +96,8 @@ function resolveTargetFromMatch(tree: TreeInfo, match: MatchInfo): ResolvedTarge
   if (!match.recommended || !match.recommendedKind) return null;
   const node = findByKey(tree.root, match.targetKey);
   if (!node) return null;
-  const chosen = match.candidates.find((entry) => entry.kind === match.recommendedKind);
+  const recommended = JSON.stringify(match.recommended);
+  const chosen = match.candidates.find((entry) => JSON.stringify(entry.sel) === recommended);
   return {
     key: node.key,
     node,
@@ -170,9 +171,10 @@ export interface ResolveOutcome {
   candidates: ResolvedCandidate[];
   ambiguous: boolean;
   scopeMissing: boolean;
+  /** An explicit sid/node/gid matched nodes, but scope rejected every one. */
+  explicitOutOfScope?: boolean;
   observed: Observed;
 }
-
 export class AmbiguousError extends Error {
   readonly code = "ambiguous";
   constructor(
@@ -703,24 +705,50 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
   const explicit = opts.sid !== undefined ? findSid(tree.root, opts.sid) : opts.node !== undefined ? findByKey(tree.root, opts.node) : null;
   if (explicit) {
     if (within !== null && !insideScopeWalk(tree.root, explicit, within)) {
-      return { candidate: null, candidates: [], ambiguous: false, scopeMissing: false, observed };
+      return {
+        candidate: null,
+        candidates: [],
+        ambiguous: false,
+        scopeMissing: false,
+        explicitOutOfScope: true,
+        observed,
+      };
     }
     const candidate = explicitCandidate(tree, explicit, opts.action);
+    // Promotion to a clickable ancestor must not leave the scope.
+    if (within !== null && !insideScopeWalk(tree.root, candidate.node, within)) {
+      return {
+        candidate: null,
+        candidates: [],
+        ambiguous: false,
+        scopeMissing: false,
+        explicitOutOfScope: true,
+        observed,
+      };
+    }
     return { candidate, candidates: [candidate], ambiguous: false, scopeMissing: false, observed };
   }
 
   if (opts.gid !== undefined) {
     const found = findGids(tree.root, opts.gid);
     const matches = within === null ? found : found.filter((node) => insideScopeWalk(tree.root, node, within));
-    if (matches.length === 0) {
-      return { candidate: null, candidates: [], ambiguous: false, scopeMissing: false, observed };
-    }
     const built = matches.map((node) => explicitCandidate(tree, node, opts.action));
-    built.sort(compareKeyOrder);
-    const ambiguous = built.length > 1;
+    const kept = within === null ? built : built.filter((candidate) => insideScopeWalk(tree.root, candidate.node, within));
+    if (kept.length === 0) {
+      return {
+        candidate: null,
+        candidates: [],
+        ambiguous: false,
+        scopeMissing: false,
+        ...(found.length > 0 && within !== null ? { explicitOutOfScope: true } : {}),
+        observed,
+      };
+    }
+    kept.sort(compareKeyOrder);
+    const ambiguous = kept.length > 1;
     return {
-      candidate: ambiguous && opts.first !== true && opts.strict !== false ? null : built[0] ?? null,
-      candidates: built,
+      candidate: ambiguous && opts.first !== true && opts.strict !== false ? null : kept[0] ?? null,
+      candidates: kept,
       ambiguous,
       scopeMissing: false,
       observed,
@@ -1019,7 +1047,7 @@ export async function grantPermission(
   tree: TreeInfo,
   target: PermissionTarget,
 ): Promise<PermissionGrant> {
-  await clickMatch(client, selectorFor(target.node, tree), { timeoutMs: 2000 });
+  await clickMatch(client, selectorFor(target.node, tree), { timeoutMs: 2000, expectedPkg: tree.pkg });
   return { pkg: target.pkg, label: target.label };
 }
 
@@ -1046,10 +1074,10 @@ export async function dismissDialog(
           onMatch?.();
         }
         try {
-          await clickMatch(client, selectorFor(node), { timeoutMs: 2000 });
+          await clickMatch(client, selectorFor(node), { timeoutMs: 2000, expectedPkg: tree.pkg });
           return true;
         } catch (err) {
-          if (!(err instanceof OpError)) throw err;
+          if (!(err instanceof OpError) || err.code === "landed_other_pkg") throw err;
         }
       }
     }
@@ -1162,8 +1190,9 @@ export async function scrollOnce(
     const { x1, y1, x2, y2 } = swipePoints(scrollable.bounds, "up", 4, 1);
     try {
       await swipe(client, x1, y1, x2, y2, 300);
-      // A raw swipe has no bridge verification; the rung cannot claim success.
-      return false;
+      // A raw swipe has no bridge verification; only a changed tree proves it moved.
+      const after = await safeTree(client);
+      return after !== null && (after.hash !== tree.hash || after.pkg !== tree.pkg);
     } catch {
       return false;
     }
@@ -1235,6 +1264,30 @@ export interface RecoveryOutcome {
  * `maxRecover` bounds recovery rungs that perform an action; maxScroll/maxBack/
  * maxRelaunch bound the individual destructive actions across the run.
  */
+function isFatalRecoveryError(err: unknown): boolean {
+  if (err instanceof AmbiguousError) return true;
+  if (err instanceof BridgeError) return true;
+  if (err instanceof RecoveryTimeoutError || (err instanceof OpError && err.code === "timeout")) return true;
+  if (err instanceof Error && (err.name === "AssertionError" || err.name === "FlowAbort" || err.name === "UsageError")) {
+    return true;
+  }
+  if (
+    err instanceof Error &&
+    "code" in err &&
+    (err.code === "budget" ||
+      err.code === "timeout" ||
+      err.code === "locked" ||
+      err.code === "aborted" ||
+      err.code === "scope_not_found" ||
+      err.code === "loop_detected" ||
+      err.code === "landed_other_pkg" ||
+      err.code === "confirmation_required")
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOutcome> {
   const { client, journal, budgets } = hooks;
   const state = budgets.state ?? { scrolls: 0, backs: 0, relaunches: 0 };
@@ -1281,8 +1334,7 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         permissions,
       };
     } catch (err) {
-      const nonRecoverable =
-        err instanceof Error && (err.name === "AssertionError" || err.name === "FlowAbort");
+      const nonRecoverable = isFatalRecoveryError(err);
       if (err instanceof AmbiguousError) {
         const latest = (await safeTree(client)) ?? tree;
         const png = hooks.shotOnFail ? await captureFailureShot(client) : undefined;
@@ -1325,22 +1377,6 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         journal.annotate(record, observedOf(latest));
       }
       if (nonRecoverable) throw err;
-      if (err instanceof BridgeError) throw err;
-      if (err instanceof RecoveryTimeoutError || err instanceof OpError && err.code === "timeout") throw err;
-      if (err instanceof Error && err.name === "UsageError") throw err;
-      if (
-        err instanceof Error &&
-        "code" in err &&
-        (err.code === "budget" ||
-          err.code === "timeout" ||
-          err.code === "locked" ||
-          err.code === "aborted" ||
-          err.code === "scope_not_found" ||
-          err.code === "loop_detected" ||
-          err.code === "landed_other_pkg")
-      ) {
-        throw err;
-      }
     }
     await budgets.checkAbort?.();
 
@@ -1377,7 +1413,7 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         strategy = "permission";
         performed = true;
       } catch (err) {
-        if (!(err instanceof OpError)) throw err;
+        if (!(err instanceof OpError) || err.code === "landed_other_pkg") throw err;
       }
       if (!performed) {
         throw new ExhaustedError(
@@ -1486,12 +1522,13 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
       }
       if (rung === 4) {
         if (!budgets.allowRelaunch || state.relaunches >= budgets.maxRelaunch || !hooks.relaunch) continue;
+        state.relaunches++;
         try {
           await hooks.relaunch();
-        } catch {
+        } catch (err) {
+          if (isFatalRecoveryError(err)) throw err;
           continue;
         }
-        state.relaunches++;
         strategy = "relaunch";
         performed = true;
         break;

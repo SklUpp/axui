@@ -96,6 +96,7 @@ const ACT_TARGET_FLAGS: SchemaFlag[] = [
   { name: "desc", type: "string" },
   { name: "id", type: "string" },
   { name: "cls", type: "string" },
+  { name: "role", type: "string", note: "normalized node role" },
   { name: "at", type: "string", note: "x,y screen coordinates" },
 ];
 
@@ -197,8 +198,7 @@ export const SCHEMA: SchemaDoc = {
       name: "act",
       summary: "Perform one action on a target, or run an ordered step batch.",
       usage:
-        'ax act <action> [--node K | --sid S | --gid G | --text/--desc/--id/--cls S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--gone-gid G] [--appear S] [--verify-pkg P] [--first] [--timeout 5000] [--json]\n' +
-        "ax act key <name> [--json]\n" +
+        'ax act <action> [--node K | --sid S | --gid G | --text/--desc/--id/--cls/--role S | --at x,y] [--value S] [--name K] [--direction D | --from x,y --to x,y] [--path "x,y;..."] [--gone K] [--gone-gid G] [--appear S] [--verify-pkg P] [--first] [--timeout 5000] [--json]\n' +
         "ax act --steps '<json|@file|->' [--json]",
       mutates: true,
       flags: [
@@ -297,7 +297,7 @@ export const SCHEMA: SchemaDoc = {
       name: "flow",
       summary: "Run, record, or scaffold a JSON flow file.",
       usage:
-        "ax flow run <flow.json> [--app <pkg|label>] [--lock|--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
+        "ax flow run <flow.json> [--app <pkg|label>] [--lock|--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--no-dismiss] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]\n" +
         "ax flow record [-o flow.json] [--duration 15000] [--json]\n" +
         "ax flow scaffold [-o flow.json] [--force] [--json]",
       mutates: true,
@@ -312,6 +312,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "timeout", type: "number", note: "run: whole-run deadline in ms (1..600000); default none" },
         { name: "journal", type: "string", note: "run: append JSONL attempts to this path" },
         { name: "shot-on-fail", type: "boolean", note: "run: capture a PNG on failed attempts" },
+        { name: "no-dismiss", type: "boolean", note: "run: do not dismiss allowlisted dialogs during launch or recovery" },
         {
           name: "allow-permissions",
           type: "boolean",

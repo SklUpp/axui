@@ -1194,3 +1194,165 @@ test("guards are bounded by the remaining whole-run deadline", async () => {
   expect(click?.timeout).toBeGreaterThan(0);
   expect(click?.timeout).toBeLessThanOrEqual(50);
 });
+
+test("relaunch landing on the wrong package stops even under onFail continue", async () => {
+  let launches = 0;
+  class ReplayWrongPkgClient extends BridgeClient {
+    constructor() {
+      super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+    }
+    override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+      if (op === "launch") {
+        launches++;
+        return { ok: true, value: { pkg: "com.termux", ms: 1 }, ms: 1 };
+      }
+      if (op === "tree") {
+        return {
+          ok: true,
+          value: {
+            pkg: launches >= 2 ? "com.other.app" : "com.termux",
+            activity: "com.termux/.Main",
+            screen: { width: 1080, height: 2400 },
+            rotation: 0,
+            density: 2,
+            ts: Date.now(),
+            hash: launches >= 2 ? "wrong" : "empty",
+            root: {
+              key: "0",
+              idx: 0,
+              depth: 0,
+              sid: "root",
+              gid: "000000000000",
+              cls: "android.widget.FrameLayout",
+              id: "",
+              text: "",
+              desc: "",
+              pkg: launches >= 2 ? "com.other.app" : "com.termux",
+              bounds: [0, 0, 1080, 2400],
+              clickable: false,
+              longClickable: false,
+              scrollable: false,
+              editable: false,
+              checkable: false,
+              checked: false,
+              selected: false,
+              enabled: true,
+              visible: true,
+              focused: false,
+              children: [],
+            },
+          },
+          ms: 1,
+        };
+      }
+      return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+    }
+  }
+  const client = new ReplayWrongPkgClient();
+  const file = writeFlow({
+    app: "com.termux",
+    restart: true,
+    steps: [
+      { launch: { app: "com.termux", timeoutMs: 20 } },
+      { click: { sel: [{ text: "Missing" }], timeoutMs: 20 }, onFail: "continue", recover: { relaunch: true, back: false } },
+      { log: "must-not-run" },
+    ],
+  });
+  const { result, output } = await withStdout(() =>
+    runFlow(client, file, { json: true, allowDismiss: false }),
+  );
+  expect(result).toBe(1);
+  expect(output).not.toContain("must-not-run");
+  const last = JSON.parse(output.trim().split("\n").pop() ?? "{}") as Record<string, unknown>;
+  expect(last.code).toBe("landed_other_pkg");
+});
+
+test("allowDismiss: false blocks recovery dialog dismissal", async () => {
+  let dismissed = false;
+  class DialogClient extends BridgeClient {
+    constructor() {
+      super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+    }
+    override async call<O extends OpName>(op: O): Promise<CommandResult> {
+      if (op === "click") {
+        dismissed = true;
+        return { ok: true, value: {}, ms: 1 };
+      }
+      if (op === "tree") {
+        return {
+          ok: true,
+          value: {
+            pkg: "com.android.systemui",
+            activity: "com.termux/.Main",
+            screen: { width: 1080, height: 2400 },
+            rotation: 0,
+            density: 2,
+            ts: Date.now(),
+            hash: "dlg",
+            root: {
+              key: "0",
+              idx: 0,
+              depth: 0,
+              sid: "root",
+              gid: "000000000000",
+              cls: "android.widget.FrameLayout",
+              id: "",
+              text: "",
+              desc: "",
+              pkg: "com.android.systemui",
+              bounds: [0, 0, 1080, 2400],
+              clickable: false,
+              longClickable: false,
+              scrollable: false,
+              editable: false,
+              checkable: false,
+              checked: false,
+              selected: false,
+              enabled: true,
+              visible: true,
+              focused: false,
+              children: [
+                {
+                  key: "0.0",
+                  idx: 0,
+                  depth: 1,
+                  sid: "ok",
+                  gid: "111111111111",
+                  cls: "android.widget.Button",
+                  id: "android:id/button1",
+                  text: "Close",
+                  desc: "",
+                  pkg: "com.android.systemui",
+                  bounds: [100, 100, 300, 180],
+                  clickable: true,
+                  longClickable: false,
+                  scrollable: false,
+                  editable: false,
+                  checkable: false,
+                  checked: false,
+                  selected: false,
+                  enabled: true,
+                  visible: true,
+                  focused: false,
+                  children: [],
+                },
+              ],
+            },
+          },
+          ms: 1,
+        };
+      }
+      return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+    }
+  }
+  const file = writeFlow({
+    steps: [{ click: { sel: [{ text: "Missing" }], timeoutMs: 20 }, recover: { back: false } }],
+  });
+  const { result } = await withStdout(() =>
+    runFlow(new DialogClient(), file, { json: true, allowDismiss: false }),
+  );
+  expect(result).toBe(1);
+  expect(dismissed).toBe(false);
+  await withStdout(() => runFlow(new DialogClient(), file, { json: true }));
+  expect(dismissed).toBe(true);
+});

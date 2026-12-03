@@ -951,6 +951,9 @@ async function locate(
       if (resolved.scopeMissing) {
         throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(opts.within ?? [])}`, "scope_not_found");
       }
+      if (resolved.explicitOutOfScope) {
+        throw new DoAbort(1, "explicit target is outside --within scope", "scope_not_found");
+      }
       if (resolved.ambiguous && opts.first !== true) {
         throw new AmbiguousError(candidateViews(resolved.candidates, 3, tree), resolved.observed);
       }
@@ -1279,7 +1282,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               budgetState.grants.push(await grantPermission(client, tree, permission));
               return true;
             } catch (err) {
-              if (!(err instanceof OpError)) throw err;
+              if (!(err instanceof OpError) || err.code === "landed_other_pkg") throw err;
               return false;
             }
           }
@@ -1301,7 +1304,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               launchDismissals++;
             });
           } catch (err) {
-            if (!(err instanceof OpError)) throw err;
+            if (!(err instanceof OpError) || err.code === "landed_other_pkg") throw err;
             return false;
           }
         }
@@ -1765,12 +1768,14 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           const query = segment.target;
           if (!query) throw new UsageError(`segment ${index + 1}: wait needs a target`);
           const tree = await dumpTree(client);
+          const analysis = analyzeTree(tree, { query, hints: false });
           const resolved = resolveCandidates(tree, {
             query,
             action: "wait",
             ...(within === undefined ? {} : { within }),
             strict: options.strict !== false,
             first: options.first === true,
+            analysis,
           });
           if (resolved.scopeMissing) {
             throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(within ?? [])}`, "scope_not_found");
@@ -1959,6 +1964,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             action: segment.action,
             ...(target === undefined ? {} : { target }),
             ...(target === undefined ? {} : { selector: [{ textContains: target }] }),
+            ...(index === 0 && stateTree !== null ? { initialTree: stateTree } : {}),
             budgets: {
               deadline,
               maxRecover,

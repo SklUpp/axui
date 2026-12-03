@@ -978,7 +978,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
               (budgetState.grants ??= []).push(grant);
               return true;
             } catch (err) {
-              if (!(err instanceof OpError)) throw err;
+              if (!(err instanceof OpError) || err.code === "landed_other_pkg") throw err;
               return false;
             }
           }
@@ -990,7 +990,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
               launchDismissals++;
             });
           } catch (err) {
-            if (!(err instanceof OpError)) throw err;
+            if (!(err instanceof OpError) || err.code === "landed_other_pkg") throw err;
             return false;
           }
         }
@@ -1075,7 +1075,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
               maxBack: 2,
               maxRelaunch: 1,
               allowBack: recover.back !== false,
-              allowDismiss: true,
+              allowDismiss: opts.allowDismiss !== false,
               allowPermissions: opts.allowPermissions === true,
               allowRelaunch: flow.restart === true || recover.relaunch === true,
               ...(within === undefined ? {} : { within }),
@@ -1157,7 +1157,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
         }
         const code = stepExitCode(err);
         if (exitCode === 0) exitCode = code;
-        if (step.onFail !== "continue") return exitCode;
+        if (step.onFail !== "continue" || (err instanceof OpError && err.code === "landed_other_pkg")) return exitCode;
       }
     }
     if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(takeWarnings());

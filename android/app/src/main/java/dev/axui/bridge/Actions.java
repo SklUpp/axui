@@ -461,8 +461,8 @@ final class Actions {
         }
         Rect bounds = new Rect();
         node.getBoundsInScreen(bounds);
-
-        ClickOutcome outcome = clickNode(node, longPress);
+        boolean allowCoord = expect == null || Json.optString(expect, "pkg") == null;
+        ClickOutcome outcome = clickNode(node, longPress, allowCoord);
         if (!outcome.done) {
             return Result.fail(outcome.code, outcome.message);
         }
@@ -490,11 +490,19 @@ final class Actions {
     }
 
     private ClickOutcome clickNode(AccessibilityNodeInfo node, boolean longPress) {
+        return clickNode(node, longPress, true);
+    }
+
+    private ClickOutcome clickNode(AccessibilityNodeInfo node, boolean longPress, boolean allowCoord) {
         boolean done = node.performAction(longPress
                 ? AccessibilityNodeInfo.ACTION_LONG_CLICK
                 : AccessibilityNodeInfo.ACTION_CLICK);
         if (done) {
             return new ClickOutcome(true, false, null, null);
+        }
+        if (!allowCoord) {
+            return new ClickOutcome(false, false, "stale_key",
+                    "package-bound click could not run on accessibility node");
         }
         if (service.lockActive()) {
             done = performOnClickableAncestor(node, longPress);

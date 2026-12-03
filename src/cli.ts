@@ -1086,7 +1086,7 @@ const SCROLL_BY_DIRECTION: Readonly<Record<string, ScrollDirection>> = {
 type RawFlag = { name: string; value: string | true };
 
 function hasSelectorTarget(flags: RawFlag[]): boolean {
-  return ["text", "desc", "id", "cls"].some((name) => flagValue(flags, name) !== undefined);
+  return ["text", "desc", "id", "cls", "role"].some((name) => flagValue(flags, name) !== undefined);
 }
 
 function pairFlag(raw: string | undefined, name: string): [number, number] | undefined {
@@ -1120,7 +1120,7 @@ type Verification = { gone?: string; goneGid?: string; appear?: string; pkg?: st
 
 function selectorFromFlags(flags: RawFlag[]): Selector {
   const selector: Selector = [];
-  for (const name of ["text", "desc", "id", "cls"] as const) {
+  for (const name of ["text", "desc", "id", "cls", "role"] as const) {
     const value = flagValue(flags, name);
     if (value === "") throw new UsageError(`--${name} needs a value`);
     if (value !== undefined) selector.push({ [name]: value });
@@ -1921,6 +1921,7 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
     hud,
     hudSignals: hud,
     allowPermissions: hasFlag(parsed.flags, "allow-permissions"),
+    ...(hasFlag(parsed.flags, "no-dismiss") ? { allowDismiss: false } : {}),
   };
   const run = (): Promise<number> => mod.runFlow(client, file, opts);
   const code = lock

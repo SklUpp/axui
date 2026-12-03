@@ -1720,4 +1720,14 @@ describe("ax auto until shorthand and multi-attempt retry", () => {
     expect(doc.code).not.toBe("until_not_met");
     expect<string>(fake.state.screen).toBe("login");
   }, 20000);
+
+  test("ax act click --role resolves a node by normalized role", async () => {
+    const fake = await bridge();
+    const env = envFor(fake);
+    const result = await runCli(["act", "click", "--role", "button", "--json"], env);
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.text).toBe("Login");
+  });
 });

@@ -1141,6 +1141,10 @@ final class UiTree {
         if (cls != null && !cls.equals(text(node.getClassName()))) {
             return false;
         }
+        String pkg = Json.optString(expect, "pkg");
+        if (pkg != null && !pkg.equals(text(node.getPackageName()))) {
+            return false;
+        }
         JSONArray expected = Json.optArr(expect, "bounds");
         if (expected != null) {
             if (expected.length() != 4) {

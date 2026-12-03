@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ApiError, createApi } from "../src/api.ts";
 import type { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
-import { appsFromValue, launchApp, resolveAppPackage, typeText } from "../src/ops.ts";
+import { appsFromValue, clickMatch, launchApp, resolveAppPackage, typeText } from "../src/ops.ts";
 import type { CommandResult, TreeInfo, UiNode } from "../src/types.ts";
 
 function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
@@ -359,5 +359,39 @@ describe("launch readiness", () => {
 
     expect(seen).toEqual(["com.android.permissioncontroller"]);
     expect(result.tree?.hash).toBe("content");
+  });
+
+  test("clickMatch with expectedPkg binds expect.pkg and aborts if package changes", async () => {
+    let calls = 0;
+    let sentExpect: Record<string, unknown> | undefined;
+    const client = {
+      async call(op: string, args?: Record<string, unknown>) {
+        if (op === "tree") {
+          calls++;
+          const pkg = calls === 1 ? "com.android.systemui" : "com.other.app";
+          return {
+            ok: true,
+            value: {
+              ...tree(
+                node({ cls: "android.widget.FrameLayout", pkg }, [
+                  node({ key: "0.0", cls: "android.widget.Button", text: "Close", pkg, clickable: true }),
+                ]),
+              ),
+              pkg,
+            },
+          };
+        }
+        if (op === "click") {
+          sentExpect = args?.expect as Record<string, unknown>;
+          return { ok: false, code: "stale_key", error: "package changed", ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected ${op}`, ms: 1 };
+      },
+    } as unknown as BridgeClient;
+
+    await expect(
+      clickMatch(client, [{ text: "Close" }], { expectedPkg: "com.android.systemui", timeoutMs: 500 }),
+    ).rejects.toMatchObject({ code: "landed_other_pkg" });
+    expect(sentExpect?.pkg).toBe("com.android.systemui");
   });
 });

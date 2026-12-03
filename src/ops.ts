@@ -483,6 +483,7 @@ export interface ClickedResult {
 export interface ClickOptions {
   long?: boolean;
   timeoutMs?: number;
+  expectedPkg?: string;
 }
 
 /**
@@ -501,6 +502,9 @@ export async function clickMatch(
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const tree = await dumpTree(client);
+    if (opts.expectedPkg !== undefined && tree.pkg !== opts.expectedPkg) {
+      throw new OpError("landed_other_pkg", `foreground switched from ${opts.expectedPkg} to ${tree.pkg}`);
+    }
     const entry = AxSelect.first(tree.root, selector);
     if (!entry) {
       if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
@@ -509,11 +513,18 @@ export async function clickMatch(
     }
     const target = AxSelect.clickTarget(entry);
     if (!target) throw new OpError("not_found", "match has no clickable target");
+    if (target.byCoord && opts.expectedPkg !== undefined) {
+      throw new OpError("not_found", "expectedPkg click requires a clickable node target");
+    }
     if (target.byCoord && !target.point) throw new OpError("not_found", "match has no tappable bounds");
     const point = target.point;
     const res = target.byCoord
       ? await client.call("click", { x: point?.[0] ?? 0, y: point?.[1] ?? 0, long })
-      : await client.call("click", { key: target.node.key, long, expect: expectOf(target.node) });
+      : await client.call("click", {
+          key: target.node.key,
+          long,
+          expect: opts.expectedPkg === undefined ? expectOf(target.node) : { ...expectOf(target.node), pkg: opts.expectedPkg },
+        });
     if (res.ok) {
       return { clicked: clickedFromValue(res.value), ms: res.ms };
     }

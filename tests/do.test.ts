@@ -1614,4 +1614,43 @@ describe("runDo task mode and viewport behavior", () => {
     expect(device.clicks).toContain(header.key);
   }, 10000);
 
+  test("explicit --sid outside --within aborts instead of falling back to query matches", async () => {
+    const inside = uiNode({
+      key: "0.0",
+      sid: "sid-in",
+      cls: "android.widget.Button",
+      text: "Save",
+      clickable: true,
+      bounds: [50, 100, 300, 180],
+    });
+    const outside = uiNode({
+      key: "0.1",
+      sid: "sid-out",
+      cls: "android.widget.Button",
+      text: "Save",
+      clickable: true,
+      bounds: [50, 300, 300, 380],
+    });
+    const scope = uiNode(
+      { key: "0.2", id: "scope", cls: "android.widget.LinearLayout", bounds: [0, 0, 1080, 200] },
+      [inside],
+    );
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [scope, outside])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Save",
+      sid: "sid-out",
+      within: [{ id: "scope" }],
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("scope_not_found");
+    expect(device.clicks).toEqual([]);
+  }, 10000);
 });

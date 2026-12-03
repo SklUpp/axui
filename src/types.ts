@@ -146,6 +146,7 @@ export interface Expect {
   text?: string;
   id?: string;
   cls?: string;
+  pkg?: string;
   bounds?: Bounds;
 }
 

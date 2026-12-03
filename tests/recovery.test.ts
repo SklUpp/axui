@@ -1826,4 +1826,37 @@ describe("offscreen clipping, scroll scope, dialogs and IME recovery", () => {
     const tree = treeWith(nodeAt("0", [0, 0, 100, 100], { children: [outer] }));
     expect(isOffscreenNode(tree, spanning)).toBe(true);
   });
+
+  test("relaunch fatal error propagates instead of collapsing into ExhaustedError", async () => {
+    const client = new ImeBridge(false);
+    let err: unknown;
+    try {
+      await runWithRecovery({
+        client,
+        journal: new Journal(),
+        step: 1,
+        action: "click",
+        budgets: {
+          deadline: Number.POSITIVE_INFINITY,
+          maxRecover: 5,
+          maxScroll: 0,
+          maxBack: 0,
+          maxRelaunch: 1,
+          allowBack: false,
+          allowDismiss: false,
+          allowRelaunch: true,
+        },
+        attempt: async () => {
+          throw new OpError("not_found", "missing");
+        },
+        relaunch: async () => {
+          throw new OpError("landed_other_pkg", "wrong app");
+        },
+      });
+    } catch (caught) {
+      err = caught;
+    }
+    expect(err).toBeInstanceOf(OpError);
+    expect((err as OpError).code).toBe("landed_other_pkg");
+  });
 });
