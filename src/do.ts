@@ -1222,6 +1222,18 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       if (step !== undefined) step.warnings = [...(step.warnings ?? []), warning];
     }
   };
+  let actions = 0;
+  const countAction = (): number => {
+    if (actions >= maxActions) throw new DoAbort(1, `max-actions ${maxActions} reached`, "budget");
+    actions++;
+    return actions;
+  };
+  const scrollAction = (): void => {
+    countAction();
+  };
+
+  /** Dismiss attempts allowed per launch, reset for each launch call. */
+  let launchDismissals = 0;
   /** Handles a foreign window seen while a launch binds: grant or safely dismiss. */
   const launchOnWait =
     options.allowPermissions === true || options.explore !== false
@@ -1229,6 +1241,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           const permission = permissionTarget(tree);
           if (permission !== null) {
             if (options.allowPermissions !== true) return false;
+            countAction();
             try {
               budgetState.grants.push(await grantPermission(client, tree, permission));
               return true;
@@ -1237,8 +1250,18 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               return false;
             }
           }
-          // Permission packages stay fail-closed: never tap a control on them.
-          if (options.allowDismiss === false || isPermissionPackage(tree.pkg)) return false;
+          // Permission packages stay fail-closed; dismiss only when exploring
+          // and within the per-launch recovery budget.
+          if (
+            options.explore === false ||
+            options.allowDismiss === false ||
+            isPermissionPackage(tree.pkg) ||
+            launchDismissals >= maxRecover
+          ) {
+            return false;
+          }
+          countAction();
+          launchDismissals++;
           try {
             return await dismissDialog(client, tree);
           } catch (err) {
@@ -1249,22 +1272,13 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       : undefined;
 
   const launchWithWait = async (pkg: string, timeoutMs: number) => {
+    launchDismissals = 0;
     const launched = await launchApp(client, pkg, {
       timeoutMs,
       ...(launchOnWait === undefined ? {} : { onWait: launchOnWait }),
     });
     recordGrants();
     return launched;
-  };
-
-  let actions = 0;
-  const countAction = (): number => {
-    if (actions >= maxActions) throw new DoAbort(1, `max-actions ${maxActions} reached`, "budget");
-    actions++;
-    return actions;
-  };
-  const scrollAction = (): void => {
-    countAction();
   };
 
   const callBeforeAct = (info: Parameters<NonNullable<DoOptions["beforeAct"]>>[0]): void => {

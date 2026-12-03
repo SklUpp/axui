@@ -198,6 +198,42 @@ function stubClient(device: StubDevice): BridgeClient {
   } as unknown as BridgeClient;
 }
 
+function permissionDialogTree(): TreeInfo {
+  const allow = uiNode({
+    cls: "android.widget.Button",
+    text: "Allow",
+    clickable: true,
+    bounds: [100, 400, 520, 520],
+  });
+  const deny = uiNode({
+    cls: "android.widget.Button",
+    text: "Don't allow",
+    clickable: true,
+    bounds: [560, 400, 980, 520],
+  });
+  const tree = stubTree(
+    uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [allow, deny]),
+    "permission",
+  );
+  tree.pkg = "com.android.permissioncontroller";
+  return tree;
+}
+
+function systemDialogTree(): TreeInfo {
+  const notNow = uiNode({
+    cls: "android.widget.Button",
+    text: "Not now",
+    clickable: true,
+    bounds: [100, 400, 520, 520],
+  });
+  const tree = stubTree(
+    uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [notNow]),
+    "system-dialog",
+  );
+  tree.pkg = "com.android.systemui";
+  return tree;
+}
+
 describe("ax auto", () => {
   test("open, type, and click a goal string with Russian aliases", async () => {
     const fake = await bridge();
@@ -982,6 +1018,52 @@ describe("runDo task mode and viewport behavior", () => {
     expect(result.warnings.join(" ")).toContain(
       'permission: granted com.android.permissioncontroller "Allow"',
     );
+  });
+
+  test("launch permission grant obeys maxActions", async () => {
+    const device: StubDevice = { tree: permissionDialogTree(), clicks: [], scrolls: [], swipes: 0, keys: [] };
+
+    const result = await runDo(stubClient(device), {
+      app: "Example",
+      allowPermissions: true,
+      maxActions: 1,
+      goal: "wait 10",
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("budget");
+    expect(result.errors?.join(" ")).toContain("max-actions 1");
+    expect(device.clicks).toHaveLength(0);
+  });
+
+  test("launch dismissals stop at maxRecover", async () => {
+    const device: StubDevice = { tree: systemDialogTree(), clicks: [], scrolls: [], swipes: 0, keys: [] };
+
+    const result = await runDo(stubClient(device), {
+      app: "Example",
+      timeoutMs: 250,
+      maxRecover: 0,
+      goal: "wait 10",
+    });
+
+    expect(device.clicks).toHaveLength(0);
+    expect(result.ok).toBe(false);
+    expect(result.errors?.join(" ")).toContain("landed on com.android.systemui");
+  });
+
+  test("explore:false skips non-permission dialogs during launch", async () => {
+    const device: StubDevice = { tree: systemDialogTree(), clicks: [], scrolls: [], swipes: 0, keys: [] };
+
+    const result = await runDo(stubClient(device), {
+      app: "Example",
+      allowPermissions: true,
+      explore: false,
+      timeoutMs: 250,
+      goal: "wait 10",
+    });
+
+    expect(device.clicks).toHaveLength(0);
+    expect(result.ok).toBe(false);
   });
 
   test("rechecks until after a guard acts", async () => {

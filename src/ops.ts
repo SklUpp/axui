@@ -842,17 +842,28 @@ async function waitForAppReady(
 ): Promise<TreeInfo | undefined> {
   const deadline = Date.now() + Math.max(0, readyMs);
   const settleMs = Math.min(opts.settleMs ?? SETTLE_MS, SETTLE_MS);
-  let lastTarget: TreeInfo | undefined;
+  let targetTree: TreeInfo | undefined;
+  let lastTree: TreeInfo | undefined;
   let lastForeign = "";
   let splashDeadline = 0;
   let legacyPolls = 0;
+  let settleHash = "";
+  let settleTicks = 0;
   while (Date.now() < deadline) {
     const tree = await pollLaunchTree(client);
     if (tree === null) {
       await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
       continue;
     }
+    lastTree = tree;
     if (tree.pkg !== pkg) {
+      // A switch away invalidates the previous target window: never report a
+      // stale tree that would make a caller verify the wrong app.
+      targetTree = undefined;
+      splashDeadline = 0;
+      legacyPolls = 0;
+      settleHash = "";
+      settleTicks = 0;
       const key = `${tree.pkg}|${tree.hash}`;
       if (opts.onWait !== undefined && key !== lastForeign) {
         lastForeign = key;
@@ -861,38 +872,33 @@ async function waitForAppReady(
       await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
       continue;
     }
-    lastTarget = tree;
+    targetTree = tree;
     // A stub/legacy bridge can report neither a hash nor children; nothing is
     // observable, so never spin on it.
-    if (tree.hash === "" && tree.root.children.length === 0) return tree;
+    if (tree.hash === "" && tree.root.children.length === 0) return targetTree;
     if (!hasAppContent(tree.root)) {
+      settleHash = "";
+      settleTicks = 0;
       // Without a hash there is no progress signal; poll once, then return.
       if (tree.hash === "") {
-        if (legacyPolls++ > 0) return tree;
+        if (legacyPolls++ > 0) return targetTree;
         await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
         continue;
       }
       if (splashDeadline === 0) splashDeadline = Date.now() + SPLASH_WAIT_MS;
-      if (Date.now() >= Math.min(splashDeadline, deadline)) return tree;
+      if (Date.now() >= Math.min(splashDeadline, deadline)) return targetTree;
       await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
       continue;
     }
-    if (tree.hash === "" || settleMs <= 0) return tree;
+    if (tree.hash === "" || settleMs <= 0) return targetTree;
     // Content is up; allow at most two short ticks for animations/inflations.
-    let current = tree;
-    for (let tick = 0; tick < 2; tick++) {
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await sleep(Math.min(settleMs, remaining));
-      const next = await pollLaunchTree(client);
-      if (next === null || next.pkg !== pkg) break;
-      lastTarget = next;
-      if (next.hash === current.hash || next.hash === "") break;
-      current = next;
-    }
-    return lastTarget;
+    if (settleTicks > 0 && tree.hash === settleHash) return targetTree;
+    if (settleTicks >= 2) return targetTree;
+    settleHash = tree.hash;
+    settleTicks++;
+    await sleep(Math.min(settleMs, Math.max(0, deadline - Date.now())));
   }
-  return lastTarget;
+  return targetTree ?? lastTree;
 }
 
 /**
@@ -919,6 +925,7 @@ export async function launchApp(
     throw new OpError("bad_request", "launch needs a package or uri");
   }
 
+  const startedAt = Date.now();
   const args: Record<string, unknown> = { timeoutMs };
   if (uri !== undefined) args.uri = uri;
   if (pkg !== undefined) args.pkg = pkg;
@@ -930,7 +937,9 @@ export async function launchApp(
   const reportedPkg = typeof value.pkg === "string" && value.pkg !== "" ? value.pkg : undefined;
   const resolvedPkg = pkg ?? reportedPkg;
   if (resolvedPkg === undefined) throw new OpError("bad_response", "launch op returned no active package");
-  const readyMs = Math.min(opts.readyTimeoutMs ?? Math.min(4000, timeoutMs), 58000);
+  const remainingMs = Math.max(0, startedAt + timeoutMs - Date.now());
+  if (remainingMs === 0) return { pkg: resolvedPkg, ms };
+  const readyMs = Math.min(opts.readyTimeoutMs ?? 4000, remainingMs, 58000);
   const tree = await waitForAppReady(client, resolvedPkg, readyMs, opts);
   return tree === undefined ? { pkg: resolvedPkg, ms } : { pkg: resolvedPkg, ms, tree };
 }

@@ -244,6 +244,50 @@ describe("launch readiness", () => {
     expect(Date.now() - started).toBeLessThan(1500);
   });
 
+  test("does not return the stale target tree after the app switches away", async () => {
+    const content = tree(
+      node({ cls: "android.widget.FrameLayout" }, [node({ cls: "android.widget.TextView", text: "Ready" })]),
+    );
+    content.hash = "content";
+    const foreign = tree(node({ cls: "android.widget.FrameLayout" }));
+    foreign.pkg = "com.android.systemui";
+    foreign.hash = "foreign";
+    const { client } = sequenceClient([content, foreign, foreign, foreign]);
+
+    const result = await launchApp(client, target, { readyTimeoutMs: 260, settleMs: 10 });
+
+    expect(result.tree?.pkg).toBe("com.android.systemui");
+    expect(result.tree?.hash).toBe("foreign");
+  });
+
+  test("bounds readiness by the remaining overall timeout", async () => {
+    const content = tree(
+      node({ cls: "android.widget.FrameLayout" }, [node({ cls: "android.widget.TextView", text: "Ready" })]),
+    );
+    content.hash = "content";
+    let treeCalls = 0;
+    const client = {
+      async call(op: string) {
+        if (op === "launch") {
+          await Bun.sleep(150);
+          return { ok: true, value: { pkg: target }, ms: 150 };
+        }
+        if (op === "tree") {
+          treeCalls++;
+          return { ok: true, value: content, ms: 1 };
+        }
+        return { ok: true, value: {}, ms: 1 };
+      },
+    } as unknown as BridgeClient;
+
+    const started = Date.now();
+    const result = await launchApp(client, target, { timeoutMs: 100, readyTimeoutMs: 4000 });
+
+    expect(Date.now() - started).toBeLessThan(400);
+    expect(treeCalls).toBe(0);
+    expect(result.tree).toBeUndefined();
+  });
+
   test("onWait sees each foreign window once and retries after it acts", async () => {
     const foreign = tree(node({ cls: "android.widget.FrameLayout" }));
     foreign.pkg = "com.android.permissioncontroller";
