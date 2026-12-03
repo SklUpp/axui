@@ -1011,7 +1011,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     const app = candidates.find((value): value is string => typeof value === "string" && value !== "");
     if (!app) throw new FlowError("relaunch needs a flow-level app or a launch step");
     const launched = await launchWithWait(app, launchTimeout());
-    await assertLaunchedPkg(client, launched, (message) => new OpError("landed_other_pkg", message));
+    await assertLaunchedPkg(client, launched, (message) => new FlowAbort(message, "landed_other_pkg"));
     checkDeadline();
     for (const entry of completed) {
       const key = actionKey(entry);

@@ -1585,7 +1585,9 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           for (const alternative of alternatives) {
             choices.push({
               selector: alternative.selector,
-              target: alternative.sameNode ? primary.target : undefined,
+              // Without --first every fallback targets the primary node, so keep
+              // its GID and let the identity guard run after a screen change.
+              target: alternative.sameNode || options.first !== true ? primary.target : undefined,
             });
           }
           let verified = false;
