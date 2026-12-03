@@ -2,16 +2,30 @@
 // Design contract: docs/STRUCTURAL.md M2–M4. Only structural identities and
 // static labels are persisted; bounds, transient text, tokens, and screenshots
 // never reach disk.
-import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  constants,
+  fchmodSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { BridgeClient } from "./client.ts";
 import {
   checkResult,
-  clickMatch,
   currentApp,
   dumpTree,
+  expectOf,
   findByGid,
   idle,
   launchApp,
@@ -20,6 +34,7 @@ import {
   resolveAppPackage,
   sleep,
 } from "./ops.ts";
+import { isPermissionPackage } from "./recover.ts";
 import { isCrawlerUnsafeLabel } from "./safety.ts";
 import { AxSelect } from "./select.ts";
 import { roleOf } from "./screen.ts";
@@ -58,16 +73,20 @@ export function graphDir(): string {
 }
 
 /** Strict filename component: `[A-Za-z0-9._-]+`, no separators, fallback when empty. */
-function sanitizeName(raw: string | undefined, fallback: string): string {
+function sanitizeName(raw: string | undefined, fallback: string, maxLength = 80): string {
   const cleaned = (raw ?? "")
     .replace(/[^A-Za-z0-9._-]+/g, "-")
     .replace(/^[-.]+|[-.]+$/g, "");
   if (cleaned === "") return fallback;
-  return cleaned.slice(0, 120).replace(/[-.]+$/g, "") || fallback;
+  return cleaned.slice(0, maxLength).replace(/[-.]+$/g, "") || fallback;
 }
 
+/** Collision-resistant, bounded filename: `<safeDevice>__<safePkg>-<8hex>.json`. */
 export function graphFilePath(deviceKey: string, pkg: string, dir = graphDir()): string {
-  return join(dir, `${sanitizeName(deviceKey, "default")}-${sanitizeName(pkg, "unknown")}.json`);
+  const digest = sha1(`${deviceKey}\u0000${pkg}`).slice(0, 8);
+  const device = sanitizeName(deviceKey, "default", 64);
+  const app = sanitizeName(pkg, "unknown", 64);
+  return join(dir, `${device}__${app}-${digest}.json`);
 }
 
 function emptyGraph(device: string, pkg: string, appVersion?: string): GraphFile {
@@ -77,12 +96,17 @@ function emptyGraph(device: string, pkg: string, appVersion?: string): GraphFile
 }
 
 function ensureDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
   try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // Best effort: some mounts reject chmod; the mode on mkdir is still correct.
+    const entry = lstatSync(dir);
+    if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${dir}`);
+  } catch (err) {
+    if ((err as { code?: string }).code !== "ENOENT") throw err;
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
   }
+  const entry = lstatSync(dir);
+  if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${dir}`);
+  // Refuse an unsafe root: chmod failures and symlinks are not best-effort.
+  chmodSync(dir, 0o700);
 }
 
 function strings(raw: unknown): string[] {
@@ -118,6 +142,32 @@ function normalizeNodes(raw: unknown): GraphNodeSummary[] {
   return nodes;
 }
 
+function normalizeAction(raw: unknown): GraphAction | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const rec = raw as Record<string, unknown>;
+  switch (rec.kind) {
+    case "launch":
+      return typeof rec.pkg === "string" ? { kind: "launch", pkg: rec.pkg } : undefined;
+    case "click":
+      return typeof rec.gid === "string" ? { kind: "click", gid: rec.gid } : undefined;
+    case "long":
+      return typeof rec.gid === "string" ? { kind: "long", gid: rec.gid } : undefined;
+    case "scroll": {
+      const dir = scrollDirection(typeof rec.dir === "string" ? rec.dir : undefined);
+      const container = typeof rec.containerGid === "string" ? rec.containerGid : undefined;
+      return container === undefined ? { kind: "scroll", dir } : { kind: "scroll", dir, containerGid: container };
+    }
+    case "key":
+      return { kind: "key", name: rec.name === "home" ? "home" : "back" };
+    case "type":
+      return typeof rec.gid === "string" && typeof rec.valueHash === "string"
+        ? { kind: "type", gid: rec.gid, valueHash: rec.valueHash }
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
 function normalizeEdges(raw: unknown): GraphEdge[] {
   if (!Array.isArray(raw)) return [];
   const edges: GraphEdge[] = [];
@@ -126,8 +176,8 @@ function normalizeEdges(raw: unknown): GraphEdge[] {
     const rec = item as Record<string, unknown>;
     if (typeof rec.from !== "string" || typeof rec.to !== "string") continue;
     if (!rec.action || typeof rec.action !== "object") continue;
-    const action = rec.action as GraphAction;
-    if (typeof (action as { kind?: unknown }).kind !== "string") continue;
+    const action = normalizeAction(rec.action);
+    if (action === undefined) continue;
     const edge: GraphEdge = {
       from: rec.from,
       to: rec.to,
@@ -206,27 +256,74 @@ export interface GraphFileLoadOptions {
  * Reads one graph file. Missing/corrupt/old-schema files and a changed
  * non-empty appVersion yield an empty graph instead of failing automation.
  */
-function readGraphFile(path: string, opts: GraphFileLoadOptions): GraphFile {
-  let parsed: unknown;
+function unsafeDir(dir: string): boolean {
   try {
-    parsed = JSON.parse(readFileSync(path, "utf8"));
+    const entry = lstatSync(dir);
+    return entry.isSymbolicLink() || !entry.isDirectory();
+  } catch {
+    return true;
+  }
+}
+
+function readGraphFile(path: string, opts: GraphFileLoadOptions): GraphFile {
+  const fallback = (): GraphFile => emptyGraph(opts.deviceKey ?? "", opts.pkg ?? "", opts.appVersion);
+  if (unsafeDir(dirname(path))) return fallback();
+  let text: string | undefined;
+  let fd: number | undefined;
+  try {
+    const entry = lstatSync(path);
+    if (entry.isSymbolicLink() || !entry.isFile()) {
+      opts.onWarn?.(`refusing unsafe graph file ${path}`);
+      return fallback();
+    }
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) {
+      opts.onWarn?.(`refusing non-file graph ${path}`);
+      return fallback();
+    }
+    if (stat.size > MAX_BYTES) {
+      opts.onWarn?.(`refusing oversized graph ${path}`);
+      return fallback();
+    }
+    text = readFileSync(fd, "utf8");
   } catch (err) {
     const code = (err as { code?: string }).code;
-    if (code !== "ENOENT") opts.onWarn?.(`cannot read graph ${path}: ${err instanceof Error ? err.message : String(err)}`);
-    return emptyGraph(opts.deviceKey ?? "", opts.pkg ?? "", opts.appVersion);
+    if (code !== "ENOENT" && code !== "ELOOP" && code !== "ENOTDIR") {
+      opts.onWarn?.(`cannot read graph ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    return fallback();
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Nothing to recover here.
+      }
+    }
+  }
+  if (text === undefined) return fallback();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    opts.onWarn?.(`ignoring malformed graph ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    return fallback();
   }
   const graph = normalizeGraph(parsed);
   if (graph === undefined) {
     opts.onWarn?.(`ignoring malformed graph ${path}`);
-    return emptyGraph(opts.deviceKey ?? "", opts.pkg ?? "", opts.appVersion);
+    return fallback();
   }
   if (
-    opts.appVersion !== undefined &&
-    opts.appVersion !== "" &&
-    graph.appVersion !== undefined &&
-    graph.appVersion !== "" &&
-    graph.appVersion !== opts.appVersion
+    (opts.deviceKey !== undefined && graph.device !== opts.deviceKey) ||
+    (opts.pkg !== undefined && graph.pkg !== opts.pkg)
   ) {
+    opts.onWarn?.(`ignoring graph with mismatched identity ${path}`);
+    return fallback();
+  }
+  if (opts.appVersion !== undefined && opts.appVersion !== "" && graph.appVersion !== opts.appVersion) {
+    // An unversioned cache is just as stale as one from another version.
     return emptyGraph(graph.device, graph.pkg, opts.appVersion);
   }
   if (opts.appVersion !== undefined && opts.appVersion !== "") graph.appVersion = opts.appVersion;
@@ -280,13 +377,25 @@ function evictOldestScreen(graph: GraphFile): void {
 }
 
 /** Applies screen-count and byte caps, evicting the least recently seen screens. */
+function graphBytes(graph: GraphFile): number {
+  return Buffer.byteLength(JSON.stringify(graph));
+}
+
 function capGraph(graph: GraphFile): void {
   while (graph.screens.length > MAX_SCREENS) evictOldestScreen(graph);
   const ids = new Set(graph.screens.map((screen) => screen.id));
   graph.edges = graph.edges.filter((edge) => ids.has(edge.from) && ids.has(edge.to));
-  while (graph.screens.length > 0 && Buffer.byteLength(JSON.stringify(graph)) > MAX_BYTES) {
-    evictOldestScreen(graph);
+  while (graph.screens.length > 0 && graphBytes(graph) > MAX_BYTES) evictOldestScreen(graph);
+  while (graph.edges.length > 0 && graphBytes(graph) > MAX_BYTES) {
+    let oldest = 0;
+    for (let i = 1; i < graph.edges.length; i += 1) {
+      const edge = graph.edges[i];
+      const current = graph.edges[oldest];
+      if (edge && current && edge.lastSeen < current.lastSeen) oldest = i;
+    }
+    graph.edges.splice(oldest, 1);
   }
+  if (graphBytes(graph) > MAX_BYTES) throw new Error("graph exceeds MAX_BYTES after eviction");
 }
 
 export interface GraphSaveOptions {
@@ -300,15 +409,41 @@ export function saveGraph(graph: GraphFile, opts: GraphSaveOptions = {}): string
   const dir = opts.dir ?? graphDir();
   ensureDir(dir);
   const path = graphFilePath(graph.device, graph.pkg, dir);
-  const tmp = `${path}.tmp.${process.pid}.${randomBytes(4).toString("hex")}`;
   try {
-    writeFileSync(tmp, JSON.stringify(graph), { mode: 0o600, encoding: "utf8" });
+    const existing = lstatSync(path);
+    if (existing.isSymbolicLink()) throw new Error(`refusing symlink graph file ${path}`);
+  } catch (err) {
+    if ((err as { code?: string }).code !== "ENOENT") throw err;
+  }
+  const tmp = join(dir, `.tmp-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+  let fd: number | undefined;
+  let created = false;
+  try {
+    fd = openSync(
+      tmp,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      0o600,
+    );
+    created = true;
+    fchmodSync(fd, 0o600);
+    writeFileSync(fd, Buffer.from(JSON.stringify(graph)));
+    closeSync(fd);
+    fd = undefined;
     renameSync(tmp, path);
   } catch (err) {
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // Already renamed or never created.
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Already closed by writeFileSync failure.
+      }
+    }
+    if (created) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Never created or already renamed.
+      }
     }
     throw err;
   }
@@ -338,6 +473,8 @@ export function listGraphs(dir = graphDir()): GraphListEntry[] {
     if (!name.endsWith(".json")) continue;
     const path = join(dir, name);
     try {
+      const info = lstatSync(path);
+      if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_BYTES) continue;
       const graph = normalizeGraph(JSON.parse(readFileSync(path, "utf8")));
       if (graph === undefined) continue;
       const entry: GraphListEntry = {
@@ -384,13 +521,29 @@ export async function resolveAppVersion(client: BridgeClient, pkg: string): Prom
 
 function isSkippablePkg(pkg: string | undefined): boolean {
   if (pkg === undefined || pkg === "") return true;
-  return /systemui|permissioncontroller/i.test(pkg);
+  return pkg === "com.android.systemui" || /systemui/i.test(pkg) || isPermissionPackage(pkg);
+}
+
+const MAX_STORED_LABEL = 64;
+
+/** Password fields, editors, and secret-looking ids must never reach disk. */
+function isPrivateNode(node: UiNode): boolean {
+  if (node.editable) return true;
+  return /password|passcode|passwd|otp|token|secret/i.test(`${node.id} ${node.cls}`);
+}
+
+/** Drop labels that look like typed text, email, or a code instead of a control name. */
+function storedLabel(value: string): string | undefined {
+  const label = value.trim();
+  if (label === "" || label.length > MAX_STORED_LABEL) return undefined;
+  if (label.includes("@") || /\d{6,}/.test(label)) return undefined;
+  return label;
 }
 
 function staticLabel(node: UiNode): string | undefined {
-  const label = (node.text || node.desc).trim();
-  if (label === "" || label.length > 80) return undefined;
-  if (/\d/.test(label)) return undefined;
+  if (isPrivateNode(node)) return undefined;
+  const label = storedLabel(node.text || node.desc);
+  if (label === undefined || /\d/.test(label)) return undefined;
   return label;
 }
 
@@ -421,8 +574,6 @@ function screenIdentity(tree: TreeInfo): ScreenIdentity {
 }
 
 function nodeSummary(node: UiNode): GraphNodeSummary {
-  const text = node.text.trim();
-  const desc = node.desc.trim();
   const summary: GraphNodeSummary = {
     gid: node.gid,
     role: roleOf(node),
@@ -434,9 +585,13 @@ function nodeSummary(node: UiNode): GraphNodeSummary {
     editable: node.editable,
     depth: node.depth,
   };
-  const label = text !== "" ? text : desc;
-  if (label !== "") summary.label = label;
-  if (desc !== "") summary.desc = desc;
+  if (!isPrivateNode(node)) {
+    const text = storedLabel(node.text);
+    const desc = storedLabel(node.desc);
+    const label = text ?? desc;
+    if (label !== undefined) summary.label = label;
+    if (desc !== undefined) summary.desc = desc;
+  }
   return summary;
 }
 
@@ -520,9 +675,9 @@ function deltaOf(before: TreeInfo, after: TreeInfo): GraphDelta {
 function dialogLabels(tree: TreeInfo): string[] {
   const labels = new Set<string>();
   const walk = (node: UiNode): void => {
-    if (roleOf(node) === "dialog") {
-      const label = (node.text || node.desc).trim();
-      if (label !== "" && label.length <= 80) labels.add(label);
+    if (roleOf(node) === "dialog" && !isPrivateNode(node)) {
+      const label = storedLabel(node.text || node.desc);
+      if (label !== undefined) labels.add(label);
     }
     for (const child of node.children) walk(child);
   };
@@ -586,7 +741,8 @@ export interface GraphRecorderOptions {
 export interface GraphRecorder {
   recordScreen(tree: TreeInfo): Promise<GraphScreen | undefined>;
   recordTransition(beforeTree: TreeInfo, afterTree: TreeInfo, step: GraphTransitionStep): Promise<void>;
-  flush(): Promise<void>;
+  /** True when every cached graph was written successfully. */
+  flush(): Promise<boolean>;
 }
 
 function transitionIsMeaningful(step: GraphTransitionStep): boolean {
@@ -627,24 +783,20 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
     if (graph === undefined) {
       graph = loadGraphByKeys(device, pkg, { dir, appVersion, onWarn: warn });
       graphs.set(cacheKey, graph);
-    } else if (
-      appVersion !== undefined &&
-      appVersion !== "" &&
-      graph.appVersion !== undefined &&
-      graph.appVersion !== "" &&
-      graph.appVersion !== appVersion
-    ) {
+    } else if (appVersion !== undefined && appVersion !== "" && graph.appVersion !== appVersion) {
       graph = emptyGraph(graph.device, graph.pkg, appVersion);
       graphs.set(cacheKey, graph);
     }
     return graph;
   };
 
-  const persist = (graph: GraphFile): void => {
+  const persist = (graph: GraphFile): boolean => {
     try {
       saveGraph(graph, { dir });
+      return true;
     } catch (err) {
       warn(err);
+      return false;
     }
   };
 
@@ -710,8 +862,12 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
     },
 
     async flush() {
-      if (!enabled) return;
-      for (const graph of graphs.values()) persist(graph);
+      if (!enabled) return true;
+      let ok = true;
+      for (const graph of graphs.values()) {
+        if (!persist(graph)) ok = false;
+      }
+      return ok;
     },
   };
 }
@@ -817,8 +973,10 @@ export function shortestPath(
   while (queue.length > 0) {
     const current = queue.shift();
     if (current === undefined) break;
-    for (const edge of graph.edges) {
-      if (edge.from !== current || edge.ok <= 0) continue;
+    const outgoing = graph.edges
+      .filter((edge) => edge.from === current && edge.ok > 0)
+      .sort((a, b) => b.seen - a.seen || b.ok - a.ok);
+    for (const edge of outgoing) {
       if (!screens.has(edge.to) || visited.has(edge.to)) continue;
       visited.add(edge.to);
       parents.set(edge.to, { prev: current, edge });
@@ -959,7 +1117,7 @@ function crawlCandidates(tree: TreeInfo, allowToggles: boolean, skip: () => void
       const role = roleOf(node);
       const toggle = node.checkable || role === "switch" || role === "check" || role === "radio";
       if (node.editable || role === "edit") skip();
-      else if (isCrawlerUnsafeLabel(node.text, node.desc, node.id)) skip();
+      else if (isCrawlerUnsafeSubtree(node)) skip();
       else if (toggle && !allowToggles) skip();
       else if (node.pkg !== "" && tree.pkg !== "" && node.pkg !== tree.pkg) skip();
       else {
@@ -991,6 +1149,11 @@ async function settle(client: BridgeClient): Promise<void> {
   }
 }
 
+function isCrawlerUnsafeSubtree(node: UiNode): boolean {
+  if (isCrawlerUnsafeLabel(node.text, node.desc, node.id)) return true;
+  return node.children.some((child) => isCrawlerUnsafeSubtree(child));
+}
+
 /** Bounded DFS crawl. Never types, never follows destructive/session controls. */
 export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOptions): Promise<GraphBuildResult> {
   const started = Date.now();
@@ -999,6 +1162,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
   const maxDepth = opts.maxDepth ?? 3;
   const timeoutMs = opts.timeoutMs ?? opts.budgetMs ?? 60000;
   const deadline = started + Math.max(0, timeoutMs);
+  const remaining = (): number => deadline - Date.now();
   const onWarn = opts.onWarn ?? (() => {});
   const result: GraphBuildResult = {
     pkg: "",
@@ -1011,28 +1175,58 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
     saved: false,
   };
 
+  const withDeadline = async <T>(work: Promise<T>, ms: number): Promise<T | undefined> => {
+    if (ms <= 0) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<undefined>((resolve) => {
+      timer = setTimeout(() => resolve(undefined), Math.max(1, ms));
+    });
+    try {
+      return await Promise.race([work, timeout]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+
   let targetPkg = "";
   let tree: TreeInfo | undefined;
   try {
+    if (opts.app !== undefined && opts.app !== "" && isSkippablePkg(opts.app)) {
+      result.failures.push({ reason: `refusing to crawl system package ${opts.app}` });
+      result.elapsedMs = Date.now() - started;
+      return result;
+    }
     if (opts.app !== undefined && opts.app !== "") {
+      const launchBudget = Math.max(1, Math.min(20_000, remaining()));
       if (opts.dryRun === true) {
-        const resolution = await resolveAppPackage(client, opts.app);
-        if (!resolution.ok) throw new Error(`cannot resolve app ${opts.app}`);
+        const resolution = await withDeadline(resolveAppPackage(client, opts.app), launchBudget);
+        if (resolution === undefined || !resolution.ok) throw new Error(`cannot resolve app ${opts.app}`);
         targetPkg = resolution.pkg;
       } else {
-        const launched = await launchApp(client, opts.app);
+        const launched = await withDeadline(launchApp(client, opts.app, { timeoutMs: launchBudget }), launchBudget);
+        if (launched === undefined) throw new Error("launch timed out");
         targetPkg = launched.pkg;
         tree = launched.tree;
       }
     } else {
-      targetPkg = (await currentApp(client)).pkg;
+      const app = await withDeadline(currentApp(client), Math.max(1, Math.min(5_000, remaining())));
+      if (app === undefined) throw new Error("cannot read the foreground app");
+      targetPkg = app.pkg;
     }
     result.pkg = targetPkg;
     if (isSkippablePkg(targetPkg)) {
       result.failures.push({ reason: `refusing to crawl system package ${targetPkg}` });
       return result;
     }
-    if (tree === undefined) tree = await dumpTree(client);
+    if (tree === undefined) {
+      const dumped = await withDeadline(dumpTree(client), remaining());
+      if (dumped === undefined) throw new Error("initial tree dump timed out");
+      tree = dumped;
+    }
+    if (tree.pkg === "" || isSkippablePkg(tree.pkg)) {
+      result.failures.push({ reason: `refusing to crawl system window ${tree.pkg}` });
+      return result;
+    }
     if (tree.pkg !== targetPkg) {
       result.failures.push({ reason: `foreground is ${tree.pkg}, expected ${targetPkg}` });
       return result;
@@ -1053,31 +1247,80 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
     let actions = 0;
     let stopped = false;
 
+    const dump = async (): Promise<TreeInfo> => {
+      const value = await withDeadline(dumpTree(client), Math.max(1, Math.min(15_000, remaining())));
+      if (value === undefined) throw new Error("crawl budget exhausted");
+      return value;
+    };
+
+    const settle = async (): Promise<void> => {
+      try {
+        await withDeadline(idle(client, { timeoutMs: 1200, quietMs: 300 }), Math.max(1, Math.min(1_500, remaining())));
+      } catch {
+        await sleep(200);
+      }
+    };
+
     const backTo = async (screenId: string): Promise<TreeInfo | undefined> => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (stopped) return undefined;
+        if (actions >= maxActions || remaining() <= 0) return undefined;
+        actions += 1;
         try {
           await pressKey(client, "back");
         } catch (err) {
           onWarn(err instanceof Error ? err.message : String(err));
           return undefined;
         }
-        const current = await dumpTree(client);
-        if (current.pkg !== targetPkg) continue;
-        if (screenIdentity(current).id === screenId) return current;
+        let current: TreeInfo;
+        try {
+          current = await dump();
+        } catch (err) {
+          onWarn(err instanceof Error ? err.message : String(err));
+          return undefined;
+        }
+        if (current.pkg === "" || isSkippablePkg(current.pkg) || current.pkg !== targetPkg) continue;
+        const identity = screenIdentity(current);
+        const screen = await recorder.recordScreen(current);
+        if (
+          screen?.id === screenId ||
+          identity.id === screenId ||
+          (screen?.variants?.includes(identity.fingerprint) ?? false)
+        ) {
+          return current;
+        }
       }
       return undefined;
     };
 
     const tap = async (candidate: CrawlCandidate): Promise<void> => {
-      if (candidate.selector !== undefined) {
-        await clickMatch(client, candidate.selector, { timeoutMs: 2000 });
-        return;
+      if (stopped) throw new Error("crawl stopped");
+      if (remaining() <= 0) throw new Error("crawl budget exhausted");
+      const fresh = await dump();
+      if (fresh.pkg === "" || isSkippablePkg(fresh.pkg) || fresh.pkg !== targetPkg) {
+        throw new Error("target app is no longer foreground");
       }
-      const fresh = await dumpTree(client);
-      const matches = findByGid(fresh, candidate.node.gid);
-      const only = matches.length === 1 ? matches[0] : undefined;
-      if (only === undefined) throw new Error("control is no longer uniquely addressable");
-      const res = await client.call("click", { key: only.key });
+      const matches =
+        candidate.selector !== undefined
+          ? AxSelect.find(fresh.root, candidate.selector).map((entry) => entry.node)
+          : findByGid(fresh, candidate.node.gid);
+      const liveMatches = matches.filter((entry) => entry.pkg === "" || entry.pkg === targetPkg);
+      const live = liveMatches.length === 1 ? liveMatches[0] : undefined;
+      if (live === undefined) throw new Error("control is no longer uniquely addressable");
+      if (candidate.node.gid !== "" && live.gid !== candidate.node.gid) {
+        throw new Error("control changed before the tap");
+      }
+      const role = roleOf(live);
+      const toggle = live.checkable || role === "switch" || role === "check" || role === "radio";
+      if (!live.clickable || !live.enabled || live.editable) throw new Error("control is no longer actionable");
+      if (toggle && opts.allowToggles !== true) throw new Error("toggle is not allowed");
+      if (isCrawlerUnsafeSubtree(live)) throw new Error("control is destructive or session-ending");
+      const callMs = Math.max(1, Math.min(15_000, remaining()));
+      const res = await client.call(
+        "click",
+        { key: live.key, expect: { ...expectOf(live), pkg: targetPkg } },
+        callMs,
+      );
       checkResult(res);
     };
 
@@ -1101,7 +1344,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       explored.set(screenId, seen);
       for (const candidate of candidates) {
         if (stopped) break;
-        if (actions >= maxActions || Date.now() >= deadline) {
+        if (actions >= maxActions || remaining() <= 0) {
           stopped = true;
           result.failures.push({ screenId, reason: "crawl budget exhausted" });
           break;
@@ -1111,15 +1354,16 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
         actions += 1;
         try {
           await tap(candidate);
-          await settle(client);
-          const after = await dumpTree(client);
-          if (after.pkg !== targetPkg) {
+          await settle();
+          const after = await dump();
+          if (after.pkg === "" || isSkippablePkg(after.pkg) || after.pkg !== targetPkg) {
             result.failures.push({
               screenId,
               gid: candidate.node.gid,
               label: candidate.label,
               reason: "left the target app",
             });
+            if (stopped) break;
             const returned = await backTo(screenId);
             if (returned === undefined) {
               stopped = true;
@@ -1130,6 +1374,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           const afterIdentity = screenIdentity(after);
           if (afterIdentity.id !== screenId && !visited.has(afterIdentity.id) && visited.size >= maxScreens) {
             result.skipped += 1;
+            if (stopped) break;
             const returned = await backTo(screenId);
             if (returned === undefined) {
               stopped = true;
@@ -1148,6 +1393,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           if (afterId === screenId) continue;
           result.edges += 1;
           if (!visited.has(afterId)) await explore(after, depth + 1);
+          if (stopped) break;
           const returned = await backTo(screenId);
           if (returned === undefined) {
             stopped = true;
@@ -1160,9 +1406,10 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
             label: candidate.label,
             reason: err instanceof Error ? err.message : String(err),
           });
+          if (stopped) break;
           try {
-            const now = await dumpTree(client);
-            if (now.pkg !== targetPkg) {
+            const now = await dump();
+            if (now.pkg === "" || isSkippablePkg(now.pkg) || now.pkg !== targetPkg) {
               const returned = await backTo(screenId);
               if (returned === undefined) {
                 stopped = true;
@@ -1178,8 +1425,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
     };
 
     await explore(tree, 0);
-    await recorder.flush();
-    result.saved = true;
+    result.saved = await recorder.flush();
   } catch (err) {
     result.failures.push({ reason: err instanceof Error ? err.message : String(err) });
   }

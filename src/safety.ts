@@ -30,14 +30,24 @@ const SESSION_ENDING_WORDS = new RegExp(
   "iu",
 );
 
+/** `com.app:id/logOutBtn` -> `log out btn`; punctuation and camelCase split. */
+function idWordsOf(id: string): string {
+  return id
+    .replace(/^.*:id\//, "")
+    .replace(/^.*\//, "")
+    .replace(/(\p{Ll}|\p{N})(\p{Lu})/gu, "$1 $2")
+    .replace(/(\p{Lu})(\p{Lu}\p{Ll})/gu, "$1 $2")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
 /** True when a control's label, description, or resource id is destructive or ends the session. */
 export function isCrawlerUnsafeLabel(text?: string, desc?: string, id?: string): boolean {
   if (destructiveIn(text, desc) !== undefined) return true;
   for (const value of [text, desc]) {
     if (value !== undefined && SESSION_ENDING_WORDS.test(value)) return true;
   }
-  // Resource ids use separators the word lookarounds treat as part of a word.
-  const idWords = id?.replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  if (idWords === undefined || idWords === "") return false;
+  const idWords = id === undefined || id === "" ? "" : idWordsOf(id);
+  if (idWords === "") return false;
   return destructiveIn(idWords) !== undefined || SESSION_ENDING_WORDS.test(idWords);
 }

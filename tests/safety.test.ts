@@ -32,6 +32,14 @@ describe("isCrawlerUnsafeLabel", () => {
     expect(isCrawlerUnsafeLabel("", "", "com.example.app:id/login_button")).toBe(false);
   });
 
+  test("splits camelCase resource ids before matching", () => {
+    expect(isCrawlerUnsafeLabel("", "", "com.example.app:id/logOutBtn")).toBe(true);
+    expect(isCrawlerUnsafeLabel("", "", "com.example.app:id/deleteAccountBtn")).toBe(true);
+    expect(isCrawlerUnsafeLabel("", "", "com.example.app:id/signOutButton")).toBe(true);
+    expect(isCrawlerUnsafeLabel("", "", "com.example.app:id/loginBtn")).toBe(false);
+    expect(isCrawlerUnsafeLabel("", "", "com.example.app:id/openSettings")).toBe(false);
+  });
+
   test("allows sign-in and navigation labels", () => {
     expect(isCrawlerUnsafeLabel("Log in")).toBe(false);
     expect(isCrawlerUnsafeLabel("Sign in")).toBe(false);

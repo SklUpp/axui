@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { BridgeClient } from "../src/client.ts";
@@ -10,6 +10,7 @@ import {
   createGraphRecorder,
   findInGraph,
   graphDir,
+  graphFilePath,
   listGraphs,
   listScreens,
   loadGraphByKeys,
@@ -584,5 +585,300 @@ describe("graph crawler", () => {
     expect(result.failures.some((failure) => failure.reason.includes("left the target app"))).toBe(true);
     expect(client.stats.backs).toBe(3);
     expect(result.saved).toBe(true);
+  });
+});
+
+
+describe("privacy", () => {
+  test("omits editable and PII-looking text from summaries and disk", () => {
+    const dir = tempDir();
+    const secret = tree(
+      [
+        node({ key: "0.0", gid: "edit", cls: "android.widget.EditText", text: "hunter2 secret", desc: "hunter2 desc", editable: true }),
+        node({ key: "0.1", gid: "mail", cls: "android.widget.TextView", text: "alice@example.com" }),
+        node({ key: "0.2", gid: "code", cls: "android.widget.TextView", text: "code 123456" }),
+        node({ key: "0.3", gid: "long", cls: "android.widget.TextView", text: "x".repeat(70) }),
+        node({ key: "0.4", gid: "safe", cls: "android.widget.TextView", text: "Wi-Fi" }),
+      ],
+      "privacy",
+    );
+    const graph = emptyGraph();
+    const stored = recordScreen(graph, secret);
+    expect(stored).toBeDefined();
+    const byGid = new Map(stored!.nodes.map((entry) => [entry.gid, entry]));
+    expect(byGid.get("edit")?.label).toBeUndefined();
+    expect(byGid.get("edit")?.desc).toBeUndefined();
+    for (const gid of ["mail", "code", "long"]) {
+      expect(byGid.get(gid)?.label).toBeUndefined();
+      expect(byGid.get(gid)?.desc).toBeUndefined();
+    }
+    expect(byGid.get("safe")?.label).toBe("Wi-Fi");
+    expect(stored!.labels).toEqual(["Wi-Fi"]);
+
+    const path = saveGraph(graph, { dir });
+    const raw = readFileSync(path, "utf8");
+    for (const value of ["hunter2", "alice@example.com", "code 123456", "x".repeat(70)]) {
+      expect(raw).not.toContain(value);
+    }
+  });
+
+  test("omits sensitive dialog guard labels", async () => {
+    const dir = tempDir();
+    const client = countingClient(["com.example.app"]);
+    const recorder = createGraphRecorder(client, { dir, deviceKey: "test-device" });
+    const before = tree([node({ key: "0.0", gid: "open", cls: "android.widget.Button", text: "Open", clickable: true })], "before");
+    const after = tree(
+      [
+        node({ key: "0.0", gid: "open", cls: "android.widget.Button", text: "Open", clickable: true }),
+        node({ key: "0.1", gid: "dialog", cls: "android.app.AlertDialog", text: "alice@example.com" }),
+      ],
+      "after",
+    );
+    await recorder.recordTransition(before, after, { action: "click", gid: "open" });
+    const graph = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(graph.edges[0]?.guards ?? []).not.toContain("alice@example.com");
+  });
+});
+
+describe("storage hardening", () => {
+  test("filenames are collision-resistant and bounded", () => {
+    const dir = tempDir();
+    const a = graphFilePath("a/b", "c", dir);
+    const b = graphFilePath("a:b", "c", dir);
+    expect(a).not.toBe(b);
+    expect(basename(a)).toMatch(/^[A-Za-z0-9._-]+\.json$/);
+    expect(basename(a).length).toBeLessThan(255);
+    expect(basename(a)).toContain("__");
+  });
+
+  test("rejects symlinked graph roots and files", () => {
+    const base = tempDir();
+    const real = join(base, "real");
+    const other = join(base, "other");
+    mkdirSync(real);
+    mkdirSync(other);
+    saveGraph(emptyGraph(), { dir: real });
+    const realPath = graphFilePath("test-device", "com.example.app", real);
+    const linkPath = graphFilePath("test-device", "com.example.app", other);
+    symlinkSync(realPath, linkPath);
+    expect(loadGraphByKeys("test-device", "com.example.app", { dir: other }).screens).toHaveLength(0);
+
+    const linkRoot = join(base, "link-root");
+    symlinkSync(real, linkRoot);
+    expect(loadGraphByKeys("test-device", "com.example.app", { dir: linkRoot }).screens).toHaveLength(0);
+    expect(() => saveGraph(emptyGraph(), { dir: linkRoot })).toThrow();
+  });
+
+  test("rejects oversized files before parsing", () => {
+    const dir = tempDir();
+    const path = graphFilePath("test-device", "com.example.app", dir);
+    writeFileSync(path, "x".repeat(MAX_BYTES + 1), { mode: 0o600 });
+    expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(0);
+  });
+
+  test("rejects a keyed load whose stored identity does not match", () => {
+    const dir = tempDir();
+    const path = graphFilePath("test-device", "com.example.app", dir);
+    const graph = emptyGraph();
+    graph.device = "other-device";
+    writeFileSync(path, JSON.stringify(graph), { mode: 0o600 });
+    expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(0);
+  });
+
+  test("invalidates an unversioned cache when a version appears", () => {
+    const dir = tempDir();
+    const graph = emptyGraph();
+    graph.screens.push(screen("s1", 1));
+    saveGraph(graph, { dir });
+    const loaded = loadGraphByKeys("test-device", graph.pkg, { dir, appVersion: "1:1.0" });
+    expect(loaded.screens).toHaveLength(0);
+    expect(loaded.appVersion).toBe("1:1.0");
+  });
+
+  test("prefers the most-observed equal-length path", () => {
+    const graph = emptyGraph();
+    for (const id of ["S", "A", "B", "T"]) graph.screens.push(screen(id, 1));
+    const edge = (from: string, to: string, gid: string, seen: number) => ({
+      from,
+      to,
+      action: { kind: "click" as const, gid },
+      seen,
+      ok: seen,
+      lastSeen: 1,
+    });
+    graph.edges.push(edge("S", "A", "a", 1), edge("S", "B", "b", 9), edge("A", "T", "a", 1), edge("B", "T", "b", 1));
+    const path = shortestPath(graph, "S", { toScreenId: "T" });
+    expect(path?.map((step) => step.to)).toEqual(["B", "T"]);
+  });
+});
+
+describe("crawler safety", () => {
+  test("rejects a container whose descendant label is destructive", async () => {
+    const dir = tempDir();
+    const home = tree(
+      [
+        node({ key: "0.0", gid: "card", cls: "android.widget.LinearLayout", id: "card", clickable: true }, [
+          node({ key: "0.0.0", gid: "child-delete", cls: "android.widget.TextView", id: "child-delete", text: "Delete" }),
+        ]),
+      ],
+      "home",
+    );
+    const client = machineClient({ pkg: "com.example.app", states: { home }, initial: "home" });
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxActions: 5,
+      timeoutMs: 5000,
+    });
+    expect(client.stats.clicks).toHaveLength(0);
+    expect(result.skipped).toBeGreaterThanOrEqual(1);
+  });
+
+  test("aborts when the live tree changes before the tap", async () => {
+    const dir = tempDir();
+    const original = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
+      "one",
+    );
+    const changed = tree(
+      [
+        node({ key: "0.0", gid: "open1", cls: "android.widget.Button", id: "open1", text: "Open", clickable: true }),
+        node({ key: "0.1", gid: "open2", cls: "android.widget.Button", id: "open2", text: "Open", clickable: true }),
+      ],
+      "two",
+    );
+    let treeCalls = 0;
+    let clicks = 0;
+    const client = {
+      async call(op: string) {
+        if (op === "tree") {
+          treeCalls += 1;
+          return { ok: true, value: treeCalls === 1 ? original : changed, ms: 0 };
+        }
+        if (op === "currentApp") {
+          return { ok: true, value: { pkg: "com.example.app", activity: "com.example.app/.Main" }, ms: 0 };
+        }
+        if (op === "apps") {
+          return { ok: true, value: { apps: [{ pkg: "com.example.app", label: "App", versionCode: 1, versionName: "1.0" }] }, ms: 0 };
+        }
+        if (op === "click") {
+          clicks += 1;
+          return { ok: true, value: { key: "0.0", text: "", bounds: [0, 0, 1, 1], byCoord: false }, ms: 0 };
+        }
+        if (op === "idle") return { ok: true, value: { stable: true, hash: "", waitedMs: 0 }, ms: 0 };
+        if (op === "key") return { ok: true, value: { name: "back" }, ms: 0 };
+        return { ok: false, code: "unknown_op", error: op, ms: 0 };
+      },
+    } as unknown as BridgeClient;
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxActions: 3,
+      timeoutMs: 5000,
+    });
+    expect(clicks).toBe(0);
+    expect(result.failures.some((failure) => failure.reason.includes("uniquely"))).toBe(true);
+  });
+
+  test("counts BACK against maxActions and stops unwinding extra BACKs", async () => {
+    const dir = tempDir();
+    const states: Record<string, TreeInfo> = {};
+    for (let i = 0; i < 4; i += 1) {
+      states[`s${i}`] = tree(
+        [node({ key: "0.0", gid: `next-${i}`, cls: "android.widget.Button", id: `next-${i}`, text: "Next", clickable: true })],
+        `hash-${i}`,
+      );
+    }
+    const client = machineClient({
+      pkg: "com.example.app",
+      states,
+      initial: "s0",
+      click: (state, key) => {
+        if (key !== "0.0") return undefined;
+        const index = Number(state.slice(1)) + 1;
+        return index < 4 ? `s${index}` : undefined;
+      },
+      back: (state) => {
+        const index = Number(state.slice(1));
+        return index > 0 ? `s${index - 1}` : undefined;
+      },
+    });
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxScreens: 5,
+      maxActions: 2,
+      maxDepth: 5,
+      timeoutMs: 5000,
+    });
+    expect(result.screens).toBe(3);
+    expect(client.stats.clicks).toHaveLength(2);
+    expect(client.stats.backs).toBe(0);
+    expect(result.saved).toBe(true);
+  });
+
+  test("recognizes a variant screen while backing out", async () => {
+    const dir = tempDir();
+    const home = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
+      "home",
+    );
+    const child = tree(
+      [node({ key: "0.0", gid: "detail", cls: "android.widget.TextView", id: "detail", text: "Detail" })],
+      "child",
+    );
+    const variant = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open again", clickable: true })],
+      "variant",
+      "com.example.app/.Main",
+    );
+    const client = machineClient({
+      pkg: "com.example.app",
+      states: { home, child, variant },
+      initial: "home",
+      click: (state, key) => (state === "home" && key === "0.0" ? "child" : undefined),
+      back: (state) => (state === "child" ? "variant" : "home"),
+    });
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxScreens: 5,
+      maxActions: 10,
+      timeoutMs: 5000,
+    });
+    expect(result.saved).toBe(true);
+    expect(client.stats.backs).toBe(1);
+    expect(client.current()).toBe("variant");
+    expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(2);
+  });
+
+  test("reports saved:false when the graph directory cannot be written", async () => {
+    const base = tempDir();
+    const blocked = join(base, "blocked");
+    writeFileSync(blocked, "not a directory");
+    const home = tree([], "home");
+    const client = machineClient({ pkg: "com.example.app", states: { home }, initial: "home" });
+    const result = await buildGraph(client, {
+      dir: blocked,
+      deviceKey: "test-device",
+      maxActions: 2,
+      timeoutMs: 5000,
+    });
+    expect(result.saved).toBe(false);
+  });
+
+  test("refuses permission/package hosts before launch", async () => {
+    const dir = tempDir();
+    const home = tree([], "home");
+    const client = machineClient({ pkg: "com.example.app", states: { home }, initial: "home" });
+    const result = await buildGraph(client, {
+      app: "com.android.permissioncontroller",
+      dir,
+      deviceKey: "test-device",
+      timeoutMs: 5000,
+    });
+    expect(result.failures.some((failure) => failure.reason.includes("system package"))).toBe(true);
+    expect(client.stats.healthCalls).toBe(0);
+    expect(client.stats.appCalls).toBe(0);
   });
 });
