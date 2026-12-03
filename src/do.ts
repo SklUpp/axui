@@ -965,7 +965,7 @@ interface TabExploreOptions {
  * the node bounds. AxSelect.find is the matcher `resolveCandidates` uses; the
  * key/sid identity check keeps a duplicate label from selecting a sibling.
  */
-function uniqueTabSelector(tree: TreeInfo, node: UiNode): Selector {
+function uniqueTabSelector(tree: TreeInfo, node: UiNode): Selector | null {
   const attempts: Selector[] = [];
   if (node.id !== "") attempts.push([{ id: node.id }]);
   if (node.desc !== "") attempts.push([{ desc: node.desc }]);
@@ -978,7 +978,7 @@ function uniqueTabSelector(tree: TreeInfo, node: UiNode): Selector {
     const match = matches[0]!;
     if (match.node.key === node.key || (node.sid !== "" && match.node.sid === node.sid)) return selector;
   }
-  return [{ cls: node.cls, boundsInside: node.bounds }];
+  return null;
 }
 
 /**
@@ -1020,8 +1020,11 @@ async function exploreTabs(
     ) {
       const id = node.sid !== "" ? node.sid : node.key;
       if (!seen.has(id)) {
-        seen.add(id);
-        candidates.push({ node, selector: uniqueTabSelector(tree, node), selectedSibling });
+        const selector = uniqueTabSelector(tree, node);
+        if (selector !== null) {
+          seen.add(id);
+          candidates.push({ node, selector, selectedSibling });
+        }
       }
     }
     for (const child of node.children) visit(child, node.children);
@@ -1040,7 +1043,7 @@ async function exploreTabs(
     if (!touched) return;
     try {
       const current = await dumpTree(client);
-      if (originalSelector !== null && original !== null) {
+      if (originalSelector !== null && original !== null && current.pkg === tree.pkg) {
         const matches = AxSelect.find(current.root, originalSelector, { limit: 2 });
         const match = matches.length === 1 ? matches[0]!.node : null;
         const same =
@@ -1056,7 +1059,7 @@ async function exploreTabs(
           opts.aborted?.();
           opts.scrollAction();
           await clickMatch(client, originalSelector, {
-            expectedPkg: current.pkg,
+            expectedPkg: tree.pkg,
             timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
           });
           return;
@@ -1081,6 +1084,12 @@ async function exploreTabs(
       const label = (candidate.node.text || candidate.node.desc || "").trim();
       const selector = candidate.selector;
       const beforeTabTree = await dumpTree(client);
+      if (beforeTabTree.pkg !== tree.pkg) {
+        warnings.push(
+          `explore: foreground changed to ${JSON.stringify(beforeTabTree.pkg)} before switching tab ${JSON.stringify(label)}`,
+        );
+        return null;
+      }
       if (AxSelect.first(beforeTabTree.root, selector) === null) continue;
       opts.beforeAct?.({ action: "click", target: label, selector, node: candidate.node });
       opts.aborted?.();
@@ -1089,7 +1098,7 @@ async function exploreTabs(
       const before = snapshot(beforeTabTree);
       try {
         await clickMatch(client, selector, {
-          expectedPkg: beforeTabTree.pkg,
+          expectedPkg: tree.pkg,
           timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
         });
       } catch (err) {

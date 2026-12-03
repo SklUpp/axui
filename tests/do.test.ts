@@ -2479,6 +2479,89 @@ describe("visual diff and graph detour navigation", () => {
     expect(JSON.stringify(result.flow.steps[1])).toContain("Export");
   }, 15000);
 
+  test("--explore skips tabs whose selectors cannot be made unique", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 360, 180],
+    });
+    const twinA = uiNode({
+      cls: "android.widget.Button",
+      text: "Tab",
+      clickable: true,
+      selected: false,
+      bounds: [360, 100, 540, 180],
+    });
+    const twinB = uiNode({
+      cls: "android.widget.Button",
+      text: "Tab",
+      clickable: true,
+      selected: false,
+      bounds: [360, 100, 540, 180],
+    });
+    const tree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, twinA, twinB]),
+      "h-home",
+    );
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).toHaveLength(0);
+  }, 15000);
+
+  test("--explore rejects foreground drift before the tab snapshot", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const tree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab]),
+      "h-home",
+    );
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    class EarlyDriftClient extends BridgeClient {
+      private dumps = 0;
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        const res = await stubClient(device).call(op, args);
+        if (op === "tree") {
+          this.dumps += 1;
+          if (this.dumps >= 3 && res.ok && res.value !== undefined) {
+            const value = structuredClone(res.value) as TreeInfo;
+            value.pkg = "com.other.app";
+            return { ...res, value };
+          }
+        }
+        return res;
+      }
+    }
+    const result = await runDo(new EarlyDriftClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).toHaveLength(0);
+    expect(device.keys).not.toContain("back");
+  }, 15000);
+
   test("follows a recorded graph click edge when target is absent on the current screen", async () => {
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-detour-"));
     const tabBtn = uiNode({
