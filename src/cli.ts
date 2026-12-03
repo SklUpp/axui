@@ -14,6 +14,7 @@ import {
   numberList,
   splitArgv,
   UsageError,
+  type Flag,
   type ParsedArgv,
 } from "./args.ts";
 import { BridgeClient, BridgeError, clientFromEnv } from "./client.ts";
@@ -78,48 +79,9 @@ import type {
   UiNode,
 } from "./types.ts";
 
-const USAGE = `ax — control an Android app through the axbridge accessibility service
+const USAGE_HEADER = "ax — control an Android app through the axbridge accessibility service";
 
-  ax pair <token>                          store token (also: AX_TOKEN / AX_URL env)
-  ax init [--force]                        create empty config (refuses to erase a saved token)
-  ax connect [--url URL] [--adb SERIAL] [--install PATH] [--enable-service] [--json]
-                                           probe, forward/install/enable over adb, import the token, save config
-  ax doctor [--fix-commands] [--json]      check app server, token, service state
-  ax status [--json]                       /health summary
-  ax inspect [--query W] [--all] [--full] [--brief] [--windows] [--wait-idle] [--max N] [--depth N] [--interactive] [--since HASH] [--json]
-                                           compact map (default), raw tree (--full), or word query (--query);
-                                           --depth/--interactive/--since require --full
-  ax act <action> [target flags] [--json]  one verified action
-  ax act --steps '<json|@file|->' [--json] ordered steps (wait pauses locally)
-  ax auto "<goal>" [--dry-run] [--keep] [--lock|--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
-            [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
-            [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]
-            [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
-                                           deterministic executor: open/click/type/wait/swipe/scroll
-                                           --no-explore disables the default one-shot drawer/overflow probe;
-                                           --until stops when it holds, --max-attempts retries the whole task
-  ax flow run <flow.json> [--app <pkg|label>] [--lock|--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
-  ax flow record [-o flow.json] [--duration 15000] [--json]
-  ax flow scaffold [-o flow.json] [--force] [--json]
-  ax script <file.js> [args...] [--json]
-  ax screenshot [-o file.png] [--scale 0<s<=1] [--crop x,y,w,h] [--json]
-  ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 20000] [--json]
-                                           start app/URI and wait until its window is active
-  ax apps [--json]                         launchable packages
-  ax apk index <pkg> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
-                                           static APK index in the default cache; pulls base.apk when needed
-  ax apk translate <pkg> <text> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
-                                           locale strings sharing the resource id of <text>
-  ax lock on|off [--message S] [--timeout N] [--json]  block/report/unlock user input
-  ax disable [--json]                      stop the bridge and disable the accessibility service
-  ax watch [--interval 400] [--count N] [--json]
-  ax clipboard [get | set <text>] [--json]
-  ax shell
-  ax schema [--json]                       machine-readable command catalog (JSON)
-  ax mcp                                   MCP stdio server (JSON-RPC, one object per line)
-  ax help                                  this text
-
-Act targets: --node <tree key> | --sid <sid> | --gid G | --text S | --desc S | --id S | --cls S | --at x,y
+const USAGE_FOOTER = `Act targets: --node <tree key> | --sid <sid> | --gid G | --text S | --desc S | --id S | --cls S | --at x,y
 Act actions: click long type swipe key scroll check uncheck imeEnter paste copy cut focus wait gesture
   type: --value S [--clear]; key: --name K
   scroll: --direction up|down|left|right
@@ -130,9 +92,22 @@ Act verify: --gone <key> --gone-gid G --appear S --verify-pkg P [--timeout 5000]
 Key names: back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown
 Exit codes: 0 ok, 1 device/op error, 2 usage, 3 bridge unreachable/service off, 4 timeout, 5 assertion failed`;
 
+/** Rendered from SCHEMA so `ax help` cannot drift from the command catalog. */
+function renderUsage(): string {
+  const lines = [USAGE_HEADER, ""];
+  for (const command of SCHEMA.commands) {
+    lines.push(`  ${command.usage.split("\n").join("\n  ")}`);
+    lines.push(`    ${command.summary}`);
+  }
+  lines.push("", USAGE_FOOTER);
+  return lines.join("\n");
+}
+
+const USAGE = renderUsage();
+
 async function cmdApk(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["apk", "adb", "refresh", "json"]);
+  assertCommandFlags("apk", parsed.flags);
   const [sub, pkg, text] = parsed.positionals;
   if (sub === undefined || pkg === undefined) {
     throw new UsageError("usage: ax apk index <pkg> [--apk PATH] | ax apk translate <pkg> <text>");
@@ -213,8 +188,20 @@ function wantsJsonOutput(argv: string[]): boolean {
   }
 }
 
-function noExtra(parsed: ParsedArgv): void {
-  assertFlags(parsed.flags, []);
+/** Flags the catalog declares for `command`; a missing command is a coding error. */
+function schemaFlagNames(command: string): readonly string[] {
+  const entry = SCHEMA.commands.find((candidate) => candidate.name === command);
+  if (!entry) throw new Error(`schema has no ${JSON.stringify(command)} command`);
+  return entry.flags.map((flag) => flag.name);
+}
+
+/** Rejects flags the catalog does not declare; `allowed` narrows a subcommand. */
+function assertCommandFlags(command: string, flags: Flag[], allowed?: readonly string[]): void {
+  assertFlags(flags, allowed ?? schemaFlagNames(command));
+}
+
+function noExtra(command: string, parsed: ParsedArgv): void {
+  assertCommandFlags(command, parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
 }
 
@@ -222,7 +209,7 @@ function noExtra(parsed: ParsedArgv): void {
 
 async function cmdPair(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, []);
+  assertCommandFlags("pair", parsed.flags);
   if (parsed.positionals.length !== 1) throw new UsageError("pair needs exactly one token");
   const token = parsed.positionals[0].trim().toLowerCase();
   if (!/^[0-9a-f]{16}$/.test(token)) {
@@ -235,7 +222,7 @@ async function cmdPair(rest: string[]): Promise<number> {
 
 async function cmdInit(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["force"]);
+  assertCommandFlags("init", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
   const force = hasFlag(parsed.flags, "force");
   let file: Record<string, unknown> = {};
@@ -256,7 +243,7 @@ async function cmdInit(rest: string[]): Promise<number> {
 
 async function cmdConnect(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["url", "adb", "install", "enable-service", "json"]);
+  assertCommandFlags("connect", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
   const url = flagValue(parsed.flags, "url");
   const adbSerial = flagValue(parsed.flags, "adb");
@@ -278,7 +265,7 @@ async function cmdConnect(rest: string[]): Promise<number> {
 
 async function cmdDoctor(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "fix-commands"]);
+  assertCommandFlags("doctor", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError("doctor takes no arguments");
   const lines: string[] = [];
   const result = await runDoctor(clientFromEnv(), loadConfig(), { line: (message) => lines.push(message) }, {
@@ -295,7 +282,7 @@ async function cmdDoctor(rest: string[]): Promise<number> {
 
 async function cmdStatus(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
+  assertCommandFlags("status", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError("status takes no arguments");
   const health = await clientFromEnv().health();
   const agent = health.agent;
@@ -335,7 +322,7 @@ async function cmdStatus(rest: string[]): Promise<number> {
 
 async function cmdDisable(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
+  assertCommandFlags("disable", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError("disable takes no arguments");
   const json = hasFlag(parsed.flags, "json");
   const client = clientFromEnv();
@@ -423,7 +410,7 @@ function lockNotes(): {
 
 async function cmdLock(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["message", "timeout", "json"]);
+  assertCommandFlags("lock", parsed.flags);
   if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
   const action = parsed.positionals[0];
   let on: boolean | undefined;
@@ -457,7 +444,7 @@ async function cmdLock(rest: string[]): Promise<number> {
 
 async function cmdApps(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
+  assertCommandFlags("apps", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError("apps takes no arguments");
   const res = await clientFromEnv().call("apps");
   checkResult(res);
@@ -472,7 +459,7 @@ async function cmdApps(rest: string[]): Promise<number> {
 
 async function cmdOpen(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["timeout", "uri", "json"]);
+  assertCommandFlags("open", parsed.flags);
   const uri = flagValue(parsed.flags, "uri");
   if (uri === "") throw new UsageError("--uri needs a URL");
   if (uri !== undefined && parsed.positionals.length > 0) {
@@ -497,23 +484,9 @@ async function cmdOpen(rest: string[]): Promise<number> {
   return 0;
 }
 
-const INSPECT_FLAGS = [
-  "query",
-  "all",
-  "full",
-  "brief",
-  "windows",
-  "wait-idle",
-  "max",
-  "depth",
-  "interactive",
-  "since",
-  "json",
-];
-
 async function cmdInspect(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, INSPECT_FLAGS);
+  assertCommandFlags("inspect", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError(`unexpected argument ${parsed.positionals[0]}`);
   const json = hasFlag(parsed.flags, "json");
   const all = hasFlag(parsed.flags, "all");
@@ -746,7 +719,7 @@ async function cmdBatch(rest: string[]): Promise<number> {
 
 async function cmdSchema(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
+  assertCommandFlags("schema", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError("schema takes no arguments");
   out(JSON.stringify(SCHEMA, null, 2) + "\n");
   return 0;
@@ -765,7 +738,7 @@ function treeHasNode(tree: TreeInfo, key: string, sid: string): boolean {
 
 async function cmdClipboard(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json"]);
+  assertCommandFlags("clipboard", parsed.flags);
   const mode = parsed.positionals[0] ?? "get";
   const client = clientFromEnv();
   let text: string;
@@ -852,10 +825,16 @@ function eventSignature(data: Record<string, unknown>): string {
   return id + "|" + (bounds ? bounds.join(",") : "");
 }
 
+/** Flow subcommands narrow the catalog's union; each set stays a subset of it. */
+const FLOW_FLAGS = schemaFlagNames("flow");
+const FLOW_RUN_FLAGS = FLOW_FLAGS.filter((name) => !["o", "output", "duration", "force"].includes(name));
+const FLOW_RECORD_FLAGS = FLOW_FLAGS.filter((name) => ["o", "output", "duration", "json"].includes(name));
+const FLOW_SCAFFOLD_FLAGS = FLOW_FLAGS.filter((name) => ["o", "output", "force", "json"].includes(name));
+
 /** Builds a flow from recorded accessibility input events. */
 async function cmdRecord(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["o", "output", "duration", "json"]);
+  assertCommandFlags("flow", parsed.flags, FLOW_RECORD_FLAGS);
   if (parsed.positionals.length > 0) throw new UsageError("record takes no positional arguments");
   const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o");
   if (file === "") throw new UsageError("record: -o needs a file path");
@@ -1097,34 +1076,6 @@ async function executeDeviceAct(opts: DeviceActOptions): Promise<number> {
   return asserted ? 5 : 0;
 }
 
-const ACT_FLAGS = [
-  "node",
-  "sid",
-  "gid",
-  "text",
-  "desc",
-  "id",
-  "cls",
-  "at",
-  "value",
-  "name",
-  "direction",
-  "from",
-  "to",
-  "path",
-  "ms",
-  "clear",
-  "gone",
-  "gone-gid",
-  "appear",
-  "verify-pkg",
-  "timeout",
-  "first",
-  "steps",
-  "idem",
-  "json",
-];
-
 const SCROLL_BY_DIRECTION: Readonly<Record<string, ScrollDirection>> = {
   up: "backward",
   down: "forward",
@@ -1268,12 +1219,14 @@ async function emitAction(
 
 async function cmdAct(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ACT_FLAGS);
+  assertCommandFlags("act", parsed.flags);
   const json = hasFlag(parsed.flags, "json");
   const jsonArg = json ? ["--json"] : [];
   const stepsRaw = flagValue(parsed.flags, "steps");
   if (stepsRaw !== undefined) {
     if (parsed.positionals.length > 0) throw new UsageError("act --steps takes no action");
+    // Batch mode parses its own JSON; only --json applies, so reject the rest.
+    assertCommandFlags("act", parsed.flags, ["steps", "json"]);
     const input =
       stepsRaw === "-"
         ? readFileSync(0, "utf8")
@@ -1619,7 +1572,7 @@ async function cmdAct(rest: string[]): Promise<number> {
 
 async function cmdScreenshot(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["o", "output", "scale", "crop", "json"]);
+  assertCommandFlags("screenshot", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError("screenshot takes no positional arguments");
   const scaleRaw = flagValue(parsed.flags, "scale");
   let scale: number | undefined;
@@ -1669,7 +1622,7 @@ async function cmdScreenshot(rest: string[]): Promise<number> {
 
 async function cmdWatch(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["interval", "json", "count"]);
+  assertCommandFlags("watch", parsed.flags);
   if (parsed.positionals.length > 0) throw new UsageError("watch takes no positional arguments");
   const interval = numberFlag(parsed.flags, "interval", 400) ?? 400;
   if (interval < 0) throw new UsageError("--interval must be non-negative");
@@ -1837,7 +1790,7 @@ function moduleError(label: string, err: unknown): OpError {
 async function cmdScript(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
   const json = hasFlag(parsed.flags, "json");
-  assertFlags(parsed.flags, ["json"]);
+  assertCommandFlags("script", parsed.flags);
   const file = parsed.positionals[0];
   if (!file) throw new UsageError("script needs a script file");
   const args = parsed.positionals.slice(1);
@@ -1882,7 +1835,7 @@ async function cmdScript(rest: string[]): Promise<number> {
 
 async function cmdFlow(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "o", "output", "duration", "force", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"]);
+  assertCommandFlags("flow", parsed.flags);
   const sub = parsed.positionals[0];
   const selected = (allowed: readonly string[]): string[] => {
     const tokens: string[] = [];
@@ -1901,22 +1854,22 @@ async function cmdFlow(rest: string[]): Promise<number> {
     }
   };
   if (sub === "run") {
-    accept(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"]);
+    accept(FLOW_RUN_FLAGS);
     if (parsed.positionals.length < 2) throw new UsageError("flow run needs a flow file");
     if (parsed.positionals.length > 2) throw new UsageError(`unexpected argument ${parsed.positionals[2]}`);
     const file = parsed.positionals[1];
     if (file === undefined) throw new UsageError("flow run needs a flow file");
-    return cmdFlowRun([file, ...selected(["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"])]);
+    return cmdFlowRun([file, ...selected(FLOW_RUN_FLAGS)]);
   }
   if (sub === "record") {
-    accept(["json", "o", "output", "duration"]);
+    accept(FLOW_RECORD_FLAGS);
     if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
-    return cmdRecord(selected(["json", "o", "output", "duration"]));
+    return cmdRecord(selected(FLOW_RECORD_FLAGS));
   }
   if (sub === "scaffold") {
-    accept(["json", "o", "output", "force"]);
+    accept(FLOW_SCAFFOLD_FLAGS);
     if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
-    return cmdScaffold(selected(["json", "o", "output", "force"]));
+    return cmdScaffold(selected(FLOW_SCAFFOLD_FLAGS));
   }
   if (sub === undefined) throw new UsageError("flow needs run, record, or scaffold");
   throw new UsageError(`flow expects run, record, or scaffold, got ${JSON.stringify(sub)}`);
@@ -1924,7 +1877,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
 
 async function cmdFlowRun(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["json", "var", "lock", "no-lock", "hud", "no-hud", "app", "journal", "shot-on-fail", "within", "allow-permissions", "timeout"]);
+  assertCommandFlags("flow", parsed.flags, FLOW_RUN_FLAGS);
   const positionals = parsed.positionals[0] === "run" ? parsed.positionals.slice(1) : parsed.positionals;
   const file = positionals[0];
   if (!file) throw new UsageError("flow needs a flow file");
@@ -1987,7 +1940,7 @@ function scaffoldSelector(node: UiNode): Condition | null {
 
 async function cmdScaffold(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, ["o", "output", "json", "force"]);
+  assertCommandFlags("flow", parsed.flags, FLOW_SCAFFOLD_FLAGS);
   if (parsed.positionals.length > 0) throw new UsageError("scaffold takes no positional arguments");
   const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o");
   if (file === "") throw new UsageError("scaffold: -o needs a file path");
@@ -2031,35 +1984,7 @@ async function cmdScaffold(rest: string[]): Promise<number> {
 
 async function cmdAuto(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  assertFlags(parsed.flags, [
-    "dry-run",
-    "json",
-    "keep",
-    "timeout",
-    "max-scroll",
-    "max-actions",
-    "max-recover",
-    "max-back",
-    "lock",
-    "no-lock",
-    "hud",
-    "no-hud",
-    "shot-on-fail",
-    "app",
-    "within",
-    "strict",
-    "first",
-    "no-back",
-    "no-dismiss",
-    "allow-permissions",
-    "explore",
-    "no-explore",
-    "until",
-    "max-attempts",
-    "journal",
-    "sid",
-    "node",
-  ]);
+  assertCommandFlags("auto", parsed.flags);
   const goal = parsed.positionals.join(" ").trim();
   if (goal === "") throw new UsageError('auto needs a goal, e.g. ax auto "open Settings; click Wi-Fi"');
   const timeoutMs = intFlag(parsed.flags, "timeout", 30000) ?? 30000;
@@ -2188,7 +2113,7 @@ async function captureFailureShot(client: BridgeClient): Promise<string | undefi
 
 async function cmdShell(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  noExtra(parsed);
+  noExtra("shell", parsed);
   let mod: ReplModule;
   try {
     mod = (await import("./repl.ts")) as unknown as ReplModule;
@@ -2202,7 +2127,7 @@ async function cmdShell(rest: string[]): Promise<number> {
 
 async function cmdMcp(rest: string[]): Promise<number> {
   const parsed = splitArgv(rest);
-  noExtra(parsed);
+  noExtra("mcp", parsed);
   let mod: McpModule;
   try {
     mod = (await import("./mcp.ts")) as unknown as McpModule;
