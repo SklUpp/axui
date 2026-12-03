@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient, BridgeError } from "../src/client.ts";
 import { runFlow } from "../src/flow.ts";
-import { listGraphs } from "../src/graph.ts";
+import { graphScreenIdOf, listGraphs } from "../src/graph.ts";
 import type { CommandResult, GraphFile, OpArgs, OpName, TreeInfo, UiNode } from "../src/types.ts";
 import { PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
@@ -1426,6 +1426,208 @@ describe("runFlow structural graph recording", () => {
       );
       expect(result.result.result).toBe(0);
       expect(listGraphs(link)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+});
+
+describe("flow graph edge accuracy and privacy", () => {
+  function graphNode(spec: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
+    return {
+      key: "",
+      idx: 0,
+      depth: 0,
+      sid: "",
+      gid: "",
+      id: "",
+      text: "",
+      desc: "",
+      pkg: PKG,
+      clickable: false,
+      longClickable: false,
+      scrollable: false,
+      editable: false,
+      checkable: false,
+      checked: false,
+      selected: false,
+      enabled: true,
+      visible: true,
+      focused: false,
+      bounds: [0, 0, 0, 0],
+      ...spec,
+      children,
+    };
+  }
+
+  function graphTree(hash: string, children: UiNode[]): TreeInfo {
+    return {
+      pkg: PKG,
+      activity: ".Main",
+      screen: { width: 1080, height: 2400 },
+      rotation: 0,
+      density: 1,
+      ts: 1,
+      hash,
+      root: graphNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, children),
+    };
+  }
+
+  class KeyGraphClient extends BridgeClient {
+    index = 0;
+    constructor() {
+      super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+    }
+    private treeFor(index: number): TreeInfo {
+      if (index === 0) return graphTree("k0", [graphNode({ cls: "android.widget.Button", text: "Start", clickable: true, bounds: [0, 0, 100, 100] })]);
+      if (index === 1) return graphTree("k1", [graphNode({ cls: "android.widget.EditText", id: "mid", editable: true, bounds: [0, 0, 100, 100] })]);
+      return graphTree("k2", [graphNode({ cls: "android.widget.TextView", text: "End", bounds: [0, 0, 100, 100] })]);
+    }
+    override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+      if (op === "apps") return { ok: true, value: { apps: [{ pkg: PKG, label: "Example" }] }, ms: 1 };
+      if (op === "launch") return { ok: true, value: { pkg: PKG, ms: 1 }, ms: 1 };
+      if (op === "idle") {
+        const tree = this.treeFor(this.index);
+        return { ok: true, value: { stable: true, hash: tree.hash, waitedMs: 0 }, ms: 1 };
+      }
+      if (op === "tree") return { ok: true, value: this.treeFor(this.index), ms: 1 };
+      if (op === "key") {
+        const name = String((args as Record<string, unknown> | undefined)?.name ?? "");
+        if (name === "back" || name === "home") this.index = Math.min(this.index + 1, 2);
+        return { ok: true, value: { name }, ms: 1 };
+      }
+      return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+    }
+  }
+
+  test("records back/home key edges but never maps recents to back", async () => {
+    const backDir = mkdtempSync(join(tmpdir(), "axui-graph-flow-key-"));
+    const recentsDir = mkdtempSync(join(tmpdir(), "axui-graph-flow-recents-"));
+    try {
+      const back = await withStdout(() =>
+        runFlow(
+          new KeyGraphClient(),
+          writeFlow({
+            app: PKG,
+            steps: [{ launch: { app: PKG } }, { key: { name: "back" } }, { key: { name: "home" } }],
+          }),
+          { graphDir: backDir },
+        ),
+      );
+      expect(back.result).toBe(0);
+      const backGraph = JSON.parse(readFileSync(listGraphs(backDir)[0]!.path, "utf8")) as GraphFile;
+      const names = backGraph.edges.flatMap((edge) => (edge.action.kind === "key" ? [edge.action.name] : []));
+      expect(names).toContain("back");
+      expect(names).toContain("home");
+
+      const recents = await withStdout(() =>
+        runFlow(
+          new KeyGraphClient(),
+          writeFlow({ app: PKG, steps: [{ launch: { app: PKG } }, { key: { name: "recents" } }] }),
+          { graphDir: recentsDir },
+        ),
+      );
+      expect(recents.result).toBe(0);
+      const recentsGraph = JSON.parse(readFileSync(listGraphs(recentsDir)[0]!.path, "utf8")) as GraphFile;
+      expect(recentsGraph.edges).toEqual([]);
+    } finally {
+      rmSync(backDir, { recursive: true, force: true });
+      rmSync(recentsDir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("records the relocated source screen after a stale_key click", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-flow-relocate-"));
+    const go = () => graphNode({ cls: "android.widget.Button", text: "Go", id: "go", gid: "gid-go", clickable: true, bounds: [0, 0, 100, 100] });
+    const first = graphTree("s1", [go()]);
+    const relocated = graphTree("s2", [graphNode({ cls: "android.widget.TextView", text: "Moved", id: "moved", bounds: [0, 0, 100, 100] }), go()]);
+    const after = graphTree("s3", [graphNode({ cls: "android.widget.TextView", text: "Done", id: "done", bounds: [0, 0, 100, 100] })]);
+    class RelocatedClickClient extends BridgeClient {
+      dumps = 0;
+      clicks = 0;
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override async call<O extends OpName>(op: O, _args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "tree") {
+          this.dumps += 1;
+          const tree = this.clicks >= 2 ? after : this.dumps >= 2 ? relocated : first;
+          return { ok: true, value: tree, ms: 1 };
+        }
+        if (op === "click") {
+          this.clicks += 1;
+          if (this.clicks === 1) return { ok: false, code: "stale_key", error: "node is stale", ms: 1 };
+          return { ok: true, value: { clicked: { key: "0.1", text: "Go", bounds: [0, 0, 100, 100], byCoord: false } }, ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const result = await withStdout(() =>
+        runFlow(
+          new RelocatedClickClient(),
+          writeFlow({ steps: [{ click: { sel: [{ text: "Go" }] } }] }),
+          { graphDir: dir },
+        ),
+      );
+      expect(result.result).toBe(0);
+      const graph = JSON.parse(readFileSync(listGraphs(dir)[0]!.path, "utf8")) as GraphFile;
+      const clickEdge = graph.edges.find((edge) => edge.action.kind === "click");
+      expect(clickEdge?.from).toBe(graphScreenIdOf(relocated));
+      expect(clickEdge?.to).toBe(graphScreenIdOf(after));
+      expect(clickEdge?.from).not.toBe(graphScreenIdOf(first));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("focused typing records the editable gid without typed text or a value hash", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-flow-type-"));
+    const secret = "hunter2-flow-secret";
+    let field: UiNode;
+    let root: TreeInfo;
+    field = graphNode({
+      cls: "android.widget.EditText",
+      id: "secret-field",
+      gid: "gid-secret-field",
+      editable: true,
+      focused: true,
+      bounds: [100, 400, 980, 520],
+    });
+    root = graphTree("t1", [field]);
+    class FocusedTypeClient extends BridgeClient {
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "tree") return { ok: true, value: structuredClone(root), ms: 1 };
+        if (op === "setText") {
+          field.text = String((args as Record<string, unknown> | undefined)?.text ?? "");
+          root.hash = "t2";
+          return { ok: true, value: { key: "0.0", text: field.text }, ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const result = await withStdout(() =>
+        runFlow(
+          new FocusedTypeClient(),
+          writeFlow({
+            steps: [{ waitFor: { sel: [{ id: "secret-field" }], timeoutMs: 1000 } }, { type: { text: secret } }],
+          }),
+          { graphDir: dir },
+        ),
+      );
+      expect(result.result).toBe(0);
+      const entries = listGraphs(dir);
+      expect(entries).toHaveLength(1);
+      const raw = readFileSync(entries[0]!.path, "utf8");
+      const graph = JSON.parse(raw) as GraphFile;
+      const typeEdge = graph.edges.find((edge) => edge.action.kind === "type");
+      expect(typeEdge?.action).toEqual({ kind: "type", gid: "gid-secret-field" });
+      expect(raw).not.toContain(secret);
+      expect(raw).not.toContain("valueHash");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

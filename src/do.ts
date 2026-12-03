@@ -1241,6 +1241,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         enabled: true,
         dir: options.graphDir,
         persistLabels: options.persistLabels,
+        deadline,
         onWarn: (message) => warnings.push(message),
       })
     : null;
@@ -1791,11 +1792,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             if (check.warning) stepWarnings.push(check.warning);
             flowSteps.push({ type: { sel: choice.selector, text, clear: true } });
             if (verified) {
+              const typeGid = choice.target?.gid ?? previousNode?.gid;
               await recordTransition(beforeTree, tree, {
                 action: "type",
-                selector: choice.selector,
-                target: text,
-                ...(choice.target?.gid === undefined ? {} : { gid: choice.target.gid }),
+                ...(typeGid === undefined || typeGid === "" ? {} : { gid: typeGid }),
               });
               break;
             }
@@ -2127,10 +2127,12 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     }
     throw err;
   } finally {
-    try {
-      await recorder?.flush();
-    } catch (err) {
-      warnings.push(err instanceof Error ? err.message : String(err));
+    if (Date.now() < deadline) {
+      try {
+        await recorder?.flush();
+      } catch (err) {
+        warnings.push(err instanceof Error ? err.message : String(err));
+      }
     }
     await hud?.end();
   }

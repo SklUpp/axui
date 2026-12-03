@@ -47,6 +47,7 @@ import type {
   KeyName,
   Selector,
   TreeInfo,
+  UiNode,
 } from "./types.ts";
 
 export interface FlowOptions {
@@ -552,23 +553,36 @@ async function locateTypingTarget(
   return null;
 }
 
+/** Focused editable node in a tree, or null when none is focused. */
+function findFocusedEditable(node: UiNode): UiNode | null {
+  if (node.focused && node.editable) return node;
+  for (const child of node.children) {
+    const found = findFocusedEditable(child);
+    if (found) return found;
+  }
+  return null;
+}
+
 /** Best-effort structural graph writer for flow steps; disabled means every method is a no-op. */
 interface FlowGraph {
   remember(tree: TreeInfo | null | undefined): void;
+  /** Drops the cached pre-action screen after a step that may have changed it. */
+  forget(): void;
+  peek(): TreeInfo | null;
   screen(tree: TreeInfo | null | undefined): Promise<void>;
-  capture(): Promise<TreeInfo | null>;
   transition(step: GraphTransitionStep, after?: TreeInfo | null): Promise<void>;
   flush(): Promise<void>;
 }
 
-function createFlowGraph(client: BridgeClient, opts: FlowOptions): FlowGraph {
+function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: number): FlowGraph {
   if (opts.graph === false || process.env.AX_GRAPH === "0") {
     return {
       remember() {},
-      async screen() {},
-      async capture() {
+      forget() {},
+      peek() {
         return null;
       },
+      async screen() {},
       async transition() {},
       async flush() {},
     };
@@ -577,10 +591,12 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions): FlowGraph {
     enabled: true,
     dir: opts.graphDir,
     persistLabels: opts.persistLabels,
+    ...(Number.isFinite(deadline) ? { deadline } : {}),
     onWarn: (message) => process.stderr.write(`graph: ${message}\n`),
   });
   let last: TreeInfo | null = null;
   const capture = async (): Promise<TreeInfo | null> => {
+    if (Date.now() >= deadline) return null;
     try {
       return await dumpTree(client);
     } catch {
@@ -589,6 +605,9 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions): FlowGraph {
   };
   const remember = (tree: TreeInfo | null | undefined): void => {
     if (tree) last = tree;
+  };
+  const forget = (): void => {
+    last = null;
   };
   const screen = async (tree: TreeInfo | null | undefined): Promise<void> => {
     if (!tree) return;
@@ -601,9 +620,11 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions): FlowGraph {
   };
   return {
     remember,
+    forget,
+    peek: () => last,
     screen,
-    capture,
     async transition(step, after) {
+      if (Date.now() >= deadline) return;
       const afterTree = after ?? (await capture());
       if (!afterTree) return;
       try {
@@ -615,6 +636,7 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions): FlowGraph {
       last = afterTree;
     },
     async flush() {
+      if (Date.now() >= deadline) return;
       try {
         await recorder.flush();
       } catch {
@@ -686,13 +708,17 @@ async function executeStep(
     const { sel, timeoutMs = 5000 } = resolved.waitGone;
     if (within !== undefined) {
       await waitScoped(client, sel, within, timeoutMs, false, abort);
+      graph.forget();
       return { gone: true };
     }
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const builder = selectorBuilder(client, sel);
     for (;;) {
       abort?.();
-      if (!(await builder.findOne())) return { gone: true };
+      if (!(await builder.findOne())) {
+        graph.forget();
+        return { gone: true };
+      }
       const left = deadline - Date.now();
       if (left <= 0) throw new ApiError(`selector still present: ${JSON.stringify(sel)}`, "timeout");
       await pause(Math.min(POLL_MS, left), abort);
@@ -709,7 +735,6 @@ async function executeStep(
       step.onAmbiguous,
       within,
     );
-    graph.remember(found.tree);
     const recordClick = (): Promise<void> =>
       graph.transition({
         action: click.long === true ? "long" : "click",
@@ -719,6 +744,7 @@ async function executeStep(
       });
     if (!verifyRequested) {
       const clicked = await found.click(click.long === true);
+      graph.remember(found.tree);
       await recordClick();
       return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
     }
@@ -737,6 +763,7 @@ async function executeStep(
     if (click.verifyPkg !== undefined) verify.pkg = click.verifyPkg;
     if (scopedText && click.verifyGone === undefined && click.verifyPkg === undefined) {
       const clicked = await found.click(click.long === true);
+      graph.remember(found.tree);
       try {
         await waitScoped(
           client,
@@ -758,6 +785,7 @@ async function executeStep(
       await recordClick();
       return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord, verified: true };
     }
+    graph.remember(found.tree);
     const result = await act(client, {
       action: click.long === true ? "longClick" : "click",
       key: found.key(),
@@ -796,28 +824,25 @@ async function executeStep(
   }
   if (resolved.type) {
     const found = await locateTypingTarget(client, resolved.type, step.onAmbiguous, within);
-    // Focused typing has no resolved node tree; capture the pre-action screen once.
-    graph.remember(found ? found.tree : await graph.capture());
-    const recordType = (): Promise<void> =>
-      graph.transition({
-        action: "type",
-        selector: resolved.type?.sel,
-        target: resolved.type?.text,
-        ...(found ? { gid: found.node.gid } : {}),
-      });
+    // Focused typing has no lookup tree; use the cached pre-action screen and its focused node.
+    const focusedTree = found === null ? graph.peek() : null;
+    const focusedGid = focusedTree === null ? undefined : findFocusedEditable(focusedTree.root)?.gid;
+    // Typed text is never passed to the graph: the action stores only the target gid.
+    const recordType = (gid: string | undefined): Promise<void> =>
+      graph.transition({ action: "type", ...(gid === undefined || gid === "" ? {} : { gid }) });
     if (found) {
       await found.setText(resolved.type.text, resolved.type.clear === true);
-      await recordType();
+      graph.remember(found.tree);
+      await recordType(found.node.gid);
       return { key: found.key(), text: resolved.type.text };
     }
     const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
     if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
-    await recordType();
+    await recordType(focusedGid);
     return { text: resolved.type.text };
   }
   if (resolved.swipe) {
     const { x1, y1, x2, y2, ms } = resolved.swipe;
-    graph.remember(await graph.capture());
     await api.swipe(x1, y1, x2, y2, ms);
     const direction =
       Math.abs(x2 - x1) > Math.abs(y2 - y1) ? (x2 < x1 ? "left" : "right") : y2 < y1 ? "forward" : "backward";
@@ -826,7 +851,11 @@ async function executeStep(
   }
   if (resolved.key) {
     await api.key(resolved.key.name);
-    await graph.transition({ action: "key", target: resolved.key.name });
+    if (resolved.key.name === "back" || resolved.key.name === "home") {
+      await graph.transition({ action: "key", target: resolved.key.name });
+    } else {
+      graph.forget();
+    }
     return { name: resolved.key.name };
   }
   if (resolved.assertApp) {
@@ -868,6 +897,7 @@ async function executeStep(
         }
       }
     }
+    graph.forget();
     return {
       ...(assertion.sel === undefined ? {} : { exists: assertion.gone !== true && assertion.exists !== false }),
       ...(assertion.pkg === undefined ? {} : { pkg: assertion.pkg }),
@@ -897,6 +927,7 @@ async function executeStep(
   }
   if (resolved.sleep !== undefined) {
     await pause(resolved.sleep, abort);
+    graph.forget();
     return undefined;
   }
   if (resolved.toast !== undefined) {
@@ -995,7 +1026,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     return 2;
   }
 
-  const graph = createFlowGraph(client, opts);
+  const graph = createFlowGraph(client, opts, deadline);
   const guardWarnings: string[] = [];
   const api = createApi(client, opts.log === undefined ? {} : { log: opts.log });
   const guards =

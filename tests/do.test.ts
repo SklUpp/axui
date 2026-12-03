@@ -7,7 +7,7 @@ import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
 import { listGraphs } from "../src/graph.ts";
 import { findByKey } from "../src/recover.ts";
-import type { Bounds, GraphFile, TreeInfo, UiNode } from "../src/types.ts";
+import type { Bounds, CommandResult, GraphFile, OpArgs, OpName, TreeInfo, UiNode } from "../src/types.ts";
 import { PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -1725,6 +1725,50 @@ describe("runDo structural graph recording", () => {
       expect(result.ok).toBe(true);
       expect(result.code).toBeUndefined();
       expect(listGraphs(blocker)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+});
+
+describe("focused typing graph privacy", () => {
+  test("records the focused editable gid without typed text or a value hash", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-do-type-"));
+    const field = uiNode({
+      cls: "android.widget.EditText",
+      id: "secret-field",
+      gid: "gid-secret-field",
+      editable: true,
+      focused: true,
+      bounds: [100, 400, 980, 520],
+    });
+    const root = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [field]), "h1");
+    const secret = "hunter2-do-secret";
+    class FocusedTypeClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "tree") return { ok: true, value: structuredClone(root), ms: 1 };
+        if (op === "setText") {
+          field.text = String((args as Record<string, unknown> | undefined)?.text ?? "");
+          root.hash = "h2";
+          return { ok: true, value: { key: "0.0", text: field.text }, ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const result = await runDo(new FocusedTypeClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+        steps: [{ action: "type", text: secret }],
+        graphDir: dir,
+      });
+      expect(result.ok).toBe(true);
+      const entries = listGraphs(dir);
+      expect(entries).toHaveLength(1);
+      const raw = readFileSync(entries[0]!.path, "utf8");
+      const graph = JSON.parse(raw) as GraphFile;
+      const typeEdge = graph.edges.find((edge) => edge.action.kind === "type");
+      expect(typeEdge?.action).toEqual({ kind: "type", gid: "gid-secret-field" });
+      expect(raw).not.toContain(secret);
+      expect(raw).not.toContain("valueHash");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
