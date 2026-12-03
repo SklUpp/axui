@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { PKG, URI_PKG, buildTree, createFakeState, startFakeBridge, type FakeBridge, type FakeState } from "./fake-device.ts";
+import { PKG, SETTINGS, URI_PKG, buildTree, createFakeState, startFakeBridge, type FakeBridge, type FakeState } from "./fake-device.ts";
 import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
 import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
@@ -1518,5 +1518,288 @@ describe("gid targets, single-dump gates, and URI launch", () => {
     });
     expect(planned.flow.steps.some((step) => "type" in step)).toBe(false);
     expect(fake.state.fields.password).toBe("");
+  }, 20000);
+});
+
+describe("ax_auto destructive gates, task mode, and package session", () => {
+  test("Russian destructive keywords require confirm:true in ax_act and ax_auto", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    let id = 2;
+    for (const word of ["удалить", "оплатить", "сбросить"]) {
+      const act = await session.callTool(id++, "ax_act", { action: "click", target: { text: word } });
+      expect(act.isError).toBe(true);
+      const actBody = errorBody(act);
+      expect(actBody.code).toBe("confirmation_required");
+      expect(obj(actBody.retry)).toMatchObject({ action: "click", confirm: true });
+
+      const goal = await session.callTool(id++, "ax_auto", { goal: `click ${word}` });
+      expect(goal.isError).toBe(true);
+      expect(errorBody(goal).code).toBe("confirmation_required");
+
+      const steps = await session.callTool(id++, "ax_auto", {
+        steps: [{ action: "click", target: word }],
+      });
+      expect(steps.isError).toBe(true);
+      expect(errorBody(steps).code).toBe("confirmation_required");
+    }
+    const guard = await session.callTool(id++, "ax_auto", {
+      steps: [{ action: "click", target: "OK" }],
+      guards: [{ sel: [{ text: "Удалить" }], action: "click" }],
+    });
+    expect(guard.isError).toBe(true);
+    expect(errorBody(guard).code).toBe("confirmation_required");
+    expect(fake.state.lastAction).toBeNull();
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("an id-selected Russian button is gated by its on-screen label", async () => {
+    const fake = await bridge();
+    fake.state.screen = "destructive";
+    const session = await initialized(fake);
+    const target = { selector: [{ id: "ru-confirm-btn" }] };
+
+    const gated = await session.callTool(2, "ax_act", { action: "click", target });
+    expect(gated.isError).toBe(true);
+    expect(errorBody(gated).code).toBe("confirmation_required");
+    expect(fake.state.lastAction).toBeNull();
+
+    const allowed = await session.callTool(3, "ax_act", { action: "click", target, confirm: true });
+    expect(allowed.isError).toBe(false);
+    expect(fake.state.lastAction).toBe("click:Удалить");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_auto beforeAct catches a resolved Russian label when the step target is innocent", async () => {
+    const fake = await bridge();
+    fake.state.screen = "destructive";
+    const session = await initialized(fake);
+    const result = await session.callTool(2, "ax_auto", {
+      steps: [{ action: "click", target: "item" }],
+      aliases: { item: "Удалить" },
+      captureOnFail: false,
+      maxScroll: 0,
+    });
+    expect(result.isError).toBe(true);
+    const body = errorBody(result);
+    expect(body.code).toBe("confirmation_required");
+    expect(String(body.error)).toContain("Удалить");
+    expect(fake.state.lastAction).toBeNull();
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("task mode returns done and its structured result passes DO_SCHEMA", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const listed = await session.request(2, "tools/list", {});
+    const autoTool = list(obj(listed.result).tools)
+      .map(obj)
+      .find((tool) => tool.name === "ax_auto");
+    const schema = obj(autoTool?.outputSchema);
+    expect(schema.type).toBe("object");
+
+    fake.state.screen = "welcome";
+    const result = await session.callTool(3, "ax_auto", {
+      goal: "click Logout",
+      until: { text: "Login" },
+      maxAttempts: 2,
+      guards: [{ sel: [{ text: "Logout" }], action: "click" }],
+      inspect: true,
+      captureOnFail: false,
+    });
+    expect(result.isError).toBe(false);
+    const doc = obj(result.structuredContent);
+    expect(doc.ok).toBe(true);
+    expect(doc.done).toBe(true);
+    expect(obj(doc.snapshot).pkg).toBe(PKG);
+    expect(list(obj(doc.untrusted).fields)).toContain("snapshot");
+    expect(validateAgainst(doc, schema, schema)).toBeNull();
+    expect<string>(fake.state.screen).toBe("login");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("explore defaults to true and explore:false disables the drawer probe", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+
+    fake.state.screen = "drawer";
+    const byDefault = await session.callTool(2, "ax_auto", { goal: "click Wi-Fi" });
+    expect(byDefault.isError).toBe(false);
+    const doc = obj(byDefault.structuredContent);
+    expect(doc.ok).toBe(true);
+    expect(list(obj(list(doc.steps)[0]).warnings).join(" ")).toContain(
+      'opened hidden container "More options" to find "Wi-Fi"',
+    );
+    expect<string>(fake.state.screen).toBe("welcome");
+
+    fake.state.screen = "drawer";
+    fake.state.lastAction = null;
+    const disabled = await session.callTool(3, "ax_auto", {
+      goal: "click Wi-Fi",
+      explore: false,
+      maxScroll: 0,
+      captureOnFail: false,
+      timeoutMs: 8000,
+    });
+    expect(disabled.isError).toBe(true);
+    expect<string>(fake.state.screen).toBe("drawer");
+    expect(fake.state.lastAction).not.toBe("click:More options");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("session cache reuses aliases for the same package and isolates them", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    await session.callTool(2, "ax_inspect", {});
+
+    fake.state.screen = "welcome";
+    const first = await session.callTool(3, "ax_auto", {
+      goal: "click выйти",
+      aliases: { выйти: "Logout" },
+    });
+    expect(first.isError).toBe(false);
+    expect<string>(fake.state.screen).toBe("login");
+
+    fake.state.screen = "welcome";
+    const reused = await session.callTool(4, "ax_auto", { goal: "click выйти" });
+    expect(reused.isError).toBe(false);
+    expect<string>(fake.state.screen).toBe("login");
+
+    const isolated = await session.callTool(5, "ax_auto", {
+      app: "com.other.app",
+      goal: "click выйти",
+      maxScroll: 0,
+      captureOnFail: false,
+      timeoutMs: 8000,
+    });
+    expect(isolated.isError).toBe(true);
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
+
+describe("ax_auto review hardening", () => {
+  test("an app label never reuses another package's aliases or poisons its cache", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    fake.state.screen = "draweropen";
+    await session.callTool(2, "ax_inspect", {});
+    const seeded = await session.callTool(3, "ax_auto", {
+      goal: "click go",
+      aliases: { go: "Wi-Fi" },
+    });
+    expect(seeded.isError).toBe(false);
+    expect<string>(fake.state.screen).toBe("welcome");
+
+    fake.state.screen = "settings";
+    fake.state.lastAction = null;
+    const settings = await session.callTool(4, "ax_auto", {
+      app: "Settings",
+      goal: "click go",
+      maxScroll: 0,
+      captureOnFail: false,
+    });
+    expect(settings.isError).toBe(true);
+    expect(fake.state.lastAction).not.toBe("click:Wi-Fi");
+
+    fake.state.pkg = PKG;
+    fake.state.screen = "draweropen";
+    fake.state.lastAction = null;
+    await session.callTool(5, "ax_inspect", {});
+    const reused = await session.callTool(6, "ax_auto", { goal: "click go" });
+    expect(reused.isError).toBe(false);
+    expect<string>(fake.state.screen).toBe("welcome");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("a goal that opens an app updates lastPkg and caches fresh-session aliases", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    fake.state.screen = "login";
+    fake.state.launchScreen = "welcome";
+    const opened = await session.callTool(2, "ax_auto", {
+      goal: "open com.android.settings; click выйти",
+      aliases: { выйти: "Logout" },
+    });
+    expect(opened.isError).toBe(false);
+    expect<string>(fake.state.pkg).toBe(SETTINGS);
+
+    fake.state.screen = "welcome";
+    const reused = await session.callTool(3, "ax_auto", { goal: "click выйти" });
+    expect(reused.isError).toBe(false);
+    expect<string>(fake.state.screen).toBe("login");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("unknown until fields and unknown condition keys are bad_request", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const unknownField = await session.callTool(2, "ax_auto", {
+      goal: "click Wi-Fi",
+      until: { text: "Login", pakage: "com.example.app" },
+    });
+    expect(unknownField.isError).toBe(true);
+    expect(errorBody(unknownField).code).toBe("bad_request");
+
+    const unknownCondition = await session.callTool(3, "ax_auto", {
+      goal: "click Wi-Fi",
+      until: { sel: [{ txet: "Login" }] },
+    });
+    expect(unknownCondition.isError).toBe(true);
+    expect(errorBody(unknownCondition).code).toBe("bad_request");
+
+    const unknownGuard = await session.callTool(4, "ax_auto", {
+      steps: [{ action: "click", target: "OK" }],
+      guards: [{ sel: [{ bogus: true }], action: "click" }],
+    });
+    expect(unknownGuard.isError).toBe(true);
+    expect(errorBody(unknownGuard).code).toBe("bad_request");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("until_not_met failure output passes DO_SCHEMA", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const listed = await session.request(2, "tools/list", {});
+    const autoTool = list(obj(listed.result).tools)
+      .map(obj)
+      .find((tool) => tool.name === "ax_auto");
+    const schema = obj(autoTool?.outputSchema);
+
+    fake.state.screen = "welcome";
+    const failed = await session.callTool(3, "ax_auto", {
+      goal: "wait 10",
+      until: { text: "Never" },
+      maxAttempts: 1,
+      captureOnFail: false,
+    });
+    expect(failed.isError).toBe(true);
+    const doc = obj(failed.structuredContent);
+    expect(doc.ok).toBe(false);
+    expect(doc.done).toBe(false);
+    expect(doc.code).toBe("until_not_met");
+    expect(validateAgainst(doc, schema, schema)).toBeNull();
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("nested destructive selector strings are caught pre-flight", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    let id = 2;
+    for (const sel of [[{ not: { text: "Удалить" } }], [{ hasChild: { text: "Оплатить" } }]]) {
+      const res = await session.callTool(id++, "ax_act", {
+        action: "click",
+        target: { selector: sel },
+      });
+      expect(res.isError).toBe(true);
+      expect(errorBody(res).code).toBe("confirmation_required");
+    }
+    const guard = await session.callTool(id++, "ax_auto", {
+      steps: [{ action: "click", target: "OK" }],
+      guards: [{ sel: [{ within: { hasChild: { text: "Сбросить" } } }], action: "click" }],
+    });
+    expect(guard.isError).toBe(true);
+    expect(errorBody(guard).code).toBe("confirmation_required");
+    expect(fake.state.lastAction).toBeNull();
+    expect(await session.end()).toBe(0);
   }, 20000);
 });

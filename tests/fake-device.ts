@@ -608,6 +608,13 @@ function destructiveScreen(): UiNode {
       clickable: true,
       bounds: [100, 400, 980, 520],
     }),
+    node({
+      cls: "android.widget.Button",
+      id: "ru-confirm-btn",
+      text: "Удалить",
+      clickable: true,
+      bounds: [100, 560, 980, 680],
+    }),
   ]);
 }
 

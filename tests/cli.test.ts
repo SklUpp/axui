@@ -1598,3 +1598,126 @@ describe("ax connect", () => {
     expect(result.stderr).toContain("Accessibility");
   });
 });
+
+describe("ax auto explore defaults and task flags", () => {
+  test("explores a hidden drawer by default and --no-explore disables it", async () => {
+    const fake = await bridge();
+    fake.state.screen = "drawer";
+    const byDefault = await runCli(["auto", "click Wi-Fi", "--json"], envFor(fake));
+    expect(byDefault.code).toBe(0);
+    const doc = obj(JSON.parse(byDefault.stdout));
+    expect(doc.ok).toBe(true);
+    expect(list(doc.steps).length).toBeGreaterThan(0);
+    expect<string>(fake.state.screen).toBe("welcome");
+
+    fake.state.screen = "drawer";
+    fake.state.lastAction = null;
+    const disabled = await runCli(
+      ["auto", "click Wi-Fi", "--no-explore", "--max-scroll", "0", "--json"],
+      envFor(fake),
+    );
+    expect(disabled.code).not.toBe(0);
+    expect<string>(fake.state.screen).toBe("drawer");
+    expect(fake.state.lastAction).not.toBe("click:More options");
+  }, 20000);
+
+  test("--until and --max-attempts produce done:true in --json", async () => {
+    const fake = await bridge();
+    fake.state.screen = "drawer";
+    const result = await runCli(
+      [
+        "auto",
+        "click Wi-Fi",
+        "--until",
+        '{"textContains":"Welcome"}',
+        "--max-attempts",
+        "2",
+        "--json",
+      ],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.done).toBe(true);
+    expect<string>(fake.state.screen).toBe("welcome");
+  }, 20000);
+
+  test("rejects malformed --until JSON and --max-attempts below 1", async () => {
+    const fake = await bridge();
+    const badJson = await runCli(["auto", "click Wi-Fi", "--until", "{bad"], envFor(fake));
+    expect(badJson.code).toBe(2);
+    expect(badJson.stderr).toContain("--until JSON is invalid");
+
+    const emptyUntil = await runCli(["auto", "click Wi-Fi", "--until", ""], envFor(fake));
+    expect(emptyUntil.code).toBe(2);
+
+    const badAttempts = await runCli(["auto", "click Wi-Fi", "--max-attempts", "0"], envFor(fake));
+    expect(badAttempts.code).toBe(2);
+    expect(badAttempts.stderr).toContain("--max-attempts must be an integer >= 1");
+    expect<string>(fake.state.screen).toBe("login");
+  }, 20000);
+});
+
+describe("ax auto until shorthand and multi-attempt retry", () => {
+  test("--until accepts a selector shorthand", async () => {
+    const fake = await bridge();
+    fake.state.screen = "scopetext";
+    const result = await runCli(["auto", "wait 10", "--until", "Welcome", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.done).toBe(true);
+    expect(list(doc.steps)).toHaveLength(0);
+  }, 20000);
+
+  test("--max-attempts 2 performs a second attempt after a recoverable failure", async () => {
+    const fake = await bridge();
+    fake.state.screen = "welcome";
+    const single = await runCli(
+      [
+        "auto",
+        "click Logout",
+        "--until",
+        "Never",
+        "--max-attempts",
+        "1",
+        "--max-recover",
+        "0",
+        "--max-scroll",
+        "0",
+        "--timeout",
+        "5000",
+        "--json",
+      ],
+      envFor(fake),
+    );
+    expect(single.code).toBe(1);
+    expect(obj(JSON.parse(single.stdout)).code).toBe("until_not_met");
+    expect<string>(fake.state.screen).toBe("login");
+
+    fake.state.screen = "welcome";
+    const retried = await runCli(
+      [
+        "auto",
+        "click Logout",
+        "--until",
+        "Never",
+        "--max-attempts",
+        "2",
+        "--max-recover",
+        "0",
+        "--max-scroll",
+        "0",
+        "--timeout",
+        "5000",
+        "--json",
+      ],
+      envFor(fake),
+    );
+    expect(retried.code).toBe(1);
+    const doc = obj(JSON.parse(retried.stdout));
+    expect(doc.code).not.toBe("until_not_met");
+    expect<string>(fake.state.screen).toBe("login");
+  }, 20000);
+});

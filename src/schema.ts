@@ -238,7 +238,8 @@ export const SCHEMA: SchemaDoc = {
       usage:
         'ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
         '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
-        '          [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
+        '          [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]\n' +
+        '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
@@ -261,6 +262,27 @@ export const SCHEMA: SchemaDoc = {
           name: "allow-permissions",
           type: "boolean",
           note: "default: a permission dialog stops the run; set to grant Allow on recognized system dialogs (real OS permissions)",
+        },
+        {
+          name: "explore",
+          type: "boolean",
+          note: "compatibility no-op; the one-shot drawer/overflow probe is on by default",
+        },
+        {
+          name: "no-explore",
+          type: "boolean",
+          note: "disable the default one-shot drawer/overflow probe",
+        },
+        {
+          name: "until",
+          type: "string",
+          note: "selector shorthand (e.g. '#done' or '*Saved') or JSON selector/constraint object; stop when it holds",
+        },
+        {
+          name: "max-attempts",
+          type: "number",
+          default: 1,
+          note: "whole-run attempts in task mode (integer >= 1)",
         },
         { name: "journal", type: "string", note: "append JSONL attempts to this path" },
         { name: "sid", type: "string", note: "explicit accessibility node id" },

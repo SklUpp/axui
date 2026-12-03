@@ -42,7 +42,7 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | ------------ | -------------------------------------------------------------- | -------------------------------- | ------------- |
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
 | `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm`, `inspect`, `max` |
-| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `aliases`, `explore`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions` |
+| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs`, `inspect`, `max` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
@@ -109,11 +109,16 @@ tree; identical structures can repeat, so more than one match is `ambiguous` unl
 key name for `action: "key"`. Raw `xy` coordinates are intentionally not exposed over
 MCP; the CLI keeps `ax click --at x,y` for local debugging.
 
-Clicks and long-presses whose target label (or selector text) contains
-`delete`/`remove`/`uninstall`/`pay`/`send`/`transfer`/`format`/`reset` return
-`isError: true` with code `confirmation_required` before touching the device. Show the
-reason to the user and retry with `confirm: true` only after approval. The error text
-carries `retry: {…original arguments, confirm: true}`.
+Clicks and long-presses whose target label (or selector text) contains a destructive
+word return `isError: true` with code `confirmation_required` before touching the
+device. The English list is `delete`/`remove`/`uninstall`/`pay`/`send`/`transfer`/
+`format`/`reset`/`erase`/`wipe`/`purchase`/`buy`; the Russian list is `удалить`/
+`удаление`/`удали`/`стереть`/`очистить`/`сброс`/`сбросить`/`форматировать`/
+`оплатить`/`оплата`/`купить`/`перевести`/`перевод`/`отправить`/`отправка`/
+`деинсталлировать`. Unicode letter/digit lookarounds keep Cyrillic labels whole
+(`\b` in JavaScript is ASCII-only). Show the reason to the user and retry with
+`confirm: true` only after approval. The error text carries
+`retry: {…original arguments, confirm: true}`.
 
 - `text` — payload for `type` (with optional `clear`).
 - `direction` — `up`/`down`/`left`/`right` for `swipe`; `scroll` accepts the same
@@ -133,15 +138,16 @@ carries `retry: {…original arguments, confirm: true}`.
 Structured `steps` (preferred, language-neutral) or a `goal` string. Goal verbs are English;
 target labels are never translated. `aliases` maps an exact goal phrase to the
 on-screen label, so a Russian goal can target an English UI without guessing:
-mapping each user-language phrase to the label the app actually renders. `explore:true` opens one recognized
-navigation drawer or overflow menu when the target is not visible; the rest of the run is
-unchanged. It analyzes each segment, scrolls
+mapping each user-language phrase to the label the app actually renders. `explore` defaults
+to `true`: one recognized navigation drawer or overflow menu is opened when the target is
+not visible; set `explore: false` (CLI `--no-explore`; `--explore` remains accepted as a
+no-op) to disable that probe. It analyzes each segment, scrolls
 within `maxScroll`, prefers unique selectors, retries one alternate, and verifies every
 action. `dryRun: true` plans without acting; `keep: true` keeps the temp audit flow.
 `lock: true` locks input around the run. Failures do not throw away partial data: the
 result has `isError: true` and `structuredContent {ok:false, steps, warnings, errors?,
-code?, step?, exitCode?, candidates?, observed?, shotPath?}` plus an image unless
-`captureOnFail: false`. Ambiguity (`code:"ambiguous"`) returns up to three candidates
+code?, step?, exitCode?, candidates?, observed?, done?, snapshot?, shotPath?}` plus an
+image unless `captureOnFail: false`. Ambiguity (`code:"ambiguous"`) returns up to three candidates
 with `text`/`desc`/`cls`/`role`/`bounds` for the matched label node, `key` for the
 acted-on node, `path`, `unique`, `anchor`, `relative`, and `target:{key,role,bounds}`
 when the action target differs from the label node. `sid` identifies the matched label
@@ -152,14 +158,33 @@ when present) under `untrusted`. MCP omits the `suggested` selector: sanitizatio
 change what its strings match. Pass the chosen candidate back by `key` (or
 `target.key`); do not reconstruct selectors from sanitized labels.
 
-A `goal` or click/long `target` containing a destructive word requires
-`confirm: true` (same `confirmation_required` retry contract as `ax_act`).
-`dryRun: true` bypasses the confirmation gate because it does not touch device state. A
-dry-run `type` without a target plans against the focused editable node (`focused && editable`,
-never an obvious password field) and reports that selector. With no safe focused field it
+A `goal`, a click/long `target`, or a `guards` click selector containing a destructive
+word (English or Russian, see the `ax_act` list above) requires `confirm: true` (same
+`confirmation_required` retry contract as `ax_act`). The gate also runs per action
+against the resolved on-screen node text/description, so an APK-translated or
+id/alias-selected button labelled `Удалить` cannot slip through even when the step text
+is innocent. `dryRun: true` bypasses the confirmation gate because it does not touch
+device state. A dry-run `type` without a target plans against the focused editable node
+(`focused && editable`, never an obvious password field) and reports that selector. With no safe focused field it
 does not add a `type` step to the generated flow and reports a warning instead.
-The check is heuristic and only covers caller-supplied text; resolved on-device labels
-can still surprise it.
+
+Task mode: `until` is a selector or a constraint object
+(`{sel?, pkg?, hash?, text?, textContains?, desc?, descContains?, id?, idContains?, cls?,
+clsContains?}`). The run stops as soon as it holds and returns `done: true`; otherwise
+whole-run attempts are retried up to `maxAttempts` (integer ≥ 1, default 1), and
+`done: false` with `code:"until_not_met"` when the goal never holds. `guards` accepts up
+to 8 `{sel, action: "click"|"back"|"home", cooldownMs?}` traps evaluated before each
+segment; a trap acts at most once per cooldown. `inspect: true` appends the post-run
+`snapshot` (listed under `untrusted`). MCP clients pass these as
+`until`/`maxAttempts`/`guards`; the CLI uses `--until <selector|JSON>` and
+`--max-attempts N`.
+
+Session cache: the server remembers the last observed package from `ax_inspect`,
+`ax_app` (`launch`/`current`), `ax_act`, and `ax_auto`. When a later `ax_auto` call runs
+in that package (or an explicit package-shaped `app`), its cached aliases are merged
+underneath explicit `aliases` (`{...cached, ...explicit}`), so repeated goals keep their
+label map. Aliases never leak across packages, node `key`s are never cached, and
+`initialize` clears the cache.
 
 `lock: true` locks input around the run and releases only the lock it created. If
 input is already locked (for example by `ax_service lock`), the run uses the existing
@@ -239,7 +264,7 @@ Success sets `isError: false` and returns:
 
 `ax_inspect` returns a human text summary (image first when `capture` is set);
 `ax_screenshot` returns image content first and the JSON text item second; `ax_auto` returns a
-human summary backed by the structured `{ok, steps, warnings, errors?}` payload.
+human summary backed by the structured `{ok, steps, warnings, errors?, done?}` payload.
 
 Tool failures set `isError: true`. Structural failures (bad arguments, unknown tools)
 carry only `{ok:false, code, exitCode, error}` text; `exitCode` mirrors the CLI

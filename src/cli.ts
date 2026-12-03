@@ -53,7 +53,7 @@ import {
 } from "./ops.ts";
 import { diffTrees, nodeLabel, renderTree } from "./render.ts";
 import { analyzeScreen, renderAnalyze } from "./analyze.ts";
-import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
+import { doPublic, runDo, summarizeDo, type DoResult, type UntilCondition } from "./do.ts";
 import { AmbiguousError, candidateViews, failureShotFile, resolveCandidates } from "./recover.ts";
 import { SCHEMA, canonicalCode, exitCodeFor } from "./schema.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
@@ -94,8 +94,11 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax act --steps '<json|@file|->' [--json] ordered steps (wait pauses locally)
   ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
-            [--no-back] [--no-dismiss] [--allow-permissions] [--explore] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
+            [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]
+            [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
+                                           --no-explore disables the default one-shot drawer/overflow probe;
+                                           --until stops when it holds, --max-attempts retries the whole task
   ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
   ax flow scaffold [-o flow.json] [--force] [--json]
@@ -2055,6 +2058,9 @@ async function cmdAuto(rest: string[]): Promise<number> {
     "no-dismiss",
     "allow-permissions",
     "explore",
+    "no-explore",
+    "until",
+    "max-attempts",
     "journal",
     "sid",
     "node",
@@ -2071,6 +2077,25 @@ async function cmdAuto(rest: string[]): Promise<number> {
   if (maxRecover < 0) throw new UsageError("--max-recover must be non-negative");
   const maxBack = intFlag(parsed.flags, "max-back", 2) ?? 2;
   if (maxBack < 0) throw new UsageError("--max-back must be non-negative");
+  const untilRaw = flagValue(parsed.flags, "until");
+  let until: UntilCondition | undefined;
+  if (untilRaw !== undefined) {
+    const trimmed = untilRaw.trim();
+    if (trimmed === "") throw new UsageError("--until needs a selector or JSON");
+    if (trimmed.startsWith("[") || trimmed.startsWith("{")) {
+      try {
+        until = JSON.parse(trimmed) as UntilCondition;
+      } catch {
+        throw new UsageError("--until JSON is invalid");
+      }
+    } else {
+      until = shorthandSelector([untilRaw]);
+    }
+  }
+  const maxAttempts = intFlag(parsed.flags, "max-attempts");
+  if (maxAttempts !== undefined && maxAttempts < 1) {
+    throw new UsageError("--max-attempts must be an integer >= 1");
+  }
   const withinRaw = flagValue(parsed.flags, "within");
   if (withinRaw === "") throw new UsageError("--within needs a selector");
   if (hasFlag(parsed.flags, "strict") && hasFlag(parsed.flags, "first")) {
@@ -2104,12 +2129,14 @@ async function cmdAuto(rest: string[]): Promise<number> {
     hudSignals: hud,
     ...(app === undefined ? {} : { app }),
     ...(within === undefined ? {} : { within }),
+    ...(until === undefined ? {} : { until }),
+    ...(maxAttempts === undefined ? {} : { maxAttempts }),
     strict: !hasFlag(parsed.flags, "first"),
     first: hasFlag(parsed.flags, "first"),
     allowBack: !hasFlag(parsed.flags, "no-back"),
     allowDismiss: !hasFlag(parsed.flags, "no-dismiss"),
     allowPermissions: hasFlag(parsed.flags, "allow-permissions"),
-    explore: hasFlag(parsed.flags, "explore"),
+    explore: !hasFlag(parsed.flags, "no-explore"),
     ...(journal === undefined ? {} : { journal }),
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
     ...(sid === undefined ? {} : { sid }),

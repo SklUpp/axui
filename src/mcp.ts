@@ -22,6 +22,7 @@ import {
   inputLock,
   launchApp,
   pressKey,
+  resolveAppPackage,
   screenshot,
   sleep,
   swipe,
@@ -35,7 +36,7 @@ import {
 import { AxSelect, treeContainsText, type SelectorEntry } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
 import { runFlow } from "./flow.ts";
-import { doPublic, runDo, summarizeDo, type DoResult } from "./do.ts";
+import { doPublic, runDo, summarizeDo, type DoOptions, type DoResult, type UntilCondition } from "./do.ts";
 import { AmbiguousError, candidateViews, failureShotFile, findByKey, resolveCandidates, type ResolveOptions } from "./recover.ts";
 import { exitCodeFor } from "./schema.ts";
 import { UsageError } from "./args.ts";
@@ -47,6 +48,7 @@ import type {
   ActVerify,
   Condition,
   Expect,
+  FlowGuard,
   KeyName,
   LockState,
   ScrollDirection,
@@ -162,6 +164,35 @@ function annotations(
 }
 
 const SELECTOR_SCHEMA = { type: "array", items: { type: "object" } } as const;
+
+const UNTIL_SPEC_SCHEMA = objectSchema({
+  sel: SELECTOR_SCHEMA,
+  pkg: STRING,
+  hash: STRING,
+  text: STRING,
+  textContains: STRING,
+  desc: STRING,
+  descContains: STRING,
+  id: STRING,
+  idContains: STRING,
+  cls: STRING,
+  clsContains: STRING,
+});
+
+const UNTIL_SCHEMA = { anyOf: [SELECTOR_SCHEMA, UNTIL_SPEC_SCHEMA] } as const;
+
+const GUARDS_SCHEMA = {
+  type: "array",
+  maxItems: 8,
+  items: objectSchema(
+    {
+      sel: SELECTOR_SCHEMA,
+      action: { type: "string", enum: ["click", "back", "home"] },
+      cooldownMs: { type: "number", minimum: 0 },
+    },
+    ["sel", "action"],
+  ),
+} as const;
 
 const TARGET_SCHEMA = objectSchema({
   key: STRING,
@@ -351,6 +382,8 @@ const DO_SCHEMA = objectSchema(
     candidates: { type: "array", items: CANDIDATE_SCHEMA },
     flowPath: STRING,
     observed: objectSchema({ pkg: STRING, hash: STRING, activity: STRING }, ["pkg", "hash"]),
+    done: BOOLEAN,
+    snapshot: OBSERVE_SCHEMA,
     shotPath: STRING,
     image: IMAGE_SCHEMA,
     untrusted: UNTRUSTED_SCHEMA,
@@ -518,7 +551,11 @@ const TOOLS: ToolDef[] = [
       "structured warnings. Failures return isError with the partial steps and a screenshot. " +
       "allowPermissions:true taps the allow control on recognized system permission dialogs " +
       "for the whole run; that grants real OS permissions and stays off by default. With it " +
-      "off, a recognized permission dialog stops the run instead of being clicked.",
+      "off, a recognized permission dialog stops the run instead of being clicked. " +
+      "explore defaults to true: one navigation drawer or overflow menu is opened when a target is hidden. " +
+      "Set until (selector or constraint object) with maxAttempts>1 for task mode; done is true when it holds. " +
+      "guards act once per cooldown before segments. An on-screen destructive label (EN or RU) requires " +
+      "confirm:true even when the structured step text is innocent.",
     inputSchema: objectSchema(
       {
         goal: { ...STRING, description: "Goal string, e.g. 'open 1dm; click FINISHED'." },
@@ -538,8 +575,10 @@ const TOOLS: ToolDef[] = [
             direction: { type: "string", enum: ["up", "down", "left", "right"] },
           }),
         },
+        app: { ...STRING, description: "Launch this package or label before the first step." },
+        within: { ...SELECTOR_SCHEMA, description: "Scope target lookup and scrolling." },
         dryRun: { ...BOOLEAN, description: "Plan only; no device actions." },
-        explore: { ...BOOLEAN, description: "Open one drawer/overflow menu when a target is hidden." },
+        explore: { ...BOOLEAN, description: "Open one drawer/overflow menu when a target is hidden; default true." },
         maxScroll: { ...INTEGER, description: "Maximum scrolls per target; default 5." },
         maxActions: INTEGER,
         timeoutMs: INTEGER,
@@ -548,6 +587,10 @@ const TOOLS: ToolDef[] = [
         captureOnFail: BOOLEAN,
         confirm: BOOLEAN,
         allowPermissions: BOOLEAN,
+        until: { ...UNTIL_SCHEMA, description: "Task goal: selector or {sel,pkg,hash,text,...}; stop when it holds." },
+        maxAttempts: { ...INTEGER, minimum: 1, description: "Whole-run attempts in task mode; default 1." },
+        guards: { ...GUARDS_SCHEMA, description: "Trap handlers evaluated before segments; at most 8." },
+        inspect: { ...BOOLEAN, description: "Append the post-run screen snapshot." },
       },
       [],
     ),
@@ -684,6 +727,40 @@ function timeoutArg(args: Record<string, unknown>, name: string): number | undef
   return boundedArg(args, name, MAX_TIMEOUT_MS);
 }
 
+/** Bounded per-server memory: the active package and phrase aliases seen for it. */
+const MAX_ALIAS_PACKAGES = 50;
+const PACKAGE_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/;
+
+interface McpSessionState {
+  lastPkg?: string;
+  aliasesByPkg: Map<string, Record<string, string>>;
+}
+
+function resetSessionState(session: McpSessionState): void {
+  session.lastPkg = undefined;
+  session.aliasesByPkg.clear();
+}
+
+function rememberPkg(session: McpSessionState, pkg: string | undefined): void {
+  if (pkg !== undefined && pkg !== "") session.lastPkg = pkg;
+}
+
+function rememberAliases(
+  session: McpSessionState,
+  pkg: string | undefined,
+  aliases: Record<string, string>,
+): void {
+  if (pkg === undefined || pkg === "") return;
+  const merged = { ...(session.aliasesByPkg.get(pkg) ?? {}), ...aliases };
+  session.aliasesByPkg.delete(pkg); // reinsert so eviction is least-recently-used
+  session.aliasesByPkg.set(pkg, merged);
+  while (session.aliasesByPkg.size > MAX_ALIAS_PACKAGES) {
+    const oldest = session.aliasesByPkg.keys().next().value;
+    if (oldest === undefined) break;
+    session.aliasesByPkg.delete(oldest);
+  }
+}
+
 /** Builds one AND-group from whichever selector fields the caller supplied. */
 function selectorFromArgs(args: Record<string, unknown>): Selector {
   const rawSelector = args.selector;
@@ -813,7 +890,9 @@ function treeChanges(raw: unknown): Record<string, unknown> {
 }
 
 // Heuristic destructive-intent gate. Matches the words listed in docs/MCP.md.
-const DESTRUCTIVE_WORDS = /\b(?:delete|remove|uninstall|pay|send|transfer|format|reset)\b/i;
+// Unicode lookarounds keep Cyrillic labels whole (\b is ASCII-only in JS).
+const DESTRUCTIVE_WORDS =
+  /(?<![\p{L}\p{M}\p{N}_])(?:delete|remove|uninstall|pay|send|transfer|format|reset|erase|wipe|purchase|buy|удалить|удаление|удали|стереть|очистить|сброс|сбросить|форматировать|оплатить|оплата|купить|перевести|перевод|отправить|отправка|деинсталлировать)(?![\p{L}\p{M}\p{N}_])/iu;
 
 function destructiveIn(...texts: (string | undefined)[]): string | undefined {
   for (const text of texts) {
@@ -837,9 +916,18 @@ function confirmRequired(message: string, args: Record<string, unknown>): Confir
   return new ConfirmationError(message, { ...args, confirm: true });
 }
 
-function autoDestructiveValue(goal: string | undefined, steps: unknown): string | undefined {
+function autoDestructiveValue(
+  goal: string | undefined,
+  steps: unknown,
+  guards?: FlowGuard[],
+): string | undefined {
   const fromGoal = destructiveIn(goal);
   if (fromGoal !== undefined) return fromGoal;
+  for (const guard of guards ?? []) {
+    if (guard.action !== "click") continue;
+    const hit = selectorDestructiveValue(guard.sel);
+    if (hit !== undefined) return hit;
+  }
   if (!Array.isArray(steps)) return undefined;
   for (const raw of steps) {
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) continue;
@@ -850,6 +938,166 @@ function autoDestructiveValue(goal: string | undefined, steps: unknown): string 
     if (hit !== undefined) return hit;
   }
   return undefined;
+}
+
+/** Keys runDo accepts on a Condition; mirrors src/do.ts (that module is not editable here). */
+const CONDITION_KEYS: Readonly<Record<string, true>> = {
+  text: true,
+  textContains: true,
+  textStartsWith: true,
+  textMatches: true,
+  desc: true,
+  descContains: true,
+  descMatches: true,
+  id: true,
+  idContains: true,
+  cls: true,
+  clsContains: true,
+  pkg: true,
+  role: true,
+  rightOf: true,
+  leftOf: true,
+  above: true,
+  below: true,
+  within: true,
+  clickable: true,
+  longClickable: true,
+  scrollable: true,
+  editable: true,
+  checkable: true,
+  checked: true,
+  selected: true,
+  enabled: true,
+  visible: true,
+  depth: true,
+  idx: true,
+  boundsInside: true,
+  boundsContains: true,
+  areaMin: true,
+  areaMax: true,
+  point: true,
+  hasChild: true,
+  not: true,
+};
+const RELATION_ONLY_KEYS: Readonly<Record<string, true>> = { margin: true, anchor: true };
+const UNTIL_SPEC_KEYS: Readonly<Record<string, true>> = {
+  sel: true,
+  pkg: true,
+  hash: true,
+  text: true,
+  textContains: true,
+  desc: true,
+  descContains: true,
+  id: true,
+  idContains: true,
+  cls: true,
+  clsContains: true,
+};
+
+function assertNestedCondition(value: unknown, label: string): void {
+  if (Array.isArray(value)) {
+    if (value.length === 0) throw new OpError("bad_request", `${label} must be a non-empty selector`);
+    value.forEach((group, index) => assertCondition(group, `${label}[${index}]`));
+    return;
+  }
+  assertCondition(value, label);
+}
+
+function assertCondition(condition: unknown, label: string, extraKeys?: Readonly<Record<string, true>>): void {
+  if (!condition || typeof condition !== "object" || Array.isArray(condition)) {
+    throw new OpError("bad_request", `${label} must be an object`);
+  }
+  const record = condition as Record<string, unknown>;
+  if (Object.keys(record).length === 0) throw new OpError("bad_request", `${label} must not be empty`);
+  for (const [key, value] of Object.entries(record)) {
+    if (extraKeys !== undefined && Object.hasOwn(extraKeys, key)) {
+      if (key === "margin") {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new OpError("bad_request", `${label}.margin must be a number`);
+        }
+      } else {
+        assertNestedCondition(value, `${label}.anchor`);
+      }
+      continue;
+    }
+    if (!Object.hasOwn(CONDITION_KEYS, key)) {
+      throw new OpError("bad_request", `${label} has unknown key ${JSON.stringify(key)}`);
+    }
+    if (key === "rightOf" || key === "leftOf" || key === "above" || key === "below") {
+      if (Array.isArray(value)) {
+        if (value.length === 0) {
+          throw new OpError("bad_request", `${label}.${key} must be a non-empty selector`);
+        }
+        value.forEach((group, index) => assertCondition(group, `${label}.${key}[${index}]`));
+      } else {
+        assertCondition(value, `${label}.${key}`, RELATION_ONLY_KEYS);
+      }
+      continue;
+    }
+    if (key === "within" || key === "hasChild" || key === "not") {
+      assertNestedCondition(value, `${label}.${key}`);
+    }
+  }
+}
+
+function assertSelector(selector: unknown, label: string): Selector {
+  if (!Array.isArray(selector) || selector.length === 0) {
+    throw new OpError("bad_request", `${label} must be a non-empty selector`);
+  }
+  selector.forEach((group, index) => assertCondition(group, `${label}[${index}]`));
+  return selector as Selector;
+}
+
+/** Validates the `until` argument shape, including unknown keys runDo would ignore. */
+function untilFromArgs(value: unknown): UntilCondition | undefined {
+  if (value === undefined) return undefined;
+  if (Array.isArray(value)) return assertSelector(value, "until");
+  if (value === null || typeof value !== "object") {
+    throw new OpError("bad_request", "until must be a selector array or a constraint object");
+  }
+  const rec = value as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (!Object.hasOwn(UNTIL_SPEC_KEYS, key)) {
+      throw new OpError("bad_request", `until has unknown key ${JSON.stringify(key)}`);
+    }
+  }
+  if (rec.sel !== undefined) assertSelector(rec.sel, "until.sel");
+  const stringFields = ["pkg", "hash", "text", "textContains", "desc", "descContains", "id", "idContains", "cls", "clsContains"];
+  for (const field of stringFields) {
+    if (rec[field] !== undefined && typeof rec[field] !== "string") {
+      throw new OpError("bad_request", `until.${field} must be a string`);
+    }
+  }
+  if (rec.sel === undefined && stringFields.every((field) => rec[field] === undefined)) {
+    throw new OpError("bad_request", "until needs at least one condition");
+  }
+  return rec as unknown as UntilCondition;
+}
+
+/** Validates `guards` and returns typed entries, rejecting unknown selector keys. */
+function guardsFromArgs(value: unknown): FlowGuard[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) throw new OpError("bad_request", "guards must be an array");
+  if (value.length > 8) throw new OpError("bad_request", "guards allows at most 8 entries");
+  return value.map((raw, index) => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new OpError("bad_request", `guards[${index}] must be an object`);
+    }
+    const rec = raw as Record<string, unknown>;
+    const sel = assertSelector(rec.sel, `guards[${index}].sel`);
+    const action = rec.action;
+    if (action !== "click" && action !== "back" && action !== "home") {
+      throw new OpError("bad_request", `guards[${index}].action must be "click", "back" or "home"`);
+    }
+    if (rec.cooldownMs !== undefined && (typeof rec.cooldownMs !== "number" || !Number.isFinite(rec.cooldownMs) || rec.cooldownMs < 0)) {
+      throw new OpError("bad_request", `guards[${index}].cooldownMs must be a non-negative number`);
+    }
+    return {
+      sel,
+      action,
+      ...(rec.cooldownMs === undefined ? {} : { cooldownMs: rec.cooldownMs as number }),
+    };
+  });
 }
 
 /** Flow files are local JSON; scanning the body is a heuristic, not a guarantee. */
@@ -997,13 +1245,29 @@ function deviceObserved(observed: { pkg: string; hash: string }): { pkg: string;
   return { pkg: sanitizeDeviceText(observed.pkg), hash: observed.hash };
 }
 
-function selectorDestructiveValue(selector: Selector): string | undefined {
-  for (const cond of selector) {
-    for (const value of Object.values(cond)) {
-      if (typeof value !== "string") continue;
-      const hit = destructiveIn(value);
+/** Walks arrays/objects so nested `not`/`within`/`hasChild`/relation strings are scanned. */
+function destructiveValueIn(value: unknown): string | undefined {
+  if (typeof value === "string") return destructiveIn(value);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const hit = destructiveValueIn(item);
       if (hit !== undefined) return hit;
     }
+    return undefined;
+  }
+  if (value !== null && typeof value === "object") {
+    for (const item of Object.values(value)) {
+      const hit = destructiveValueIn(item);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+function selectorDestructiveValue(selector: Selector): string | undefined {
+  for (const cond of selector) {
+    const hit = destructiveValueIn(cond);
+    if (hit !== undefined) return hit;
   }
   return undefined;
 }
@@ -1545,6 +1809,7 @@ async function callTool(
   client: BridgeClient,
   name: string,
   args: Record<string, unknown>,
+  session: McpSessionState,
   signal?: AbortSignal,
 ): Promise<ToolOutcome> {
   switch (name) {
@@ -1584,8 +1849,10 @@ async function callTool(
       }
       const screen = buildScreen(tree, { max });
       const hash = tree.hash;
+      const pkg = sanitizeDeviceText(tree.pkg);
+      rememberPkg(session, pkg);
       const value: Record<string, unknown> = {
-        pkg: sanitizeDeviceText(tree.pkg),
+        pkg,
         activity: sanitizeDeviceText(tree.activity),
         screenId: sanitizeDeviceText(screen.screenId),
         screen: tree.screen,
@@ -1689,6 +1956,7 @@ async function callTool(
       } catch (err) {
         if (err instanceof ConfirmationError) throw err;
         if (err instanceof AmbiguousError) {
+          rememberPkg(session, sanitizeDeviceText(err.observed.pkg));
           const value: Record<string, unknown> = {
             ok: false,
             action,
@@ -1706,6 +1974,7 @@ async function callTool(
         try {
           const tree = await dumpTree(client);
           observed = deviceObserved({ pkg: tree.pkg, hash: tree.hash });
+          rememberPkg(session, observed.pkg);
         } catch {
           // The action error is what matters; observed is best effort.
         }
@@ -1724,6 +1993,7 @@ async function callTool(
       }
 
       const detail = sanitizeStrings(result.detail) as Record<string, unknown>;
+      if (result.observed !== undefined) rememberPkg(session, sanitizeDeviceText(result.observed.pkg));
       const deviceFields = [
         ...(typeof detail.key === "string" ? ["key"] : []),
         ...(typeof detail.sid === "string" ? ["sid"] : []),
@@ -1735,6 +2005,7 @@ async function callTool(
           result.serverVerified !== undefined && result.observed !== undefined
             ? { verified: result.serverVerified, observed: result.observed }
             : await verifyRequested(client, deviceVerify ?? verify, verifyTimeout);
+        rememberPkg(session, sanitizeDeviceText(check.observed.pkg));
         if (!check.verified) {
           const extra = captureOnFail ? await failureCapture(client) : {};
           const value: Record<string, unknown> = {
@@ -1757,7 +2028,12 @@ async function callTool(
           ...detail,
           ...(await snapshotField(client, args)),
         };
-        return outcome(markUntrusted(value, deviceFields));
+        const verifyFields = [
+          ...deviceFields,
+          "observed",
+          ...(boolArg(args, "inspect") === true && value.snapshot !== undefined ? ["snapshot"] : []),
+        ];
+        return outcome(markUntrusted(value, [...new Set(verifyFields)]));
       }
 
       const value: Record<string, unknown> = {
@@ -1785,9 +2061,30 @@ async function callTool(
       if (goal !== undefined && goal.trim() === "") {
         throw new OpError("bad_request", "goal must not be empty");
       }
+      const app = strArg(args, "app");
+      if (app !== undefined && app.trim() === "") throw new OpError("bad_request", "app must not be empty");
+      const until = untilFromArgs(args.until);
+      const guards = guardsFromArgs(args.guards);
+      const maxAttempts = intArg(args, "maxAttempts");
+      if (maxAttempts !== undefined && maxAttempts < 1) {
+        throw new OpError("bad_request", "maxAttempts must be an integer >= 1");
+      }
+      let within: Selector | undefined;
+      if (args.within !== undefined) {
+        const raw = args.within;
+        if (
+          !Array.isArray(raw) ||
+          raw.length === 0 ||
+          raw.some((entry) => entry === null || typeof entry !== "object" || Array.isArray(entry))
+        ) {
+          throw new OpError("bad_request", "within must be a non-empty selector");
+        }
+        within = raw as Selector;
+      }
       const dryRun = boolArg(args, "dryRun") === true;
-      if (!dryRun && boolArg(args, "confirm") !== true) {
-        const hit = autoDestructiveValue(goal, steps);
+      const confirm = boolArg(args, "confirm") === true;
+      if (!dryRun && !confirm) {
+        const hit = autoDestructiveValue(goal, steps, guards);
         if (hit !== undefined) {
           throw confirmRequired(
             `ax_auto step looks destructive (${JSON.stringify(sanitizeDeviceText(hit))}); ` +
@@ -1796,14 +2093,62 @@ async function callTool(
           );
         }
       }
+      // Runtime labels only exist during the run, so the gate must fire per action.
+      const beforeAct: DoOptions["beforeAct"] =
+        !dryRun && !confirm
+          ? (info) => {
+              const hit = destructiveIn(info.target, info.node?.text, info.node?.desc);
+              if (hit !== undefined) {
+                throw confirmRequired(
+                  `ax_auto ${info.action} target looks destructive ` +
+                    `(${JSON.stringify(sanitizeDeviceText(hit))}); confirm with the user, ` +
+                    "then retry with confirm:true",
+                  args,
+                );
+              }
+            }
+          : undefined;
+      const explicitAliases = stringMapArg(args, "aliases");
+      const firstStep =
+        Array.isArray(steps) && steps[0] !== null && typeof steps[0] === "object" && !Array.isArray(steps[0])
+          ? (steps[0] as Record<string, unknown>)
+          : undefined;
+      const opensApp =
+        (goal !== undefined && /^\s*(?:open|открой)(?![\p{L}\p{M}\p{N}_])/iu.test(goal)) ||
+        firstStep?.action === "open";
+      let appPkg: string | undefined;
+      if (app !== undefined) {
+        if (PACKAGE_RE.test(app)) {
+          appPkg = app;
+        } else if (!dryRun) {
+          try {
+            const resolved = await resolveAppPackage(client, app);
+            if (resolved.ok) appPkg = resolved.pkg;
+          } catch {
+            appPkg = undefined; // unresolved label: never fall back to another package
+          }
+        }
+      }
+      const cachePkg = app !== undefined ? appPkg : opensApp ? undefined : session.lastPkg;
+      const cachedAliases = cachePkg === undefined ? undefined : session.aliasesByPkg.get(cachePkg);
+      const aliases =
+        explicitAliases === undefined && cachedAliases === undefined
+          ? undefined
+          : { ...(cachedAliases ?? {}), ...(explicitAliases ?? {}) };
       const lock = boolArg(args, "lock") === true && !dryRun;
       const captureOnFail = boolArg(args, "captureOnFail") !== false;
       const run = (): Promise<DoResult> => runDo(client, {
         ...(goal === undefined ? {} : { goal }),
         ...(steps === undefined ? {} : { steps }),
-        ...(stringMapArg(args, "aliases") === undefined ? {} : { aliases: stringMapArg(args, "aliases") }),
+        ...(aliases === undefined ? {} : { aliases }),
+        ...(app === undefined ? {} : { app }),
+        ...(within === undefined ? {} : { within }),
+        ...(until === undefined ? {} : { until }),
+        ...(maxAttempts === undefined ? {} : { maxAttempts }),
+        ...(guards === undefined ? {} : { guards }),
+        ...(beforeAct === undefined ? {} : { beforeAct }),
         dryRun,
-        explore: boolArg(args, "explore") === true,
+        explore: boolArg(args, "explore") !== false,
         maxScroll: intArg(args, "maxScroll"),
         maxActions: intArg(args, "maxActions"),
         timeoutMs: timeoutArg(args, "timeoutMs"),
@@ -1818,6 +2163,24 @@ async function callTool(
         if (err instanceof UsageError) throw new OpError("bad_request", err.message);
         throw err;
       }
+      if (!dryRun) {
+        let finalPkg =
+          result.observed === undefined ? undefined : sanitizeDeviceText(result.observed.pkg);
+        if (finalPkg === undefined) {
+          try {
+            finalPkg = sanitizeDeviceText((await currentApp(client)).pkg);
+          } catch {
+            finalPkg = undefined;
+          }
+        }
+        if (finalPkg !== undefined && PACKAGE_RE.test(finalPkg)) rememberPkg(session, finalPkg);
+        if (explicitAliases !== undefined) {
+          const storePkg = appPkg ?? cachePkg ?? finalPkg;
+          if (storePkg !== undefined && PACKAGE_RE.test(storePkg)) {
+            rememberAliases(session, storePkg, explicitAliases);
+          }
+        }
+      }
       if (!result.ok) {
         const value: Record<string, unknown> = sanitizedDoPublic(result);
         if (value.observed === undefined) {
@@ -1829,6 +2192,11 @@ async function callTool(
           }
         }
         if (result.kept) value.flowPath = result.tempPath;
+        try {
+          Object.assign(value, await snapshotField(client, args));
+        } catch {
+          // A post-failure snapshot error must never mask the partial failure result.
+        }
         const extra = captureOnFail ? await failureCapture(client) : {};
         if (extra.shotPath !== undefined) value.shotPath = extra.shotPath;
         if (extra.image !== undefined) value.image = extra.image;
@@ -1838,18 +2206,22 @@ async function callTool(
           ...(value.errors === undefined ? [] : ["errors"]),
           ...(value.candidates === undefined ? [] : ["candidates"]),
           ...(value.observed === undefined ? [] : ["observed"]),
+          ...(value.snapshot === undefined ? [] : ["snapshot"]),
         ];
         return failureOutcome(markUntrusted(value, fields), extra.content ?? []);
       }
       const value: Record<string, unknown> = {
         ...sanitizedDoPublic(result),
         ...(result.kept ? { flowPath: result.tempPath } : {}),
+        ...(await snapshotField(client, args)),
       };
       markUntrusted(value, [
         "steps",
         "warnings",
         ...(value.errors === undefined ? [] : ["errors"]),
         ...(value.candidates === undefined ? [] : ["candidates"]),
+        ...(value.observed === undefined ? [] : ["observed"]),
+        ...(value.snapshot === undefined ? [] : ["snapshot"]),
       ]);
       return {
         value,
@@ -1928,10 +2300,12 @@ async function callTool(
           timeoutMs: timeoutArg(args, "timeoutMs"),
           ...(uri === undefined ? {} : { uri }),
         });
+        const pkg = sanitizeDeviceText(result.pkg);
+        rememberPkg(session, pkg);
         return outcome(markUntrusted({
           op,
           ok: true,
-          pkg: sanitizeDeviceText(result.pkg),
+          pkg,
           ms: result.ms,
           ...(await snapshotField(client, args)),
         }, boolArg(args, "inspect") === true ? ["pkg", "snapshot"] : ["pkg"]));
@@ -1947,8 +2321,10 @@ async function callTool(
       }
       if (op === "current") {
         const app = await currentApp(client);
+        const pkg = sanitizeDeviceText(app.pkg);
+        rememberPkg(session, pkg);
         return outcome(markUntrusted(
-          { op, pkg: sanitizeDeviceText(app.pkg), activity: sanitizeDeviceText(app.activity) },
+          { op, pkg, activity: sanitizeDeviceText(app.activity) },
           ["pkg", "activity"],
         ));
       }
@@ -2233,9 +2609,11 @@ async function handleRequest(
   id: unknown,
   method: string,
   params: unknown,
+  session: McpSessionState,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   if (method === "initialize") {
+    resetSessionState(session);
     return {
       jsonrpc: "2.0",
       id,
@@ -2268,7 +2646,7 @@ async function handleRequest(
     }
     const args = rawArgs === undefined ? {} : (rawArgs as Record<string, unknown>);
     try {
-      const result = await callTool(client, name, args, signal);
+      const result = await callTool(client, name, args, session, signal);
       const content: ContentItem[] =
         result.content ?? [{ type: "text", text: JSON.stringify(result.value) }];
       const response: Record<string, unknown> = {
@@ -2309,6 +2687,7 @@ function hasId(rec: Record<string, unknown>): boolean {
 async function handleMessage(
   client: BridgeClient,
   message: unknown,
+  session: McpSessionState,
   signal?: AbortSignal,
 ): Promise<Record<string, unknown> | null> {
   if (!message || typeof message !== "object" || Array.isArray(message)) {
@@ -2324,7 +2703,7 @@ async function handleMessage(
     // Notifications (notifications/initialized, notifications/cancelled) are acked by silence.
     return null;
   }
-  return handleRequest(client, request.id, method, request.params, signal);
+  return handleRequest(client, request.id, method, request.params, session, signal);
 }
 
 interface Inflight {
@@ -2358,6 +2737,7 @@ function requestKey(id: unknown): unknown {
 /** Serves JSON-RPC until stdin closes, then resolves. */
 export function runMcp(): Promise<void> {
   const client = clientFromEnv();
+  const session: McpSessionState = { aliasesByPkg: new Map() };
   const { promise, resolve } = Promise.withResolvers<void>();
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const inflight = new Map<unknown, Inflight>();
@@ -2384,7 +2764,7 @@ export function runMcp(): Promise<void> {
     const key = requestKey(rec.id);
     try {
       if (entry?.cancelled) return; // cancelled before it started: no response at all
-      const response = await handleMessage(client, message, entry?.controller.signal);
+      const response = await handleMessage(client, message, session, entry?.controller.signal);
       if (!response) return;
       if (entry?.cancelled) return; // cancelled mid-flight: suppress the JSON-RPC response
       await writeLine(response);
