@@ -2772,10 +2772,12 @@ async function callTool(
           const fp1 = screenFingerprint(liveTree, true);
           const variant = graph.screens.find(
             (screen) =>
-              screen.fingerprint === fp0 ||
-              screen.fingerprint === fp1 ||
-              screen.variants?.includes(fp0) === true ||
-              screen.variants?.includes(fp1) === true,
+              screen.pkg === liveTree.pkg &&
+              screen.activity === liveTree.activity &&
+              (screen.fingerprint === fp0 ||
+                screen.fingerprint === fp1 ||
+                screen.variants?.includes(fp0) === true ||
+                screen.variants?.includes(fp1) === true),
           );
           fromScreenId = variant?.id ?? structId;
         }
@@ -2900,6 +2902,9 @@ async function handleRequest(
         code,
         exitCode: exitCodeFor(code, message),
         error: sanitizeDeviceText(message),
+        ...(err instanceof OpError || err instanceof BridgeError
+          ? { untrusted: { provenance: "device-ui", fields: ["error"] } }
+          : {}),
         ...(err instanceof ConfirmationError ? { retry: err.retry } : {}),
       };
       return {

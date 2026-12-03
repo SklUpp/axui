@@ -234,8 +234,9 @@ and optional `fromScreenId`. All supplied string arguments must be non-empty str
 Returns `{ok, pkg, device, fromScreenId, toScreenId?, query?, found, steps, untrusted}`.
 `fromScreenId` defaults to the stored graph screen matching the current tree: first
 `graphScreenIdOf(currentTree, false)`, then the label-aware `graphScreenIdOf(currentTree,
-true)`, then a screen whose fingerprint or variant matches either `screenFingerprint`
-form, falling back to the structural id. This is the stored graph identity
+true)`, then a screen with the same package/activity whose fingerprint or variant
+matches either `screenFingerprint` form, falling back to the structural id. This is the
+stored graph identity
 (`sha1(pkg|activity|fingerprint)`), not the advisory `ax_inspect.screenId`. Use IDs from
 `ax graph screens` or `ax graph show`. `steps` is the shortest path over verified
 edges, each `{from, to, action, guards, delta?}`. `found` is `true` whenever a path

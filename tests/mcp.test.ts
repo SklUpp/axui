@@ -6,7 +6,7 @@ import { PKG, SETTINGS, URI_PKG, buildTree, createFakeState, startFakeBridge, ty
 import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
 import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
-import { graphScreenIdOf, recordScreen, saveGraph } from "../src/graph.ts";
+import { graphScreenIdOf, recordScreen, saveGraph, screenFingerprint } from "../src/graph.ts";
 import type { GraphFile } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -1758,6 +1758,83 @@ describe("ax_graph_path", () => {
     rmSync(dir, { recursive: true, force: true });
   }, 20000);
 
+  test("variant fallback matches only the same package and activity", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    const liveTree = buildTree(fake.state);
+    const fp = screenFingerprint(liveTree, false);
+    const now = Date.now();
+    const graph: GraphFile = {
+      schema: 1,
+      device: "device-1",
+      pkg: PKG,
+      appVersion: ":",
+      updatedAt: now,
+      screens: [
+        {
+          id: "other-activity",
+          fingerprint: "drifted",
+          pkg: PKG,
+          activity: "com.example.other.Main",
+          windowType: 0,
+          labels: [],
+          nodes: [],
+          seen: 1,
+          lastSeen: now,
+          variants: [fp],
+        },
+        {
+          id: "same-activity",
+          fingerprint: "drifted",
+          pkg: PKG,
+          activity: liveTree.activity,
+          windowType: 0,
+          labels: [],
+          nodes: [],
+          seen: 1,
+          lastSeen: now,
+          variants: [fp],
+        },
+        {
+          id: "screen-b",
+          fingerprint: "fp-b",
+          pkg: PKG,
+          activity: liveTree.activity,
+          windowType: 0,
+          labels: [],
+          nodes: [],
+          seen: 1,
+          lastSeen: now,
+        },
+      ],
+      edges: [
+        {
+          from: "same-activity",
+          to: "screen-b",
+          action: { kind: "click", gid: "abc123" },
+          seen: 1,
+          ok: 1,
+          lastSeen: now,
+        },
+      ],
+    };
+    saveGraph(graph, { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+
+    const result = await session.callTool(1, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      toScreenId: "screen-b",
+    });
+    expect(result.isError).toBe(false);
+    const value = obj(result.structuredContent);
+    expect(value.fromScreenId).toBe("same-activity");
+    expect(value.found).toBe(true);
+    expect(list(value.steps).map(obj)[0]).toMatchObject({ from: "same-activity", to: "screen-b" });
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
   test("reports found:true with no steps when already at the target", async () => {
     const fake = await bridge();
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
@@ -1785,7 +1862,10 @@ describe("ax_graph_path", () => {
     for (const extra of bad) {
       const result = await session.callTool(id++, "ax_graph_path", { ...base, ...extra });
       expect(result.isError).toBe(true);
-      expect(errorBody(result).code).toBe("bad_request");
+      const body = errorBody(result);
+      expect(body.code).toBe("bad_request");
+      expect(obj(body.untrusted).provenance).toBe("device-ui");
+      expect(list(obj(body.untrusted).fields)).toEqual(["error"]);
     }
     const longApp = await session.callTool(id, "ax_graph_path", {
       app: "x".repeat(257),

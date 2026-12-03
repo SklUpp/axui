@@ -151,8 +151,8 @@ dependency.
   `ax_graph_path`. That tool reads the local graph only, but may make read-only
   `currentApp`/`tree`/`health`/`apps` lookups when `app`/`fromScreenId`/`device` are
   omitted or the app version is checked. A missing `fromScreenId` tries the structural,
-  label-aware, then fingerprint/variant graph screen identity, and `found:true` with
-  `steps:[]` means the current screen is already the target.
+  label-aware, then same-package/activity fingerprint or variant identity, and
+  `found:true` with `steps:[]` means the current screen is already the target.
 - Existing `sid`-based actions keep working; `gid` is additive.
 
 ## Determinism and limits
