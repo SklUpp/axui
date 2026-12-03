@@ -1282,10 +1282,7 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
       };
     } catch (err) {
       const nonRecoverable =
-        err instanceof Error &&
-        (err.name === "AssertionError" ||
-          err.name === "FlowAbort" ||
-          ("code" in err && err.code === "landed_other_pkg"));
+        err instanceof Error && (err.name === "AssertionError" || err.name === "FlowAbort");
       if (err instanceof AmbiguousError) {
         const latest = (await safeTree(client)) ?? tree;
         const png = hooks.shotOnFail ? await captureFailureShot(client) : undefined;
