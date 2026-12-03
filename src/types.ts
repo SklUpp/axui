@@ -547,7 +547,7 @@ export type GraphAction =
   | { kind: "long"; gid: string }
   | { kind: "scroll"; dir: ScrollDirection; containerGid?: string }
   | { kind: "key"; name: "back" | "home" }
-  | { kind: "type"; gid: string; valueHash: string };
+  | { kind: "type"; gid: string };
 
 /** Skeleton change across a transition: added/removed roles. */
 export interface GraphDelta {
