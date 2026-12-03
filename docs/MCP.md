@@ -36,17 +36,18 @@ version: "0.1.7"}`, and `instructions`. `notifications/initialized` is silent an
 
 ## Tools
 
-The surface is intentionally seven tools: inspect, act, auto, screenshot, app, service, flow.
+The surface is intentionally eight tools: inspect, act, auto, screenshot, app, service, flow, graph path.
 
 | Tool         | Purpose                                                        | Hints                            | Key arguments |
 | ------------ | -------------------------------------------------------------- | -------------------------------- | ------------- |
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
 | `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm`, `inspect`, `max` |
-| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions` |
+| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions`, `graph` (default `true`), `persistLabels` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs`, `inspect`, `max` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
-| `ax_flow`    | Run a flow from a file or inline steps                          | destructive, not idempotent      | `file` or `steps`, `vars`, `confirm`, `allowPermissions`, `timeoutMs` |
+| `ax_flow`    | Run a flow from a file or inline steps                          | destructive, not idempotent      | `file` or `steps`, `vars`, `confirm`, `allowPermissions`, `timeoutMs`, `graph` (default `true`), `persistLabels` |
+| `ax_graph_path` | Read-only stored route to a screen id or text query         | read-only, idempotent, open-world | `app`, `toScreenId` \| `query`, `fromScreenId`, `device` |
 
 Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) and an `outputSchema`. Every `outputSchema` root is
@@ -204,6 +205,11 @@ install-unknown, overlay, IME, or default-app screens. Each grant appears as a
 `permission:` warning. **This grants real OS permissions to the foreground app.**
 Obtain explicit user approval before setting it.
 
+Graph recording: `graph` defaults to `true` and records verified transitions into the
+structural graph; set `graph:false` or `AX_GRAPH=0` to keep the old behavior. The graph
+stores structure only by default; `persistLabels:true` opts into vetted static control
+labels (never editable/secret fields). Recording is best effort and never fails the run.
+
 ### `ax_app`
 
 - `launch` — `app` is a package or a human label; `uri` opens an http(s) URL, optionally
@@ -213,6 +219,22 @@ Obtain explicit user approval before setting it.
   `isError: true` with `code:"ambiguous"` and the candidate packages; a miss returns
   `not_found` with up to three closest-label suggestions. A dotted package skips the
   lookup.
+
+### `ax_graph_path`
+
+Read-only: no device action is performed, but the current app is read when `app` is
+omitted and the tree is dumped when `fromScreenId` is omitted. Accepts `toScreenId` or
+`query` (at least one; both may be combined), optional `app` (package or case-insensitive
+label; defaults to the foreground app), optional `device` (device key; defaults to the
+connected device key), and optional `fromScreenId`.
+
+Returns `{ok, pkg, device, fromScreenId, toScreenId?, query?, found, steps, untrusted}`.
+`fromScreenId` defaults to the advisory `screenId` of the current dump. `steps` is the
+shortest path over verified edges, each `{from, to, action, guards, delta?}`;
+`found:false` with `steps:[]` means the graph has no verified route yet (or is empty).
+`pkg`, `device`, and non-empty `steps` are device-derived and listed under
+`untrusted.fields`. The tool is idempotent and declared open-world because it may read
+the device, but it never changes screen state.
 
 ### `ax_service`
 
@@ -243,7 +265,8 @@ temporary flow file. When the body or `vars` contains a destructive
 word it returns `confirmation_required` until retried with `confirm: true`. This is a
 text scan, not execution tracing. `allowPermissions: true` follows the same opt-in
 contract as `ax_auto`: it grants real OS permissions for the whole flow run and is off
-by default.
+by default. `ax_flow` also accepts `graph` (default `true` unless `AX_GRAPH=0`) and
+`persistLabels` (default `false`) with the same semantics as `ax_auto`.
 
 Need to wait for the screen to settle? Use `ax_inspect` with `waitIdle: true`.
 
@@ -320,7 +343,9 @@ still suppressed. Requests are processed one at a time.
 2. `ax_auto` with a structured `steps` array (preferred) or a `goal` string. It analyzes
    each segment, scrolls within `maxScroll`, prefers unique selectors, retries one
    alternate, and verifies every action.
-3. Use `ax_act` for one verified action when `ax_auto` cannot express the intent, and
+3. When the target is not on the current screen, call `ax_graph_path` (with a screen id
+   or query) to read the stored route before acting; it never touches the device.
+4. Use `ax_act` for one verified action when `ax_auto` cannot express the intent, and
    `ax_service` for status/lock/disable.
 
 Ask before destructive or irreversible steps (payments, deletion, sending

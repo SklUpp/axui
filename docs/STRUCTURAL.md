@@ -1,6 +1,6 @@
-# Structural navigation plan
+# Structural navigation
 
-Status: design. This document defines how agents should reason about an Android app as a
+Status: implemented (M1–M4). This document defines how agents should reason about an Android app as a
 *structure* (screens, nodes, transitions) instead of a bag of text labels, and how `ax` can
 build and query that structure deterministically.
 
@@ -71,10 +71,12 @@ edges.
 
 ### Storage
 
-`~/.local/share/axui/graph/<device>-<app>.json` (0600), schema-versioned, atomic replace,
-per-file cap (e.g. 2 MB) and per-app screen cap (e.g. 200). No tokens, no screenshots, no
-free text beyond labels. `ax graph prune` drops edges older than N days or app version
-changes.
+`AX_GRAPH_DIR`, else `$XDG_DATA_HOME/axui/graph` (default `~/.local/share/axui/graph`), with
+files named `<safeDevice>__<safePkg>-<8hex>.json` (0600), schema-versioned, atomic replace,
+per-file cap 2 MB and per-app screen cap 200. Structure only by default; `--persist-labels`
+opts into vetted static labels for generated graphs. No tokens, no screenshots, no
+editable/secret field text. `ax graph prune` drops stale screens/edges or app-version
+mismatches.
 
 ## Structural query
 
@@ -142,9 +144,11 @@ dependency.
   optional image; `ax_inspect` with a `query` remains for ad-hoc text search.
 - `ax inspect` marks, without dropping, preloaded nodes outside the screen or their nearest
   scrollable viewport as `offscreen:true`; nearby rows remain in the map and in `total`.
-- `ax auto`/`flow` accept structural selectors and record verified edges when the graph is
-  enabled (`--graph` or `AX_GRAPH=1`); default off keeps current behavior.
-- `ax graph` is CLI-only in the first iteration; MCP exposes read-only `ax_graph_path` later.
+- `ax auto`/`flow` accept structural selectors and record verified edges. Recording is on by
+  default; disable with `--no-graph` or `AX_GRAPH=0` (`--graph` remains accepted). Structure
+  is stored without labels; `--persist-labels` opts into vetted static labels.
+- `ax graph` provides `screens|show|find|path|build|prune`; MCP exposes the read-only
+  `ax_graph_path`.
 - Existing `sid`-based actions keep working; `gid` is additive.
 
 ## Determinism and limits
@@ -157,13 +161,14 @@ dependency.
 
 ## Milestones
 
-1. **M1 (small)** — `gid` in `tree --json`; `role` mapping; `observe` fields `screenId`,
+1. **M1 — implemented.** `gid` in `tree --json`; `role` mapping; `observe` fields `screenId`,
    `fingerprint`, `total`, `truncated`; structural selector keys in the matcher with tests.
-2. **M2** — graph store (load/save/prune), edge recording from verified `do`/`act`, `ax graph
-   screens|show|find`.
-3. **M3** — `ax graph path`, `--graph` recording in `do`/`flow`, invalidation on version change.
-4. **M4** — bounded `ax graph build`, MCP `ax_inspect` + `ax_graph_path`, docs and bench task
-   ("navigate to Wi-Fi settings via graph path" vs text search) to quantify RTT.
+2. **M2 — implemented.** graph store (load/save/prune), edge recording from verified `do`/`act`,
+   `ax graph screens|show|find`.
+3. **M3 — implemented.** `ax graph path`, default-on `--graph` recording in `do`/`flow`
+   (`--no-graph`/`AX_GRAPH=0` disables), invalidation on version change.
+4. **M4 — implemented.** bounded `ax graph build`, MCP `ax_inspect` + `ax_graph_path`, docs.
+   The optional RTT bench task may be run separately.
 
 ## Non-goals
 
