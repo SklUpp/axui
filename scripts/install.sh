@@ -121,7 +121,7 @@ Set AXUI_VERSION=vX.Y.Z to skip the lookup, or AXUI_TARBALL=/path/axui-X.Y.Z.tgz
   version="${tag#v}"
   base="${AXUI_BASE_URL:-https://github.com/$repo/releases/download/$tag}"
   tarball_name="axui-$version.tgz"
-  apk_name="axbridge-debug.apk"
+  apk_name="axbridge-release.apk"
 
   say "fetching axui $tag"
   download "$base/SHA256SUMS" "$cache_dir/SHA256SUMS"

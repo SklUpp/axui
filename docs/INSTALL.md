@@ -5,7 +5,7 @@
 | Piece | What it is | Where it runs |
 |---|---|---|
 | `ax`, `ax-mcp` | Bun CLI + MCP server (npm package `axui`) | Termux on the phone, or a PC |
-| `axbridge` | debug-signed APK with the accessibility service | the Android device |
+| `axbridge` | release-built APK, signed with the committed debug key, with the accessibility service | the Android device |
 
 One command installs the CLI, downloads the matching APK, and verifies both
 against `SHA256SUMS`. Connecting afterwards is `ax connect`.
@@ -38,7 +38,7 @@ The script:
 
 1. verifies Bun is present and >= 1.2;
 2. resolves the latest GitHub release tag (or `AXUI_VERSION`);
-3. downloads `axui-<version>.tgz`, `axbridge-debug.apk`, and
+3. downloads `axui-<version>.tgz`, `axbridge-release.apk`, and
    `SHA256SUMS` into `${XDG_CACHE_HOME:-$HOME/.cache}/axui`;
 4. refuses to install on a checksum mismatch and removes the bad file;
 5. runs `bun install -g <tarball>`;
@@ -60,7 +60,7 @@ Environment variables:
 | `AXUI_VERSION=v0.1.6` | install this tag instead of the latest release (also skips the GitHub API) |
 | `AXUI_TARBALL=/path/axui-0.1.6.tgz` | offline/local install; no network and no APK unless `AXUI_APK` is set |
 | `AXUI_SHA256=<hex>` | expected SHA-256 for `AXUI_TARBALL` (local installs are otherwise unverified) |
-| `AXUI_APK=/path/app-debug.apk` | use a local APK in local mode |
+| `AXUI_APK=/path/axbridge-release.apk` | use a local APK in local mode |
 | `AXUI_SKIP_APK=1` | download the CLI only |
 | `AXUI_OPEN_APK=1` | on Termux, run `termux-open` on the downloaded APK |
 | `AXUI_REPO=owner/repo` | release repository (forks) |
@@ -82,14 +82,14 @@ VER=${TAG#v}
 BASE="https://github.com/SklUpp/axui/releases/download/$TAG"
 mkdir -p ~/.cache/axui && cd ~/.cache/axui
 curl -fLO "$BASE/axui-$VER.tgz"
-curl -fLO "$BASE/axbridge-debug.apk"
+curl -fLO "$BASE/axbridge-release.apk"
 curl -fLO "$BASE/SHA256SUMS"
 sha256sum -c SHA256SUMS        # macOS: shasum -a 256 -c SHA256SUMS
 bun install -g "axui-$VER.tgz"
 ```
 
 Release assets are the same for every OS/architecture: the CLI is Bun source
-and the APK contains a universal debug build. There is no per-arch artifact.
+and the APK contains a universal release build. There is no per-arch artifact.
 
 ## PC (adb) flow
 
@@ -99,14 +99,14 @@ and the APK contains a universal debug build. There is no per-arch artifact.
 3. One command installs the APK, forwards the loopback port, and connects:
 
 ```sh
-ax connect --install ~/.cache/axui/axbridge-debug.apk --enable-service
+ax connect --install ~/.cache/axui/axbridge-release.apk --enable-service
 ```
 
 `--enable-service` writes the accessibility setting, prints no token, and opens
 the app. If you prefer the UI, install and enable manually:
 
 ```sh
-adb install -r ~/.cache/axui/axbridge-debug.apk
+adb install -r ~/.cache/axui/axbridge-release.apk
 # open axbridge, enable Settings → Accessibility → axbridge
 ax connect
 ```
@@ -116,12 +116,14 @@ ax connect
 - picks the single authorized adb device (`--adb SERIAL` selects one);
 - forwards `tcp:9318` from the PC to the phone;
 - imports the token with `adb shell run-as dev.axui.bridge cat shared_prefs/axbridge.xml`
-  when the saved token is missing or rejected (debug builds only);
+  when the saved token is missing or rejected (debug APK only);
 - saves `{url, token}` to `~/.config/axui/config.json` (mode `0600`);
 - never prints the token.
 
-If `run-as` is refused (non-debug build), the error tells you to copy the token
-from the app and run `ax pair <token>`. The port must be loopback:
+If `run-as` is refused, the error tells you to copy the token from the app and
+run `ax pair <token>`. `axbridge-release.apk` is not debuggable, so on the
+release APK this one-time `ax pair` is required; `axbridge-debug.apk` keeps the
+automatic import for emulator and debug workflows. The port must be loopback:
 `ax connect --url http://127.0.0.1:9318` (a non-loopback `--url`/`AX_URL` is
 rejected unless `AX_ALLOW_REMOTE=1`).
 
@@ -135,7 +137,7 @@ settings write failed.
 2. Install the downloaded APK by tapping it in a file manager, or:
 
 ```sh
-termux-open ~/.cache/axui/axbridge-debug.apk
+termux-open ~/.cache/axui/axbridge-release.apk
 ```
 
 3. Open **axbridge** and enable Settings → Accessibility → axbridge.

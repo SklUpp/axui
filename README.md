@@ -26,7 +26,7 @@ Both `ax` and `ax-mcp` land on PATH. If Bun's global bin is missing from PATH th
 2. Install the APK and enable the service. On a PC with an authorized adb device, one command does install + port forward + connect:
 
 ```sh
-ax connect --install ~/.cache/axui/axbridge-debug.apk --enable-service
+ax connect --install ~/.cache/axui/axbridge-release.apk --enable-service
 ```
 
 Or install manually (`adb install -r <apk>`, or `termux-open <apk>` / tap the file on Termux), open **axbridge**, and enable it in Settings → Accessibility.
@@ -38,7 +38,7 @@ ax connect                   # PC: adb forward + token import; Termux: loopback 
 ax doctor                    # bridge, token and service checks
 ```
 
-`ax connect` resolves the URL (`--url` / `AX_URL` / config / `http://127.0.0.1:9318`), probes `/health`, and stores `{url, token}` in `~/.config/axui/config.json` (mode `0600`). With adb it forwards the port, can install with `--install`, can grant the accessibility toggle with `--enable-service`, and imports the token via `adb shell run-as dev.axui.bridge` (debug build). Termux cannot read another app's private data: copy the 16-hex token from the app and run `ax pair <token>` once; `ax connect` works afterwards. The token is never printed. Exit codes: `0` connected, `2` usage, `3` unreachable/unauthorized/adb unavailable, `1` adb install/settings failure.
+`ax connect` resolves the URL (`--url` / `AX_URL` / config / `http://127.0.0.1:9318`), probes `/health`, and stores `{url, token}` in `~/.config/axui/config.json` (mode `0600`). With adb it forwards the port, can install with `--install`, can grant the accessibility toggle with `--enable-service`, and imports the token via `adb shell run-as dev.axui.bridge` (debug APK only; the release APK needs one `ax pair <token>`). Termux cannot read another app's private data: copy the 16-hex token from the app and run `ax pair <token>` once; `ax connect` works afterwards. The token is never printed. Exit codes: `0` connected, `2` usage, `3` unreachable/unauthorized/adb unavailable, `1` adb install/settings failure.
 
 4. Drive the UI:
 

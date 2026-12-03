@@ -78,26 +78,33 @@ Uninstalling removes app data. Do it once; subsequent updates signed with
    git push origin vX.Y.Z
    ```
 
-3. `.github/workflows/release.yml` verifies Bun, runs `bun test`, the CLI e2e,
-   and `scripts/package-smoke.sh`, packs the npm tarball with `bun pm pack`,
-   builds the APK with the same Gradle steps as CI, verifies the signature,
-   and publishes a GitHub release. It does **not** publish to npm.
+3. `.github/workflows/release.yml` verifies Bun, runs `bun run typecheck`,
+   `bun test`, the CLI e2e, and `scripts/package-smoke.sh`, packs the npm
+   tarball with `bun pm pack`, builds the APKs with the same Gradle steps as CI,
+   verifies the signature of both APKs, then installs the release APK and runs
+   the emulator e2e on the debug APK before publishing the GitHub release. A
+   failed emulator gate blocks the release. It does **not** publish to npm.
 
 ### Artifacts
 
 - `axui-X.Y.Z.tgz` — npm tarball installed by `scripts/install.sh`
   (`bun install -g`).
-- `axbridge-debug.apk` — the debug-signed APK (universal, all ABIs).
-- `SHA256SUMS` — sha256 of both files.
+- `axbridge-release.apk` — the release build (minified, `shrinkResources`),
+  universal for all ABIs; this is what `scripts/install.sh` and `docs/INSTALL.md`
+  use.
+- `axbridge-debug.apk` — debug build of the same app, kept for emulator e2e and
+  existing debug/`adb install -r` workflows.
+- `SHA256SUMS` — sha256 of all three files.
 
 ### Verifying a downloaded release
 
 ```sh
 sha256sum -c SHA256SUMS
 # or compare manually:
-sha256sum axui-X.Y.Z.tgz axbridge-debug.apk
+sha256sum axui-X.Y.Z.tgz axbridge-release.apk axbridge-debug.apk
 
-# certificate must match the fingerprint above:
+# both certificates must match the fingerprint above:
+apksigner verify --print-certs axbridge-release.apk
 apksigner verify --print-certs axbridge-debug.apk
 # Android SDK build-tools: $ANDROID_HOME/build-tools/34.0.0/apksigner
 ```

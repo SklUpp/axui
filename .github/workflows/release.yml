@@ -8,7 +8,7 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -29,6 +29,9 @@ jobs:
 
       - name: bun install
         run: bun install --frozen-lockfile
+
+      - name: typecheck
+        run: bun run typecheck
 
       - name: bun test
         run: bun test
@@ -77,11 +80,15 @@ jobs:
       - name: assembleRelease (minify + shrinkResources)
         run: gradle -p android :app:assembleRelease --no-daemon --stacktrace
 
-      - name: Verify signature (stable debug key)
+      - name: assembleTestapp (emulator fixture)
+        run: gradle -p android :testapp:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify APK signatures (debug + release)
         run: |
+          set -euo pipefail
           BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
-          APK=android/app/build/outputs/apk/debug/app-debug.apk
-          "$BUILD_TOOLS/apksigner" verify --print-certs "$APK"
+          "$BUILD_TOOLS/apksigner" verify --print-certs android/app/build/outputs/apk/debug/app-debug.apk
+          "$BUILD_TOOLS/apksigner" verify --print-certs android/app/build/outputs/apk/release/app-release.apk
 
       - name: Collect artifacts and checksums
         run: |
@@ -89,9 +96,72 @@ jobs:
           mkdir -p release
           cp "dist/axui-$VERSION.tgz" "release/axui-$VERSION.tgz"
           cp android/app/build/outputs/apk/debug/app-debug.apk "release/axbridge-debug.apk"
-          ( cd release && sha256sum "axui-$VERSION.tgz" "axbridge-debug.apk" > SHA256SUMS )
+          cp android/app/build/outputs/apk/release/app-release.apk "release/axbridge-release.apk"
+          ( cd release && sha256sum "axui-$VERSION.tgz" "axbridge-debug.apk" "axbridge-release.apk" > SHA256SUMS )
           cat release/SHA256SUMS
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-testapp-apk
+          path: android/testapp/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  # Emulator gate: the release APK must install and the debug APK must pass the
+  # real-device e2e before anything is published.
+  emulator:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-testapp-apk
+          path: artifacts/testapp
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Emulator e2e (debug APK) + release APK install
+        uses: ReactiveCircus/android-emulator-runner@v2
+        with:
+          api-level: 30
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            adb install -r artifacts/axbridge-release.apk
+            adb shell pm path dev.axui.bridge >/dev/null || { echo "release APK did not install" >&2; exit 1; }
+            adb install -r artifacts/testapp/*.apk
+            adb shell am start -W -n dev.axui.testapp/.MainActivity
+            adb shell pidof dev.axui.testapp >/dev/null || { echo "dev.axui.testapp did not stay running" >&2; exit 1; }
+            bash scripts/emulator-e2e.sh artifacts/axbridge-debug.apk
+
+  release:
+    runs-on: ubuntu-latest
+    needs: [build, emulator]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+          path: release
       - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
@@ -101,5 +171,6 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             release/axui-*.tgz
+            release/axbridge-release.apk
             release/axbridge-debug.apk
             release/SHA256SUMS
