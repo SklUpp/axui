@@ -80,9 +80,10 @@ interface StubDevice {
   scrolls: { key: string; direction: string }[];
   swipes: number;
   keys: string[];
-  /** Recorded `tree` op calls; `since` is "" for a full dump. */
-  treeCalls?: { since: string; unchanged: boolean }[];
+  /** Count of `tree` dumps requested by the engine. */
+  treeDumps?: number;
   onClick?: (key: string) => void;
+  onSwipe?: () => void;
   /** Returns whether the scroll changed the screen; mutate `tree` when true. */
   onScroll?: (key: string, direction: string) => boolean;
 }
@@ -144,11 +145,13 @@ function stubClient(device: StubDevice): BridgeClient {
       const node = key === "" ? null : findByKey(device.tree.root, key);
       switch (op) {
         case "tree": {
-          const since = typeof args.since === "string" ? args.since : "";
-          const unchanged = since !== "" && since === device.tree.hash;
-          device.treeCalls?.push({ since, unchanged });
-          if (unchanged) return { ok: true, value: { unchanged: true, hash: device.tree.hash } };
+          device.treeDumps = (device.treeDumps ?? 0) + 1;
           return { ok: true, value: structuredClone(device.tree) };
+        }
+        case "setText": {
+          if (node === null) return { ok: false, code: "stale_key", error: `no node ${key}` };
+          node.text = String(args.text ?? "");
+          return { ok: true, value: { key, text: node.text } };
         }
         case "click": {
           device.clicks.push(key);
@@ -179,6 +182,7 @@ function stubClient(device: StubDevice): BridgeClient {
         }
         case "swipe":
           device.swipes++;
+          device.onSwipe?.();
           return { ok: true, value: {} };
         case "key":
           device.keys.push(String(args.name ?? ""));
@@ -688,34 +692,6 @@ describe("runDo task mode and viewport behavior", () => {
     expect(verified.steps[0]?.verified).toBe(true);
   }, 15000);
 
-  test("pollForChange polls with the tree since-hash and skips full dumps while unchanged", async () => {
-    const noop = uiNode({ cls: "android.widget.Button", text: "Noop", clickable: true, bounds: [0, 200, 300, 280] });
-    const device: StubDevice = {
-      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [noop])),
-      clicks: [],
-      scrolls: [],
-      swipes: 0,
-      keys: [],
-      treeCalls: [],
-    };
-    let lastClickAt = 0;
-    device.onClick = () => {
-      lastClickAt = device.treeCalls!.length;
-    };
-    const result = await runDo(stubClient(device), { goal: "click Noop", maxScroll: 0, maxRecover: 0, timeoutMs: 1700 });
-    expect(result.ok).toBe(false);
-    expect(lastClickAt).toBeGreaterThan(0);
-    const sinceCalls = device.treeCalls!.filter((call) => call.since !== "");
-    expect(sinceCalls.length).toBeGreaterThan(1);
-    expect(sinceCalls.every((call) => call.unchanged)).toBe(true);
-    expect(sinceCalls.every((call) => call.since === device.tree.hash)).toBe(true);
-    // After the final click only the recovery bookkeeping may dump a full tree;
-    // polling itself keeps reporting `unchanged` from the since-hash.
-    const post = device.treeCalls!.slice(lastClickAt);
-    expect(post.filter((call) => call.since !== "").length).toBeGreaterThan(0);
-    expect(post.filter((call) => call.since === "").length).toBeLessThanOrEqual(2);
-  }, 15000);
-
   test("locate reuses the within scope dump instead of dumping the tree again", async () => {
     const status = uiNode({ cls: "android.widget.TextView", text: "Idle", bounds: [100, 0, 900, 100] });
     const save = uiNode({ cls: "android.widget.Button", text: "Save", clickable: true, bounds: [100, 200, 900, 280] });
@@ -726,11 +702,10 @@ describe("runDo task mode and viewport behavior", () => {
       scrolls: [],
       swipes: 0,
       keys: [],
-      treeCalls: [],
     };
     let dumpsAtClick = -1;
     device.onClick = () => {
-      dumpsAtClick = device.treeCalls!.filter((call) => call.since === "").length;
+      dumpsAtClick = device.treeDumps!;
       status.text = "Done";
       device.tree.hash = "h2";
     };
@@ -738,7 +713,52 @@ describe("runDo task mode and viewport behavior", () => {
     expect(result.ok).toBe(true);
     // state tree, recovery pre-attempt tree, scope dump, action snapshot: locate adds none.
     expect(dumpsAtClick).toBe(4);
-    expect(device.treeCalls!.filter((call) => call.since === "").length).toBe(dumpsAtClick);
+    // Only the post-click verification dump follows.
+    expect(device.treeDumps).toBe(dumpsAtClick + 1);
+  }, 15000);
+
+  test("type with within reuses the scope dump for its locate pass", async () => {
+    const field = uiNode({ cls: "android.widget.EditText", id: "username", editable: true, bounds: [100, 200, 900, 280] });
+    const panel = uiNode({ cls: "android.widget.FrameLayout", id: "panel", bounds: [0, 150, 1080, 400] }, [field]);
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [panel])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "type bob into username",
+      within: [{ id: "panel" }],
+      maxScroll: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(field.text).toBe("bob");
+    // state tree, recovery pre-attempt tree, scope dump, pre-type snapshot, post-type verify.
+    expect(device.treeDumps).toBe(5);
+  }, 15000);
+
+  test("swipe with within reuses the scope dump instead of dumping the tree again", async () => {
+    const status = uiNode({ cls: "android.widget.TextView", text: "Idle", bounds: [100, 0, 900, 100] });
+    const panel = uiNode({ cls: "android.widget.FrameLayout", id: "panel", bounds: [0, 150, 1080, 900] });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [status, panel])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    let dumpsAtSwipe = -1;
+    device.onSwipe = () => {
+      dumpsAtSwipe = device.treeDumps!;
+      status.text = "Done";
+      device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), { goal: "swipe up", within: [{ id: "panel" }], maxScroll: 0 });
+    expect(result.ok).toBe(true);
+    expect(device.swipes).toBe(1);
+    // state tree, recovery pre-attempt tree, scope dump; the gesture branch adds none.
+    expect(dumpsAtSwipe).toBe(3);
   }, 15000);
 
   test("scrolls an offscreen match into view before clicking", async () => {

@@ -18,7 +18,6 @@ import {
   scroll,
   swipe,
   swipePoints,
-  treeQuery,
   typeText,
   waitForSelector,
 } from "./ops.ts";
@@ -672,32 +671,15 @@ async function pollForChange(
   beforePresent: boolean,
   deadline: number,
   aborted?: () => void,
-  beforeTree?: TreeInfo,
 ): Promise<ChangeOutcome> {
   const until = Math.min(deadline, Date.now() + Math.min(VERIFY_TIMEOUT_MS, 4000));
-  let sinceHash = before.hash;
-  let lastTree: TreeInfo | undefined;
   for (;;) {
     aborted?.();
-    // `since` keeps an unchanged screen to one small reply: no traversal, no allocation.
-    const queried = sinceHash === "" ? null : await treeQuery(client, { since: sinceHash });
-    if (queried?.unchanged === true) {
-      const remaining = until - Date.now();
-      if (remaining <= 0) {
-        return { changed: false, tree: lastTree ?? beforeTree ?? (await dumpTree(client)), present: beforePresent };
-      }
-      await sleep(Math.min(VERIFY_INTERVAL_MS, remaining));
-      continue;
-    }
-    const tree = queried?.tree ?? (await dumpTree(client));
+    const tree = await dumpTree(client);
     const present = candidate === null ? false : AxSelect.first(tree.root, candidate) !== null;
     if (treeChanged(before, snapshot(tree)) || (candidate !== null && beforePresent && !present)) {
       return { changed: true, tree, present };
     }
-    // Volatile-only tick: keep this tree and poll from its hash so the next
-    // round trip reports `unchanged` instead of dumping the same screen again.
-    lastTree = tree;
-    sinceHash = tree.hash;
     const remaining = until - Date.now();
     if (remaining <= 0) return { changed: false, tree, present };
     await sleep(Math.min(VERIFY_INTERVAL_MS, remaining));
@@ -838,7 +820,7 @@ async function openHiddenContainer(
   await clickMatch(client, selector, { timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, deadline - Date.now())) });
   // Record before polling: an abort or timeout here still needs a rollback.
   onOpened?.(label);
-  const outcome = await pollForChange(client, before, null, false, deadline, aborted, tree);
+  const outcome = await pollForChange(client, before, null, false, deadline, aborted);
   return outcome.changed ? { tree: outcome.tree, label } : null;
 }
 
@@ -1044,7 +1026,7 @@ async function locate(
       }
       if (nodeScrolled) {
         scrolls++;
-        const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted, tree);
+        const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
         tree = outcome.tree;
         if (outcome.changed) {
           warnings.push(`node-scrolled ${scrolls} time(s) to find ${JSON.stringify(query)}`);
@@ -1058,7 +1040,7 @@ async function locate(
         const points = swipePoints(scrollable.bounds, direction === "forward" ? "up" : "down", 4, 1);
         await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
         scrolls++;
-        const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted, tree);
+        const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
         tree = outcome.tree;
         if (outcome.changed) {
           warnings.push(
@@ -1536,15 +1518,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
               continue;
             }
-            const outcome = await pollForChange(
-              client,
-              before,
-              choice.selector,
-              beforePresent,
-              deadline,
-              checkAborted,
-              beforeTree,
-            );
+            const outcome = await pollForChange(client, before, choice.selector, beforePresent, deadline, checkAborted);
             verified = outcome.changed;
             flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
             if (verified) break;
@@ -1696,13 +1670,14 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         }
         case "swipe": {
           if (!segment.direction) throw new UsageError(`segment ${index + 1}: swipe needs a direction`);
-          if (within !== undefined) assertScope(await dumpTree(client), within);
+          const scopeTree = within === undefined ? undefined : await dumpTree(client);
+          if (scopeTree !== undefined) assertScope(scopeTree, within);
           const scrollGoal = segment.target?.startsWith("scroll ") === true;
           if (locked && !scrollGoal) {
             throw new DoAbort(1, "gestures are unavailable while input is locked; disable the lock with --no-lock", "locked");
           }
           countAction();
-          const tree = await dumpTree(client);
+          const tree = scopeTree ?? (await dumpTree(client));
           if (locked) {
             const scrollable = scrollableWithin(tree, within);
             if (!scrollable) throw new DoAbort(1, "no scrollable container");
@@ -1716,7 +1691,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               }
               throw err;
             }
-            const verified = (await pollForChange(client, before, null, false, deadline, checkAborted, tree)).changed;
+            const verified = (await pollForChange(client, before, null, false, deadline, checkAborted)).changed;
             flowSteps.push({ log: `node scroll ${forward ? "forward" : "backward"}` });
             steps.push({
               action: "swipe",
@@ -1732,7 +1707,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           const points = swipePoints(scrollBounds(tree, within), segment.direction, 4, 1);
           const before = snapshot(tree);
           await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
-          const verified = (await pollForChange(client, before, null, false, deadline, checkAborted, tree)).changed;
+          const verified = (await pollForChange(client, before, null, false, deadline, checkAborted)).changed;
           flowSteps.push({ swipe: { ...points, ms: 300 } });
           steps.push({
             action: "swipe",
