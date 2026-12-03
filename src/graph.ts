@@ -94,7 +94,7 @@ function emptyGraph(device: string, pkg: string, appVersion?: string): GraphFile
   return graph;
 }
 
-/** Stop checking at the private home/tmp root, else at the direct parent. */
+/** Home/tmp are private sandbox roots; elsewhere walk all the way to `/`. */
 function trustedBoundary(dir: string): string {
   const target = resolvePath(dir);
   for (const root of [process.env.HOME, homedir(), tmpdir()]) {
@@ -102,26 +102,37 @@ function trustedBoundary(dir: string): string {
     const resolved = resolvePath(root);
     if (target === resolved || target.startsWith(resolved + sep)) return resolved;
   }
-  return dirname(target);
+  return sep;
 }
 
-/** One directory component: no symlink, owned or trusted sticky root, no group/world bits. */
-function assertSafeComponent(entry: ReturnType<typeof lstatSync>, label: string): void {
+/** The leaf graph directory must stay private to the current user. */
+function assertLeafDir(entry: ReturnType<typeof lstatSync>, label: string): void {
   if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${label}`);
   const uid = process.getuid?.();
-  const mode = entry.mode & 0o7777;
-  // Trust only OS-owned sticky roots such as /tmp even when running as root.
-  if (entry.uid === 0 && (mode & 0o1000) !== 0) return;
   if (uid !== undefined && entry.uid !== uid) throw new Error(`graph directory not owned by user: ${label}`);
-  if ((mode & 0o077) !== 0) throw new Error(`graph directory is group/world-accessible: ${label}`);
+  if ((entry.mode & 0o077) !== 0) throw new Error(`graph directory is group/world-accessible: ${label}`);
 }
 
-/** Verifies the directory chain up to the trusted boundary. */
+/** Ancestors may be standard 0755, but never group/world-writable or symlinked. */
+function assertSafeAncestor(entry: ReturnType<typeof lstatSync>, label: string): void {
+  if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${label}`);
+  const mode = entry.mode & 0o7777;
+  if (entry.uid === 0 && (mode & 0o1000) !== 0) return;
+  const uid = process.getuid?.();
+  if (uid !== undefined && entry.uid !== uid && entry.uid !== 0) {
+    throw new Error(`graph ancestor not owned by user or root: ${label}`);
+  }
+  if ((mode & 0o022) !== 0) throw new Error(`graph ancestor is group/world-writable: ${label}`);
+}
+
+/** Verifies the leaf strictly, then every ancestor to its trusted boundary. */
 function assertSafeDirChain(dir: string): void {
   const boundary = trustedBoundary(dir);
-  let cursor = resolvePath(dir);
+  const leaf = resolvePath(dir);
+  assertLeafDir(lstatSync(leaf), leaf);
+  let cursor = dirname(leaf);
   for (;;) {
-    assertSafeComponent(lstatSync(cursor), cursor);
+    assertSafeAncestor(lstatSync(cursor), cursor);
     if (cursor === boundary) return;
     const parent = dirname(cursor);
     if (parent === cursor) return;
@@ -157,7 +168,7 @@ function ensureSafeGraphDir(dir: string): void {
   }
   for (const created of missing.reverse()) {
     mkdirSync(created, { mode: 0o700 });
-    assertSafeComponent(lstatSync(created), created);
+    assertLeafDir(lstatSync(created), created);
   }
   assertSafeDirChain(dir);
   chmodSync(dir, 0o700);
@@ -451,10 +462,25 @@ function capGraph(graph: GraphFile): void {
 
 export interface GraphSaveOptions {
   dir?: string;
+  /** Keep vetted static UI labels; default strips all persisted UI text. */
+  persistLabels?: boolean;
+}
+
+/** Removes any UI text that may have been loaded from a legacy label-enabled graph. */
+function stripUiText(graph: GraphFile): void {
+  for (const screen of graph.screens) {
+    screen.labels = [];
+    for (const node of screen.nodes) {
+      delete node.label;
+      delete node.desc;
+    }
+  }
+  for (const edge of graph.edges) delete edge.guards;
 }
 
 /** Atomically writes a graph (0600, temp + rename) after applying caps. */
 export function saveGraph(graph: GraphFile, opts: GraphSaveOptions = {}): string {
+  if (opts.persistLabels !== true) stripUiText(graph);
   graph.updatedAt = Date.now();
   capGraph(graph);
   const dir = opts.dir ?? graphDir();
@@ -930,7 +956,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
 
   const persist = (graph: GraphFile): boolean => {
     try {
-      saveGraph(graph, { dir });
+      saveGraph(graph, { dir, persistLabels });
       return true;
     } catch (err) {
       warn(err);
@@ -1472,12 +1498,16 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
         throw new Error("control is no longer eligible");
       }
       const callMs = Math.max(1, Math.min(15_000, remaining()));
-      const res = await client.call(
-        "click",
-        { key: live.key, expect: { ...expectOf(live), pkg: targetPkg } },
+      const res = await withDeadline(
+        client.call(
+          "click",
+          { key: live.key, expect: { ...expectOf(live), pkg: targetPkg } },
+          callMs,
+          { signal: AbortSignal.timeout(callMs) },
+        ),
         callMs,
-        { signal: AbortSignal.timeout(callMs) },
       );
+      if (res === undefined) throw new Error("click timed out");
       checkResult(res);
     };
 
@@ -1529,7 +1559,8 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
             }
             continue;
           }
-          const afterIdentity = screenIdentity(after);
+          const afterIdentity = screenIdentity(after, persistLabels);
+          const afterFingerprint = afterIdentity.fingerprint;
           if (afterIdentity.id !== screenId && !visited.has(afterIdentity.id) && visited.size >= maxScreens) {
             result.skipped += 1;
             if (stopped) break;
@@ -1548,7 +1579,16 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
             gid: candidate.node.gid,
             label: candidate.label,
           });
-          if (afterId === screenId) continue;
+          if (afterId === screenId) {
+            if (afterFingerprint !== originFingerprint) {
+              const returned = await backTo(screenId, originFingerprint);
+              if (returned === undefined) {
+                stopped = true;
+                break;
+              }
+            }
+            continue;
+          }
           result.edges += 1;
           if (!visited.has(afterId)) await explore(after, depth + 1);
           if (stopped) break;

@@ -848,16 +848,27 @@ async function pollLaunchTree(
 ): Promise<TreeInfo | null> {
   const remaining = Math.max(1, readyBy - Date.now());
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
     // Abort at the readiness deadline: the bridge client otherwise adds 2000ms
     // and retries busy responses. The race also covers a stalled response body,
     // where the request listener has already been removed.
-    const res = await Promise.race([
+    const calls: Promise<unknown>[] = [
       client.call("tree", {}, remaining, { signal: signal ?? AbortSignal.timeout(remaining) }),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), remaining);
       }),
-    ]);
+    ];
+    if (signal !== undefined) {
+      calls.push(
+        new Promise<null>((resolve) => {
+          onAbort = () => resolve(null);
+          if (signal.aborted) onAbort();
+          else signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      );
+    }
+    const res = (await Promise.race(calls)) as unknown as { ok: boolean; value: unknown } | null;
     if (res === null || !res.ok) return null;
     return treeFromValue(res.value);
   } catch {
@@ -865,6 +876,7 @@ async function pollLaunchTree(
     return null;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
+    if (signal !== undefined && onAbort !== undefined) signal.removeEventListener("abort", onAbort);
   }
 }
 

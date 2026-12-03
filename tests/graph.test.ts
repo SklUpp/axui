@@ -285,7 +285,7 @@ describe("graph storage", () => {
     for (let i = 0; i < 12; i += 1) {
       graph.screens.push(screen(`big${i}`, i, [`${i}-${"x".repeat(250_000)}`]));
     }
-    const path = saveGraph(graph, { dir });
+    const path = saveGraph(graph, { dir, persistLabels: true });
     expect(statSync(path).size).toBeLessThanOrEqual(MAX_BYTES);
     const loaded = loadGraphByKeys("test-device", graph.pkg, { dir });
     expect(loaded.screens.length).toBeLessThan(12);
@@ -762,6 +762,64 @@ describe("storage hardening", () => {
     expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(0);
   });
 
+  test("structure-only save strips legacy UI text from every screen and edge", () => {
+    const dir = tempDir();
+    const graph = emptyGraph();
+    const stored = screen("s1", 1, ["Open"]);
+    stored.nodes = [
+      {
+        gid: "open",
+        role: "button",
+        cls: "android.widget.Button",
+        id: "open",
+        clickable: true,
+        longClickable: false,
+        scrollable: false,
+        editable: false,
+        depth: 0,
+        label: "Open",
+        desc: "legacy description",
+      },
+    ];
+    graph.screens.push(stored, screen("s2", 2, ["Settings"]));
+    graph.edges.push({
+      from: "s1",
+      to: "s2",
+      action: { kind: "click", gid: "open" },
+      seen: 1,
+      ok: 1,
+      lastSeen: 1,
+      guards: ["OK"],
+    });
+    const path = saveGraph(graph, { dir });
+    const raw = readFileSync(path, "utf8");
+    for (const text of ["Open", "Settings", "legacy description", "OK"]) expect(raw).not.toContain(text);
+    const loaded = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(loaded.screens.every((entry) => entry.labels.length === 0)).toBe(true);
+    expect(loaded.screens[0]?.nodes[0]?.label).toBeUndefined();
+    expect(loaded.screens[0]?.nodes[0]?.desc).toBeUndefined();
+    expect(loaded.edges[0]?.guards).toBeUndefined();
+
+    const labeled = emptyGraph();
+    const withText = screen("s1", 1, ["Open"]);
+    withText.nodes = [{ ...stored.nodes[0]!, label: "Open", desc: "kept" }];
+    labeled.screens.push(withText);
+    labeled.edges.push({
+      from: "s1",
+      to: "s1",
+      action: { kind: "click", gid: "open" },
+      seen: 1,
+      ok: 1,
+      lastSeen: 1,
+      guards: ["OK"],
+    });
+    saveGraph(labeled, { dir, persistLabels: true });
+    const kept = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(kept.screens[0]?.labels).toEqual(["Open"]);
+    expect(kept.screens[0]?.nodes[0]?.desc).toBe("kept");
+    expect(kept.edges[0]?.guards).toEqual(["OK"]);
+  });
+
   test("invalidates an unversioned cache when a version appears", () => {
     const dir = tempDir();
     const graph = emptyGraph();
@@ -788,6 +846,27 @@ describe("storage hardening", () => {
     expect(path?.map((step) => step.to)).toEqual(["B", "T"]);
   });
 });
+
+  test("allows a 0755 ancestor with a 0700 leaf", () => {
+    const base = tempDir();
+    const parent = join(base, "parent");
+    const leaf = join(parent, "leaf");
+    mkdirSync(parent, { mode: 0o755 });
+    chmodSync(parent, 0o755);
+    mkdirSync(leaf, { mode: 0o700 });
+    const path = saveGraph(emptyGraph(), { dir: leaf });
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+  });
+
+  test("rejects a group-writable custom-path ancestor", () => {
+    const base = tempDir();
+    const group = join(base, "group");
+    const leaf = join(group, "leaf");
+    mkdirSync(group, { mode: 0o700 });
+    chmodSync(group, 0o775);
+    mkdirSync(leaf, { mode: 0o700 });
+    expect(() => saveGraph(emptyGraph(), { dir: leaf })).toThrow(/group|unsafe/);
+  });
 
   test("rejects group/world-accessible graph directories", () => {
     for (const mode of [0o770, 0o777]) {
@@ -987,6 +1066,63 @@ describe("crawler safety", () => {
     expect(result.saved).toBe(true);
     expect(client.stats.backs).toBe(2);
     expect(client.current()).toBe("home");
+  });
+
+  test("times out a stalled click body within the crawl budget", async () => {
+    const dir = tempDir();
+    const home = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
+      "home",
+    );
+    const client = {
+      async call(op: string) {
+        if (op === "tree") return { ok: true, value: home, ms: 0 };
+        if (op === "currentApp") return { ok: true, value: { pkg: home.pkg, activity: home.activity }, ms: 0 };
+        if (op === "apps") return { ok: true, value: { apps: [{ pkg: home.pkg, versionCode: 1, versionName: "1.0" }] }, ms: 0 };
+        if (op === "idle") return { ok: true, value: { stable: true, hash: home.hash, waitedMs: 0 }, ms: 0 };
+        if (op === "click") return new Promise(() => {});
+        return { ok: false, code: "unknown_op", error: op, ms: 0 };
+      },
+    } as unknown as BridgeClient;
+    const started = Date.now();
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxActions: 3,
+      timeoutMs: 250,
+    });
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(result.failures.some((failure) => failure.reason.includes("click timed out"))).toBe(true);
+  });
+
+  test("backs out when a tap changes only the fingerprint", async () => {
+    const dir = tempDir();
+    const home = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
+      "home",
+    );
+    const variant = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open again", clickable: true })],
+      "variant",
+    );
+    const client = machineClient({
+      pkg: "com.example.app",
+      states: { home, variant },
+      initial: "home",
+      click: (state, key) => (state === "home" && key === "0.0" ? "variant" : undefined),
+      back: (state) => (state === "variant" ? "home" : undefined),
+    });
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxActions: 5,
+      timeoutMs: 5000,
+      persistLabels: true,
+    });
+    expect(client.stats.clicks).toEqual(["0.0"]);
+    expect(client.stats.backs).toBe(1);
+    expect(client.current()).toBe("home");
+    expect(result.saved).toBe(true);
   });
 
   test("reports saved:false when the graph directory cannot be written", async () => {
