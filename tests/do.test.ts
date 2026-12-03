@@ -82,6 +82,12 @@ interface StubDevice {
   keys: string[];
   /** Count of `tree` dumps requested by the engine. */
   treeDumps?: number;
+  /** Count of `idle` settle requests. */
+  idleCalls?: number;
+  /** Interleaved action names, e.g. `scroll:forward`, `swipe`, `idle`. */
+  events?: string[];
+  /** Next N clicks acknowledge without tapping anything. */
+  clickFailures?: number;
   /** Called after each tree dump, e.g. to advance a stubbed screen. */
   onTree?: () => void;
   onClick?: (key: string) => void;
@@ -159,12 +165,17 @@ function stubClient(device: StubDevice): BridgeClient {
         case "click": {
           device.clicks.push(key);
           if (node === null) return { ok: false, code: "stale_key", error: `no node ${key}` };
+          if ((device.clickFailures ?? 0) > 0) {
+            device.clickFailures!--;
+            return { ok: true, value: { clicked: { key, text: node.text, bounds: node.bounds } } };
+          }
           device.onClick?.(key);
           return { ok: true, value: { clicked: { key, text: node.text, bounds: node.bounds } } };
         }
         case "act": {
           const direction = typeof args.direction === "string" ? args.direction : "forward";
           device.scrolls.push({ key, direction });
+          device.events?.push(`scroll:${direction}`);
           const changed = device.onScroll?.(key, direction) === true;
           return {
             ok: true,
@@ -185,8 +196,13 @@ function stubClient(device: StubDevice): BridgeClient {
         }
         case "swipe":
           device.swipes++;
+          device.events?.push("swipe");
           device.onSwipe?.();
           return { ok: true, value: {} };
+        case "idle":
+          device.idleCalls = (device.idleCalls ?? 0) + 1;
+          device.events?.push("idle");
+          return { ok: true, value: { stable: true, hash: device.tree.hash, waitedMs: 0 }, ms: 1 };
         case "key":
           device.keys.push(String(args.name ?? ""));
           return { ok: true, value: { name: args.name } };
@@ -1246,5 +1262,167 @@ describe("runDo task mode and viewport behavior", () => {
     expect(fake.state.toast).toBeNull();
     expect(result.warnings.filter((warning) => warning.startsWith("guard: "))).toHaveLength(1);
   });
+
+  test("guard passes dump the tree once, then again only after a guard fires", async () => {
+    const tray = (): { device: StubDevice; logout: UiNode } => {
+      const logout = uiNode({
+        cls: "android.widget.Button",
+        text: "Logout",
+        clickable: true,
+        bounds: [100, 200, 500, 300],
+      });
+      return {
+        logout,
+        device: {
+          tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [logout])),
+          clicks: [],
+          scrolls: [],
+          swipes: 0,
+          keys: [],
+        },
+      };
+    };
+    const quiet = tray();
+    const quietRun = await runDo(stubClient(quiet.device), {
+      goal: "wait 10",
+      guards: [
+        { sel: [{ text: "Nope" }], action: "click" },
+        { sel: [{ text: "Missing" }], action: "click" },
+      ],
+    });
+    expect(quietRun.ok).toBe(true);
+    // One guard pass dump plus the recovery pre-attempt dump.
+    expect(quiet.device.treeDumps).toBe(2);
+
+    const fired = tray();
+    const firedRun = await runDo(stubClient(fired.device), {
+      goal: "wait 10",
+      guards: [
+        { sel: [{ text: "Logout" }], action: "click" },
+        { sel: [{ text: "Missing" }], action: "click" },
+      ],
+    });
+    expect(firedRun.ok).toBe(true);
+    // Matching guard fired: the next guard must look at a fresh tree.
+    expect(fired.device.treeDumps).toBe(3);
+    expect(fired.device.clicks).toEqual([fired.logout.key]);
+  });
+
+  test("scroll fallback prefers a vertical container over a horizontal strip", async () => {
+    const horizontal = uiNode({
+      cls: "android.widget.HorizontalScrollView",
+      scrollable: true,
+      bounds: [0, 100, 1080, 400],
+    });
+    const vertical = uiNode({
+      cls: "android.widget.ListView",
+      scrollable: true,
+      bounds: [0, 500, 400, 1000],
+    });
+    const device: StubDevice = {
+      tree: stubTree(
+        uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [horizontal, vertical]),
+      ),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onScroll = (key) => {
+      if (key !== vertical.key) return false;
+      vertical.children.push(
+        uiNode({ cls: "android.widget.Button", text: "Target", clickable: true, bounds: [0, 600, 400, 700] }),
+      );
+      indexKeys(device.tree.root);
+      device.tree.hash = "h2";
+      return true;
+    };
+    device.onClick = () => {
+      device.tree.hash = "h3";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Target", maxScroll: 1, timeoutMs: 3000 });
+    expect(result.ok).toBe(true);
+    expect(device.scrolls[0]?.key).toBe(vertical.key);
+    expect(device.swipes).toBe(0);
+  }, 10000);
+
+  test("settles once with idle before flipping an empty scroll", async () => {
+    const list = uiNode({
+      cls: "android.widget.ListView",
+      scrollable: true,
+      bounds: [0, 300, 500, 1500],
+    });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [list])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+      events: [],
+    };
+    device.onScroll = () => false;
+    const result = await runDo(stubClient(device), {
+      goal: "click Missing",
+      maxScroll: 3,
+      maxRecover: 0,
+      timeoutMs: 8000,
+    });
+    expect(result.ok).toBe(false);
+    const events = device.events ?? [];
+    const idleAt = events.indexOf("idle");
+    const backAt = events.indexOf("scroll:backward");
+    expect(device.idleCalls).toBeGreaterThanOrEqual(1);
+    expect(idleAt).toBeGreaterThanOrEqual(0);
+    expect(backAt).toBeGreaterThan(idleAt);
+  }, 10000);
+
+  const headerRowDevice = (): { device: StubDevice; row: UiNode; header: UiNode } => {
+    const row = uiNode(
+      { cls: "android.widget.LinearLayout", id: "wifi-row", clickable: true, bounds: [0, 300, 1080, 700] },
+      [uiNode({ cls: "android.widget.TextView", text: "Wi-Fi", bounds: [40, 340, 500, 500] })],
+    );
+    const header = uiNode(
+      { cls: "android.widget.LinearLayout", id: "wifi-header", clickable: true, bounds: [0, 100, 1080, 220] },
+      [uiNode({ cls: "android.widget.TextView", text: "Wi-Fi", bounds: [40, 120, 400, 200] })],
+    );
+    return {
+      row,
+      header,
+      device: {
+        tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [header, row])),
+        clicks: [],
+        scrolls: [],
+        swipes: 0,
+        keys: [],
+      },
+    };
+  };
+
+  test("a no-op primary click never falls through to another match", async () => {
+    const { device, row } = headerRowDevice();
+    device.clickFailures = 1;
+    const result = await runDo(stubClient(device), { goal: "click Wi-Fi", maxScroll: 0, maxRecover: 0 });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("exhausted");
+    expect(device.clicks.length).toBeGreaterThan(0);
+    expect(device.clicks.every((key) => key === row.key)).toBe(true);
+  }, 10000);
+
+  test("--first may fall through to another matched node", async () => {
+    const { device, header, row } = headerRowDevice();
+    device.clickFailures = 1;
+    device.onClick = (key) => {
+      if (key === header.key) device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Wi-Fi",
+      first: true,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(device.clicks[0]).toBe(row.key);
+    expect(device.clicks).toContain(header.key);
+  }, 10000);
 
 });

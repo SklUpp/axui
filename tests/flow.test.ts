@@ -934,6 +934,124 @@ describe("flow allowPermissions", () => {
       'permission: granted com.android.permissioncontroller "Allow"',
     );
   });
+
+  test("launch dismisses an allowlisted system dialog", async () => {
+    const appTree = (): TreeInfo => ({
+      ...permissionDialogTree(),
+      pkg: "com.termux",
+      hash: "flow-app-ready",
+      root: {
+        ...dialogNode("0", "", false),
+        children: [dialogNode("0.0", "Ready", true)],
+      },
+    });
+    const systemTree = (): TreeInfo => ({
+      ...permissionDialogTree(),
+      pkg: "com.android.systemui",
+      hash: "flow-system-dialog",
+      root: {
+        ...dialogNode("0", "", false),
+        children: [dialogNode("0.0", "Not now", true)],
+      },
+    });
+    class LaunchDismissClient extends BridgeClient {
+      dismissed = false;
+
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "launch") return { ok: true, value: { pkg: "com.termux", ms: 1 }, ms: 1 };
+        if (op === "tree") return { ok: true, value: this.dismissed ? appTree() : systemTree(), ms: 1 };
+        if (op === "click") {
+          this.dismissed = true;
+          const key = String((args as Record<string, unknown> | undefined)?.key ?? "");
+          return {
+            ok: true,
+            value: { clicked: { key, text: "Not now", bounds: [0, 0, 10, 10], byCoord: false } },
+            ms: 1,
+          };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+
+    const client = new LaunchDismissClient();
+    const file = writeFlow({
+      steps: [
+        { launch: { app: "com.termux" } },
+        { waitFor: { sel: [{ text: "Ready" }], timeoutMs: 1000 } },
+      ],
+    });
+    const { result } = await withStdout(() => runFlow(client, file, { json: true }));
+    expect(result).toBe(0);
+    expect(client.dismissed).toBe(true);
+
+    const kept = new LaunchDismissClient();
+    const noDismiss = writeFlow({
+      steps: [
+        { launch: { app: "com.termux", timeoutMs: 150 }, recover: false },
+        { waitFor: { sel: [{ text: "Ready" }], timeoutMs: 1000 } },
+      ],
+    });
+    const blocked = await withStdout(() => runFlow(kept, noDismiss, { json: true, allowDismiss: false }));
+    expect(blocked.result).toBe(1);
+    expect(kept.dismissed).toBe(false);
+  });
+});
+
+test("guard failures surface as step warnings", async () => {
+  const { client: fakeClient, bridge } = makeClient();
+  bridge.state.screen = "welcome";
+  class GuardClickFailClient extends BridgeClient {
+    failures = 1;
+
+    override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+      if (op === "click" && this.failures > 0) {
+        this.failures--;
+        return { ok: false, code: "device_error", error: "guard click failed", ms: 1 };
+      }
+      return fakeClient.call(op, args);
+    }
+  }
+  const client = new GuardClickFailClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+  const file = writeFlow({
+    guards: [{ sel: [{ text: "Logout" }], action: "click" }],
+    steps: [{ log: "after" }],
+  });
+  const { result, output } = await withStdout(() => runFlow(client, file, { json: true }));
+  expect(result).toBe(0);
+  const records = output.trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  const warnings = String((records[0]?.warnings as unknown[] | undefined)?.join(" "));
+  expect(warnings).toContain("guard: click");
+  expect(warnings).toContain("failed");
+});
+
+test("retry does not retry an AssertionError", async () => {
+  const { client: fakeClient, bridge } = makeClient();
+  class CurrentAppCounter extends BridgeClient {
+    calls = 0;
+
+    override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+      if (op === "currentApp") this.calls++;
+      return fakeClient.call(op, args);
+    }
+  }
+  const client = new CurrentAppCounter({ url: bridge.url, token: bridge.token });
+  const file = writeFlow({
+    steps: [
+      {
+        retry: {
+          attempts: 3,
+          steps: [{ assert: { pkg: SETTINGS } }],
+        },
+      },
+    ],
+  });
+  const { result } = await withStdout(() => runFlow(client, file, { json: true }));
+  expect(result).toBe(5);
+  expect(client.calls).toBe(1);
 });
 
 test("whole-run timeout aborts with exit 4 and cleans up", async () => {
