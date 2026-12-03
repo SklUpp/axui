@@ -34,6 +34,7 @@ test("textContains ignores repeated whitespace", () => {
   const root = node({ cls: "android.widget.FrameLayout", key: "0" }, [
     node({ cls: "android.widget.TextView", key: "0.0", text: "Videos  (2)", clickable: true }),
   ]);
+  expect(AxSelect.find(root, [{ text: "Videos (2)" }])).toHaveLength(1);
   expect(AxSelect.find(root, [{ textContains: "Videos (2)" }])).toHaveLength(1);
   expect(AxSelect.find(root, [{ descContains: "Videos (2)" }])).toHaveLength(0);
 });

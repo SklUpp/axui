@@ -187,8 +187,8 @@ Fields: `text, textContains, textStartsWith, textMatches` (regex on `text`);
 booleans `clickable, longClickable, scrollable, editable, checkable, checked, selected, enabled, visible`;
 `depth`, `idx`; `boundsInside:[l,t,r,b]`, `boundsContains:[l,t,r,b]`; `areaMin`, `areaMax`; `point:[x,y]`;
 `hasChild: Condition`; `not: Condition`.
-`textContains`/`descContains` collapse runs of whitespace on both sides, so UI text with
-double spaces still matches the compact label.
+`text`, `textContains`, `textStartsWith`, `desc`, and `descContains` collapse runs of
+whitespace (and trim) on both sides, so UI text with double spaces still matches the compact label.
 
 Structural fields:
 

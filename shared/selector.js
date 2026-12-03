@@ -286,7 +286,7 @@
   }
 
   function squash(v) {
-    return str(v).replace(/\s+/g, " ");
+    return str(v).replace(/\s+/g, " ").trim();
   }
 
   function matchesCond(n, c, depth, ctx) {
@@ -296,11 +296,11 @@
     if (c.not && matchesCond(n, c.not, depth, ctx)) {
       return false;
     }
-    if (c.text !== undefined && str(n.text) !== str(c.text)) return false;
+    if (c.text !== undefined && squash(n.text) !== squash(c.text)) return false;
     if (c.textContains !== undefined && squash(n.text).indexOf(squash(c.textContains)) < 0) return false;
-    if (c.textStartsWith !== undefined && str(n.text).indexOf(str(c.textStartsWith)) !== 0) return false;
+    if (c.textStartsWith !== undefined && squash(n.text).indexOf(squash(c.textStartsWith)) !== 0) return false;
     if (c.textMatches !== undefined && !regex(c.textMatches).test(str(n.text))) return false;
-    if (c.desc !== undefined && str(n.desc) !== str(c.desc)) return false;
+    if (c.desc !== undefined && squash(n.desc) !== squash(c.desc)) return false;
     if (c.descContains !== undefined && squash(n.desc).indexOf(squash(c.descContains)) < 0) return false;
     if (c.descMatches !== undefined && !regex(c.descMatches).test(str(n.desc))) return false;
     if (c.id !== undefined && str(n.id) !== str(c.id)) return false;
