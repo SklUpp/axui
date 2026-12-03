@@ -1420,7 +1420,7 @@ describe("runFlow structural graph recording", () => {
     try {
       const real = join(dir, "real");
       const link = join(dir, "link");
-      mkdirSync(real);
+      mkdirSync(real, { mode: 0o700 });
       symlinkSync(real, link);
       const result = await withStderr(() =>
         withStdout(() => runFlow(client, writeFlow(loginFlow()), { graphDir: link })),

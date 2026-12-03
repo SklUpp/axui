@@ -743,8 +743,8 @@ describe("storage hardening", () => {
     const base = tempDir();
     const real = join(base, "real");
     const other = join(base, "other");
-    mkdirSync(real);
-    mkdirSync(other);
+    mkdirSync(real, { mode: 0o700 });
+    mkdirSync(other, { mode: 0o700 });
     saveGraph(emptyGraph(), { dir: real });
     const realPath = graphFilePath("test-device", "com.example.app", real);
     const linkPath = graphFilePath("test-device", "com.example.app", other);
