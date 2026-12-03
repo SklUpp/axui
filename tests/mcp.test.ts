@@ -412,6 +412,16 @@ describe("ax mcp server", () => {
     expect(settled.stable).toBe(true);
 
     // --- act ---------------------------------------------------------------
+    const scrolled = obj(
+      (await callToolResult(21, "ax_act", {
+        action: "scroll",
+        target: { key: "0.4" },
+        direction: "down",
+      })).structuredContent,
+    );
+    expect(scrolled.ok).toBe(true);
+    expect(scrolled.action).toBe("scroll");
+
     const clicked = obj((await callToolResult(9, "ax_act", { action: "click", key: "0.3" })).structuredContent);
     expect(clicked.ok).toBe(true);
     expect(clicked.verified).toBe(true);
@@ -605,6 +615,20 @@ describe("ax mcp server", () => {
       (await callToolResult(31, "ax_app", { op: "launch", app: "com.android.settings" })).structuredContent,
     );
     expect(launched.pkg).toBe("com.android.settings");
+    const checked = obj(
+      (await callToolResult(43, "ax_act", {
+        action: "check",
+        target: { id: "wifi-switch" },
+      })).structuredContent,
+    );
+    expect(checked.action).toBe("check");
+    const unchecked = obj(
+      (await callToolResult(44, "ax_act", {
+        action: "uncheck",
+        target: { id: "wifi-switch" },
+      })).structuredContent,
+    );
+    expect(unchecked.action).toBe("uncheck");
     const appBad = await toolError(32, "ax_app", { op: "launch" });
     expect(appBad.code).toBe("bad_request");
 
@@ -648,6 +672,14 @@ describe("ax mcp server", () => {
     const badFlowBody = obj(badFlow.structuredContent);
     expect(badFlowBody.exitCode).toBe(2);
     expect(String(badFlowBody.error)).toContain("invalid JSON");
+
+    const inlineFlow = obj(
+      (await callToolResult(42, "ax_flow", {
+        steps: [{ sleep: 10 }],
+      })).structuredContent,
+    );
+    expect(inlineFlow.ok).toBe(true);
+    expect(inlineFlow.exitCode).toBe(0);
 
     // --- protocol errors ---------------------------------------------------
     const unknown = await request(41, "tools/call", { name: "nope", arguments: {} });

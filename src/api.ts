@@ -481,12 +481,9 @@ export function createApi(client: BridgeClient, options: ApiOptions = {}): Api {
 
     async launch(app, timeoutMs) {
       const pkg = await resolvePackage(client, app);
-      const args = timeoutMs === undefined ? { pkg } : { pkg, timeoutMs };
-      const callTimeout = timeoutMs === undefined ? undefined : Math.max(15000, timeoutMs + 2000);
+      const waitMs = timeoutMs ?? 20000;
       resultValue(
-        callTimeout === undefined
-          ? await client.call("launch", args)
-          : await client.call("launch", args, callTimeout),
+        await client.call("launch", { pkg, timeoutMs: waitMs }, Math.max(15000, waitMs + 2000)),
         "launch",
       );
     },

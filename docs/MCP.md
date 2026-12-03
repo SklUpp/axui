@@ -46,7 +46,7 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
-| `ax_flow`    | Run an existing JSON flow file                                  | destructive, not idempotent      | `file`, `vars`, `confirm`, `allowPermissions`, `timeoutMs` |
+| `ax_flow`    | Run a flow from a file or inline steps                          | destructive, not idempotent      | `file` or `steps`, `vars`, `confirm`, `allowPermissions`, `timeoutMs` |
 
 Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) and an `outputSchema`. Every `outputSchema` root is
@@ -116,8 +116,8 @@ reason to the user and retry with `confirm: true` only after approval. The error
 carries `retry: {…original arguments, confirm: true}`.
 
 - `text` — payload for `type` (with optional `clear`).
-- `direction` — `up`/`down`/`left`/`right` for `swipe`; `forward`/`backward`/`left`/
-  `right` for `scroll`.
+- `direction` — `up`/`down`/`left`/`right` for `swipe`; `scroll` accepts the same
+  semantic names (`down` maps to `forward`, `up` to `backward`) plus `forward`/`backward`.
 - `verify` — `{goneKey?, goneGid?, appearText?, pkg?, timeoutMs?}`. `goneGid` asserts no
   node with that structural id remains and is checked client-side. A failed assertion is
   authoritative: the tool returns `isError: true` with `{ok:false, verified:false,
@@ -206,7 +206,8 @@ Obtain explicit user approval before setting it.
   service. Returns `{op:"disable", off:true, disabled:true, ok:true}`. It requires
   `confirm: true`.
 
-`ax_flow` reads a local flow file; when the file body or `vars` contains a destructive
+`ax_flow` accepts `file` or `steps` (mutually exclusive); inline steps avoid creating a
+temporary flow file. When the body or `vars` contains a destructive
 word it returns `confirmation_required` until retried with `confirm: true`. This is a
 text scan, not execution tracing. `allowPermissions: true` follows the same opt-in
 contract as `ax_auto`: it grants real OS permissions for the whole flow run and is off

@@ -133,14 +133,14 @@ describe("ax script", () => {
     expect(output).toContain("token");
   });
 
-  test("passes launch timeouts through to the command call", async () => {
+  test("defaults launch to 20s and passes explicit timeouts through", async () => {
     const bridge = startFakeBridge();
     bridges.push(bridge);
     const client = new RecordingClient({ url: bridge.url, token: bridge.token });
-    const file = writeScript('await launch("com.example.app"); await launch("com.example.app", 20000);');
+    const file = writeScript('await launch("com.example.app"); await launch("com.example.app", 5000);');
     expect(await runScript(client, file, [])).toBe(0);
     const launches = client.calls.filter((call) => call.op === "launch");
-    expect(launches.map((call) => call.timeoutMs)).toEqual([undefined, 22000]);
+    expect(launches.map((call) => call.timeoutMs)).toEqual([22000, 15000]);
   });
 
   test("returns 1 and reports thrown errors on stderr", async () => {

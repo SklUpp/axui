@@ -187,6 +187,8 @@ Fields: `text, textContains, textStartsWith, textMatches` (regex on `text`);
 booleans `clickable, longClickable, scrollable, editable, checkable, checked, selected, enabled, visible`;
 `depth`, `idx`; `boundsInside:[l,t,r,b]`, `boundsContains:[l,t,r,b]`; `areaMin`, `areaMax`; `point:[x,y]`;
 `hasChild: Condition`; `not: Condition`.
+`textContains`/`descContains` collapse runs of whitespace on both sides, so UI text with
+double spaces still matches the compact label.
 
 Structural fields:
 
@@ -479,7 +481,7 @@ ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
 ax script <file.js> [args...] [--json]
 ax screenshot [-o file.png] [--scale 1] [--crop x,y,w,h] [--json]
-ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000]  start app/URI and wait until its window is active
+ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 20000]  start app/URI and wait until its window is active
 ax apps [--json]                         launchable packages
 ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
 ax disable [--json]                      shut the bridge down (stop switch)

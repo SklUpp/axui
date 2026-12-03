@@ -285,6 +285,10 @@
     return false;
   }
 
+  function squash(v) {
+    return str(v).replace(/\s+/g, " ");
+  }
+
   function matchesCond(n, c, depth, ctx) {
     if (!c) {
       return true;
@@ -293,11 +297,11 @@
       return false;
     }
     if (c.text !== undefined && str(n.text) !== str(c.text)) return false;
-    if (c.textContains !== undefined && str(n.text).indexOf(str(c.textContains)) < 0) return false;
+    if (c.textContains !== undefined && squash(n.text).indexOf(squash(c.textContains)) < 0) return false;
     if (c.textStartsWith !== undefined && str(n.text).indexOf(str(c.textStartsWith)) !== 0) return false;
     if (c.textMatches !== undefined && !regex(c.textMatches).test(str(n.text))) return false;
     if (c.desc !== undefined && str(n.desc) !== str(c.desc)) return false;
-    if (c.descContains !== undefined && str(n.desc).indexOf(str(c.descContains)) < 0) return false;
+    if (c.descContains !== undefined && squash(n.desc).indexOf(squash(c.descContains)) < 0) return false;
     if (c.descMatches !== undefined && !regex(c.descMatches).test(str(n.desc))) return false;
     if (c.id !== undefined && str(n.id) !== str(c.id)) return false;
     if (c.idContains !== undefined && str(n.id).indexOf(str(c.idContains)) < 0) return false;

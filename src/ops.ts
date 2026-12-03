@@ -798,7 +798,7 @@ export async function launchApp(
   target?: string,
   opts: LaunchOptions = {},
 ): Promise<LaunchResult> {
-  const timeoutMs = Math.min(opts.timeoutMs ?? 10000, 58000);
+  const timeoutMs = Math.min(opts.timeoutMs ?? 20000, 58000);
   let uri: string | undefined;
   let pkg: string | undefined;
   if (opts.uri !== undefined) {

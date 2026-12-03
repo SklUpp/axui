@@ -332,11 +332,11 @@ export const SCHEMA: SchemaDoc = {
     {
       name: "open",
       summary: "Start an app by package or label and wait for its window.",
-      usage: "ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000] [--json]",
+      usage: "ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 20000] [--json]",
       mutates: true,
       flags: [
         { name: "uri", type: "string", note: "http(s) URL to open; other schemes are rejected client-side" },
-        { name: "timeout", type: "number", default: 10000 },
+        { name: "timeout", type: "number", default: 20000 },
         JSON_FLAG,
       ],
       output: "both",

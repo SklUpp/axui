@@ -1,7 +1,7 @@
 // MCP stdio server: JSON-RPC 2.0, one JSON object per line on stdin/stdout.
 // stdout carries protocol responses only; diagnostics go to stderr.
 // Protocol revision: MCP 2025-06-18 (tools + structuredContent + cancellation).
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -591,20 +591,20 @@ const TOOLS: ToolDef[] = [
     name: "ax_flow",
     title: "Run flow",
     description:
-      "Run an existing JSON flow file with optional variables. Destructive-looking files need " +
-      "confirm:true. There are no authoring tools. allowPermissions:true taps the allow control " +
-      "on recognized system permission dialogs for the whole run; that grants real OS permissions " +
-      "and stays off by default. With it off, a permission dialog stops the run.",
+      "Run a JSON flow from a file or inline steps in one call. Destructive-looking flows need " +
+      "confirm:true. allowPermissions:true taps the allow control on recognized system permission " +
+      "dialogs for the whole run; that grants real OS permissions and stays off by default.",
     inputSchema: objectSchema(
       {
         file: STRING,
+        steps: { type: "array", items: { type: "object" } },
         vars: { type: "object", additionalProperties: STRING },
         confirm: BOOLEAN,
         lock: BOOLEAN,
         allowPermissions: BOOLEAN,
         timeoutMs: INTEGER,
       },
-      ["file"],
+      [],
     ),
     outputSchema: FLOW_SCHEMA,
     annotations: annotations(false, true, false, true),
@@ -1221,8 +1221,12 @@ function requireSwipeDirection(raw: string | undefined): SwipeDirection {
 }
 
 function requireScrollDirection(raw: string | undefined): ScrollDirection {
-  const found = DIRECTIONS.find((candidate) => candidate === raw);
-  if (!found) throw new OpError("bad_request", `direction must be one of ${DIRECTIONS.join(", ")}`);
+  // Accept the semantic directions agents use; the bridge only knows axis terms.
+  const mapped = raw === "up" ? "backward" : raw === "down" ? "forward" : raw;
+  const found = DIRECTIONS.find((candidate) => candidate === mapped);
+  if (!found) {
+    throw new OpError("bad_request", `direction must be one of up, down, left, right, ${DIRECTIONS.join(", ")}`);
+  }
   return found;
 }
 
@@ -1437,7 +1441,7 @@ async function performAct(
       : await act(client, actArgs);
   detail.key = result.acted.key;
   detail.sid = result.acted.sid;
-  detail.action = result.acted.action;
+  detail.action = action === "uncheck" ? "uncheck" : result.acted.action;
   detail.text = result.acted.text;
   detail.bounds = result.acted.bounds;
   detail.ms = result.ms;
@@ -1999,9 +2003,33 @@ async function callTool(
       }
     }
     case "ax_flow": {
-      const file = strArg(args, "file");
-      if (file === undefined || file.trim() === "") {
-        throw new OpError("bad_request", "file is required");
+      const rawSteps = args.steps;
+      let file = strArg(args, "file");
+      let inlineSteps: unknown[] | undefined;
+      let inlineFlowDir: string | undefined;
+      const cleanupInlineFlow = (): void => {
+        if (inlineFlowDir === undefined) return;
+        try {
+          rmSync(inlineFlowDir, { recursive: true, force: true });
+        } catch {
+          // Best-effort cleanup; the run had already started.
+        }
+        inlineFlowDir = undefined;
+      };
+      if (rawSteps !== undefined && file !== undefined) {
+        throw new OpError("bad_request", "use either file or steps, not both");
+      }
+      if (rawSteps !== undefined) {
+        if (!Array.isArray(rawSteps) || rawSteps.length === 0) {
+          throw new OpError("bad_request", "steps must be a non-empty array");
+        }
+        if (rawSteps.some((step) => step === null || typeof step !== "object" || Array.isArray(step))) {
+          throw new OpError("bad_request", "each step must be an object");
+        }
+        inlineSteps = rawSteps;
+      }
+      if (file === undefined && inlineSteps === undefined) {
+        throw new OpError("bad_request", "file or steps is required");
       }
       const rawVars = args.vars;
       const vars: Record<string, string> = {};
@@ -2014,9 +2042,21 @@ async function callTool(
           vars[key] = value;
         }
       }
+      const lock = boolArg(args, "lock") === true;
+      const allowPermissions = boolArg(args, "allowPermissions") === true;
+      const timeoutMs = boundedArg(args, "timeoutMs", MAX_TIMEOUT_MS);
+      if (timeoutMs === 0) throw new OpError("bad_request", "timeoutMs must be at least 1");
+      if (inlineSteps !== undefined) {
+        inlineFlowDir = mkdtempSync(join(tmpdir(), "axui-flow-"));
+        file = join(inlineFlowDir, "flow.json");
+        writeFileSync(file, JSON.stringify({ name: "inline", steps: inlineSteps }));
+      }
+      if (file === undefined) throw new OpError("bad_request", "file or steps is required");
+      const flowFile = file;
       if (boolArg(args, "confirm") !== true) {
-        const hit = flowDestructiveValue(file, vars);
+        const hit = flowDestructiveValue(flowFile, vars);
         if (hit !== undefined) {
+          cleanupInlineFlow();
           throw confirmRequired(
             `flow contains a destructive step (${JSON.stringify(sanitizeDeviceText(hit))}); ` +
               "confirm with the user, then retry with confirm:true",
@@ -2024,10 +2064,6 @@ async function callTool(
           );
         }
       }
-      const lock = boolArg(args, "lock") === true;
-      const allowPermissions = boolArg(args, "allowPermissions") === true;
-      const timeoutMs = boundedArg(args, "timeoutMs", MAX_TIMEOUT_MS);
-      if (timeoutMs === 0) throw new OpError("bad_request", "timeoutMs must be at least 1");
       // runFlow reports step failures on stderr; capture them so MCP clients see why.
       const diagnostics: string[] = [];
       const stderrWrite = process.stderr.write;
@@ -2036,7 +2072,7 @@ async function callTool(
         if (diagnostics.length > 200) diagnostics.shift();
         return (stderrWrite as (...args: unknown[]) => boolean).call(process.stderr, chunk, ...rest);
       }) as typeof process.stderr.write;
-      const runFlowLocked = () => runFlow(client, file, {
+      const runFlowLocked = () => runFlow(client, flowFile, {
         json: false,
         vars,
         allowPermissions,
@@ -2051,6 +2087,7 @@ async function callTool(
         exitCode = lock ? await withLocked(client, runFlowLocked) : await runFlowLocked();
       } finally {
         process.stderr.write = stderrWrite;
+        cleanupInlineFlow();
       }
       const clean = diagnostics.map((line) => sanitizeDeviceText(line));
       let observed: { pkg: string; hash: string; activity: string } | undefined;
