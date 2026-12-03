@@ -2184,7 +2184,8 @@ async function callTool(
         }
         if (finalPkg !== undefined && PACKAGE_RE.test(finalPkg)) rememberPkg(session, finalPkg);
         if (explicitAliases !== undefined) {
-          const openRan = result.steps.some((step) => step.action === "open" && step.ok);
+          const segmentSteps = app !== undefined ? result.steps.slice(1) : result.steps;
+          const openRan = segmentSteps.some((step) => step.action === "open" && step.ok);
           const storePkg =
             openCount === 1
               ? result.ok && openRan

@@ -1934,3 +1934,37 @@ describe("ax_auto until short-circuit before open", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 });
+
+describe("ax_auto initial app launch is not a segment open", () => {
+  test("until satisfied after the app launch does not cache aliases for the unopened goal app", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    fake.state.pkg = PKG;
+    fake.state.screen = "welcome";
+    fake.state.launchScreen = "login";
+    const run = await session.callTool(2, "ax_auto", {
+      app: "com.android.settings",
+      goal: "wait 10; open com.example.app; click выйти",
+      aliases: { выйти: "Logout" },
+      until: { text: "Login" },
+      maxAttempts: 1,
+    });
+    expect(run.isError).toBe(false);
+    const doc = obj(run.structuredContent);
+    expect(doc.done).toBe(true);
+    const steps = list(doc.steps).map(obj);
+    expect(steps.map((step) => step.action)).toEqual(["open"]);
+    expect(steps[0]?.target).toBe(SETTINGS);
+
+    fake.state.screen = "welcome";
+    fake.state.lastAction = null;
+    const reused = await session.callTool(3, "ax_auto", {
+      goal: "click выйти",
+      maxScroll: 0,
+      captureOnFail: false,
+    });
+    expect(reused.isError).toBe(true);
+    expect(fake.state.lastAction).not.toBe("click:Logout");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
