@@ -217,7 +217,7 @@ Action resolution (Termux side, then one `/cmd`):
   match, then `setText {text}` without a key (applies to the focused input).
 - Retry policy lives client-side: `--timeout` re-dumps and re-matches every 120 ms.
 
-`expect` guard: `{text?, id?, cls?, bounds?}`. The bridge verifies the node at `key` still matches before
+`expect` guard: `{text?, id?, cls?, bounds?, pkg?}`. The bridge verifies the node at `key` still matches before
 acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dumps and retries.
 
 ## 4. Ops (`POST /cmd`)
@@ -258,7 +258,7 @@ CLI `--crop` takes one comma-separated argument, `x,y,w,h`; spaces after the com
 (`--crop "1, 2, 3, 4"`), but whitespace-separated tokens are not accepted.
 
 `click` with `key` requires the node to exist and match `expect`; it performs `ACTION_CLICK` on the node,
-falling back to a centre-point gesture when the action reports failure. `click` with `x,y` is a raw tap.
+falling back to a centre-point gesture when the action reports failure unless `expect.pkg` is set (package-bound clicks fail with `stale_key` rather than falling back to coordinates). `click` with `x,y` is a raw tap.
 `long:true` uses long-press (action or 600 ms gesture). Bounds are [left, top, right, bottom] in pixels.
 
 `launch` starts `getLaunchIntentForPackage(pkg)` with `FLAG_ACTIVITY_NEW_TASK`, then waits until `pkg` is

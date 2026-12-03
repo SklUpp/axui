@@ -31,7 +31,7 @@ not on PATH, add `$(bun pm bin -g)` or use the absolute installed path.
 
 `initialize` returns `protocolVersion: "2025-06-18"`,
 `capabilities: {tools: {listChanged: false}}`, `serverInfo: {name: "axui",
-version: "0.1.7"}`, and `instructions`. `notifications/initialized` is silent and
+version: "0.1.8"}`, and `instructions`. `notifications/initialized` is silent and
 `ping` returns `{}`. `tools/list` returns all tools in one page (no cursor).
 
 ## Tools
