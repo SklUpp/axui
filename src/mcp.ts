@@ -45,6 +45,7 @@ import { buildScreen, type BriefNode } from "./screen.ts";
 import {
   graphScreenIdOf,
   loadGraphByKeys,
+  peekClientGraph,
   resolveAppVersion,
   resolveDeviceKey,
   screenFingerprint,
@@ -382,6 +383,15 @@ const DO_STEP_SCHEMA = objectSchema(
   ["action", "ok", "ms", "verified"],
 );
 
+const FLOW_JSON_SCHEMA = objectSchema(
+  {
+    name: STRING,
+    app: STRING,
+    steps: { type: "array", items: { type: "object" } },
+  },
+  ["name", "steps"],
+);
+
 const DO_SCHEMA = objectSchema(
   {
     ok: BOOLEAN,
@@ -392,6 +402,7 @@ const DO_SCHEMA = objectSchema(
     step: { anyOf: [STRING, INTEGER] },
     exitCode: INTEGER,
     candidates: { type: "array", items: CANDIDATE_SCHEMA },
+    flow: FLOW_JSON_SCHEMA,
     flowPath: STRING,
     observed: objectSchema({ pkg: STRING, hash: STRING, activity: STRING }, ["pkg", "hash"]),
     done: BOOLEAN,
@@ -668,6 +679,7 @@ const TOOLS: ToolDef[] = [
         guards: { ...GUARDS_SCHEMA, description: "Trap handlers evaluated before segments; at most 8." },
         inspect: { ...BOOLEAN, description: "Append the post-run screen snapshot." },
         visual: { ...BOOLEAN, description: "Compare target bounds PNG crop when a click causes no accessibility change." },
+        emitFlow: { ...BOOLEAN, description: "Include reproducible flow JSON in the response on success/dryRun." },
         graph: {
           ...BOOLEAN,
           description: "Record verified transitions into the structural graph; default true, AX_GRAPH=0 disables.",
@@ -781,6 +793,7 @@ const TOOLS: ToolDef[] = [
       query: STRING,
       fromScreenId: STRING,
       device: STRING,
+      appVersion: { ...STRING, description: "App version fingerprint; skips the apps lookup when known." },
     }),
     outputSchema: GRAPH_PATH_SCHEMA,
     annotations: annotations(true, false, true, true),
@@ -2236,6 +2249,8 @@ async function callTool(
       const captureOnFail = boolArg(args, "captureOnFail") !== false;
       const graphEnabled = boolArg(args, "graph") ?? process.env.AX_GRAPH !== "0";
       const persistLabels = boolArg(args, "persistLabels") === true;
+      const emitFlow = boolArg(args, "emitFlow") === true;
+      const visual = boolArg(args, "visual");
       const run = (): Promise<DoResult> => {
         const options: DoOptions = {
           ...(goal === undefined ? {} : { goal }),
@@ -2255,7 +2270,7 @@ async function callTool(
           keep: boolArg(args, "keep") === true,
           lock,
           allowPermissions: boolArg(args, "allowPermissions") === true,
-          ...(boolArg(args, "visual") === true ? { visual: true } : {}),
+          ...(visual === undefined ? {} : { visual }),
           graph: graphEnabled,
           persistLabels,
         };
@@ -2327,6 +2342,7 @@ async function callTool(
       const value: Record<string, unknown> = {
         ...sanitizedDoPublic(result),
         ...(result.kept ? { flowPath: result.tempPath } : {}),
+        ...(emitFlow && (result.ok || dryRun) ? { flow: result.flow } : {}),
         ...(await snapshotField(client, args)),
       };
       markUntrusted(value, [
@@ -2336,6 +2352,7 @@ async function callTool(
         ...(value.candidates === undefined ? [] : ["candidates"]),
         ...(value.observed === undefined ? [] : ["observed"]),
         ...(value.snapshot === undefined ? [] : ["snapshot"]),
+        ...(value.flow === undefined ? [] : ["flow"]),
       ]);
       return {
         value,
@@ -2691,7 +2708,7 @@ async function callTool(
       };
     }
     case "ax_graph_path": {
-      for (const name of ["app", "device", "fromScreenId", "toScreenId", "query"] as const) {
+      for (const name of ["app", "device", "fromScreenId", "toScreenId", "query", "appVersion"] as const) {
         if (!Object.prototype.hasOwnProperty.call(args, name)) continue;
         const value = args[name];
         if (typeof value !== "string" || value.trim() === "") {
@@ -2700,6 +2717,7 @@ async function callTool(
       }
       const app = strArg(args, "app");
       const rawDevice = strArg(args, "device");
+      const rawAppVersion = strArg(args, "appVersion");
       const requestedFrom = strArg(args, "fromScreenId");
       const toScreenId = strArg(args, "toScreenId");
       const query = strArg(args, "query");
@@ -2751,8 +2769,15 @@ async function callTool(
       }
       const lookupDevice = rawDevice ?? (await resolveDeviceKey(client));
       const device = sanitizeDeviceText(lookupDevice);
-      const appVersion = await resolveAppVersion(client, pkg, { timeoutMs: 1000 }).catch(() => undefined);
-      const graph = loadGraphByKeys(lookupDevice, pkg, { appVersion });
+      const warmGraph =
+        rawDevice === undefined && rawAppVersion === undefined
+          ? await peekClientGraph(client, pkg)
+          : undefined;
+      const appVersion =
+        warmGraph !== undefined
+          ? undefined
+          : rawAppVersion ?? (await resolveAppVersion(client, pkg, { timeoutMs: 1000 }).catch(() => undefined));
+      const graph = warmGraph ?? loadGraphByKeys(lookupDevice, pkg, appVersion === undefined ? {} : { appVersion });
       let fromScreenId: string;
       if (requestedFrom !== undefined) {
         fromScreenId = requestedFrom;

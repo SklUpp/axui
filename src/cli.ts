@@ -2401,6 +2401,14 @@ async function cmdAuto(rest: string[]): Promise<number> {
   const sid = flagValue(parsed.flags, "sid");
   const nodeKey = flagValue(parsed.flags, "node");
   const dryRun = hasFlag(parsed.flags, "dry-run");
+  const emitFlow = hasFlag(parsed.flags, "emit-flow");
+  const flowOut = flagValue(parsed.flags, "flow-out");
+  if (flowOut === "") throw new UsageError("--flow-out needs a path");
+  const visual = hasFlag(parsed.flags, "no-visual")
+    ? false
+    : hasFlag(parsed.flags, "visual")
+      ? true
+      : undefined;
   // Input lock is opt-in: --lock blocks user touches for the run.
   const lock = !dryRun && hasFlag(parsed.flags, "lock") && !hasFlag(parsed.flags, "no-lock");
   if (dryRun && hasFlag(parsed.flags, "lock")) log("lock: skipped during --dry-run");
@@ -2437,7 +2445,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     explore: !hasFlag(parsed.flags, "no-explore"),
     ...(journal === undefined ? {} : { journal }),
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
-    ...(hasFlag(parsed.flags, "visual") ? { visual: true } : {}),
+    ...(visual === undefined ? {} : { visual }),
     ...(sid === undefined ? {} : { sid }),
     ...(nodeKey === undefined ? {} : { node: nodeKey }),
     graph: graphEnabled,
@@ -2450,6 +2458,11 @@ async function cmdAuto(rest: string[]): Promise<number> {
   let shotPath: string | undefined;
   if (result.exitCode !== 0 && hasFlag(parsed.flags, "shot-on-fail")) {
     shotPath = await captureFailureShot(client);
+  }
+  let flowOutPath: string | undefined;
+  if (flowOut !== undefined && (result.ok || dryRun)) {
+    writeFileSync(flowOut, JSON.stringify(result.flow, null, 2) + "\n", "utf8");
+    flowOutPath = flowOut;
   }
   if (hasFlag(parsed.flags, "json")) {
     out(
@@ -2469,13 +2482,16 @@ async function cmdAuto(rest: string[]): Promise<number> {
         exitCode: result.exitCode,
         flow: result.flow,
         ...(result.kept ? { flowPath: result.tempPath } : {}),
+        ...(flowOutPath === undefined ? {} : { flowOut: flowOutPath }),
         ...(shotPath === undefined ? {} : { shotPath }),
       }) + "\n",
     );
   } else {
     log(summarizeDo(result));
     if (result.kept) log(`auto: flow ${result.tempPath} (kept)`);
+    if (flowOutPath !== undefined) log(`auto: flow ${flowOutPath} (written)`);
     if (shotPath !== undefined) log(`auto: failure screenshot ${shotPath}`);
+    if (emitFlow) out(JSON.stringify(result.flow, null, 2) + "\n");
   }
   return result.exitCode;
 }

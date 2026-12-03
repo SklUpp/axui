@@ -1661,6 +1661,42 @@ describe("ax auto explore defaults and task flags", () => {
   }, 20000);
 });
 
+describe("ax auto flow export flags", () => {
+  test("--emit-flow prints reproducible flow JSON in human mode", async () => {
+    const fake = await bridge();
+    const result = await runCli(["auto", "wait 10", "--emit-flow", "--no-graph"], envFor(fake));
+    expect(result.code).toBe(0);
+    const flow = obj(JSON.parse(result.stdout));
+    expect(String(flow.name)).toContain("do");
+    expect(list(flow.steps).length).toBeGreaterThan(0);
+  }, 20000);
+
+  test("--flow-out writes the flow and surfaces flowOut in --json", async () => {
+    const fake = await bridge();
+    const file = join(mkdtempSync(join(tmpdir(), "axui-auto-flow-")), "flow.json");
+    const result = await runCli(
+      ["auto", "wait 10", "--flow-out", file, "--no-graph", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.flowOut).toBe(file);
+    const written = obj(JSON.parse(readFileSync(file, "utf8")));
+    expect(list(written.steps).length).toBeGreaterThan(0);
+  }, 20000);
+
+  test("--no-visual is accepted and wins over --visual", async () => {
+    const fake = await bridge();
+    const result = await runCli(
+      ["auto", "wait 10", "--visual", "--no-visual", "--no-graph", "--json"],
+      envFor(fake),
+    );
+    expect(result.code).toBe(0);
+    expect(obj(JSON.parse(result.stdout)).ok).toBe(true);
+    expect(result.stderr).not.toContain("unknown flag");
+  }, 20000);
+});
+
 describe("ax auto until shorthand and multi-attempt retry", () => {
   test("--until accepts a selector shorthand", async () => {
     const fake = await bridge();
@@ -2049,7 +2085,15 @@ describe("ax schema catalog", () => {
       "timeout", "allow-toggles", "persist-labels", "json",
     ]));
     const auto = commands.find((command) => command.name === "auto");
-    const autoFlags = list(auto?.flags).map(obj).map((flag) => String(flag.name));
-    expect(autoFlags).toEqual(expect.arrayContaining(["graph", "no-graph", "persist-labels"]));
+    const autoFlags = list(auto?.flags).map(obj);
+    expect(autoFlags.map((flag) => String(flag.name))).toEqual(
+      expect.arrayContaining(["graph", "no-graph", "persist-labels", "emit-flow", "flow-out", "no-visual", "visual"]),
+    );
+    const flagType = (name: string): unknown => autoFlags.find((flag) => flag.name === name)?.type;
+    expect(flagType("emit-flow")).toBe("boolean");
+    expect(flagType("flow-out")).toBe("string");
+    expect(flagType("no-visual")).toBe("boolean");
+    expect(String(auto?.usage)).toContain("--emit-flow");
+    expect(String(auto?.usage)).toContain("--flow-out PATH");
   });
 });

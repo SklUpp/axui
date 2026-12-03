@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { BridgeClient } from "../src/client.ts";
@@ -18,6 +18,7 @@ import {
   loadGraph,
   loadGraphByKeys,
   pathToFlow,
+  peekClientGraph,
   pruneGraphs,
   recordScreen,
   resolveAppVersion,
@@ -415,6 +416,208 @@ describe("graph recorder", () => {
     expect(await recorder.recordScreen(tree([], "perm", "x", "com.android.permissioncontroller"))).toBeUndefined();
     expect(await recorder.recordScreen(tree([], "sys", "x", "com.android.systemui"))).toBeUndefined();
     expect(listGraphs(dir)).toHaveLength(2);
+  });
+});
+
+describe("graph recorder client cache", () => {
+  const pkg = "com.example.app";
+
+  test("two recorders on one client reuse device, version, and the in-memory graph", async () => {
+    const dir = tempDir();
+    const client = countingClient([pkg]);
+    const first = createGraphRecorder(client, { dir });
+    await first.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    const firstGraph = await first.peekGraph(pkg);
+    expect(firstGraph?.screens).toHaveLength(1);
+    expect(client.stats.health).toBe(1);
+    expect(client.stats.apps).toBe(1);
+
+    const second = createGraphRecorder(client, { dir });
+    expect(await second.peekGraph(pkg)).toBe(firstGraph);
+    expect(client.stats.health).toBe(1);
+    expect(client.stats.apps).toBe(1);
+
+    await second.recordScreen(
+      tree([node({ key: "0.0", gid: "beta", id: "beta-btn", cls: "android.widget.Button", clickable: true })], "hash-b"),
+    );
+    expect(client.stats.apps).toBe(1);
+    expect((await first.peekGraph(pkg))?.screens).toHaveLength(2);
+  });
+
+  test("reloads after an external file change and after deletion", async () => {
+    const dir = tempDir();
+    const client = countingClient([pkg]);
+    const first = createGraphRecorder(client, { dir });
+    await first.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    const path = graphFilePath("Test-Phone-sdk34", pkg, dir);
+    expect(existsSync(path)).toBe(true);
+
+    const second = createGraphRecorder(client, { dir });
+    expect((await second.peekGraph(pkg))?.screens).toHaveLength(1);
+
+    const external = loadGraphByKeys("Test-Phone-sdk34", pkg, { dir });
+    recordScreen(
+      external,
+      tree([node({ key: "0.0", gid: "beta", id: "beta-btn", cls: "android.widget.Button", clickable: true })], "hash-b"),
+    );
+    saveGraph(external, { dir });
+    // Force a distinct mtime without guessing a wall-clock duration.
+    utimesSync(path, 2_000_000_000, 2_000_000_000);
+    expect((await second.peekGraph(pkg))?.screens).toHaveLength(2);
+    expect(client.stats.apps).toBe(1);
+
+    unlinkSync(path);
+    expect(await second.peekGraph(pkg)).toBeUndefined();
+    expect(client.stats.apps).toBe(1);
+
+    await second.recordScreen(
+      tree([node({ key: "0.0", gid: "gamma", id: "gamma-btn", cls: "android.widget.Button", clickable: true })], "hash-c"),
+    );
+    expect(loadGraphByKeys("Test-Phone-sdk34", pkg, { dir }).screens).toHaveLength(1);
+  });
+
+  test("failed device discovery retries on the next call", async () => {
+    const dir = tempDir();
+    let healthy = false;
+    let healthCalls = 0;
+    const client = {
+      async health() {
+        healthCalls += 1;
+        if (!healthy) throw new Error("bridge down");
+        return { agent: { brand: "Test", model: "Phone", sdk: 34 } };
+      },
+      async call(op: string) {
+        if (op !== "apps") return { ok: false, code: "unknown_op", error: op, ms: 0 };
+        return { ok: true, value: { apps: [{ pkg, label: pkg, versionCode: 1, versionName: "1.0" }] }, ms: 0 };
+      },
+    } as unknown as BridgeClient;
+    const first = createGraphRecorder(client, { dir });
+    await first.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    expect(healthCalls).toBe(1);
+
+    healthy = true;
+    const second = createGraphRecorder(client, { dir });
+    expect(await second.peekGraph(pkg)).toBeUndefined();
+    expect(healthCalls).toBe(2);
+    await second.peekGraph(pkg);
+    expect(healthCalls).toBe(2);
+  });
+
+  test("failed apps lookup retries instead of caching undefined", async () => {
+    const dir = tempDir();
+    let appsOk = false;
+    let appsCalls = 0;
+    const client = {
+      async health() {
+        return { agent: { brand: "Test", model: "Phone", sdk: 34 } };
+      },
+      async call(op: string) {
+        if (op !== "apps") return { ok: false, code: "unknown_op", error: op, ms: 0 };
+        appsCalls += 1;
+        if (!appsOk) return { ok: false, code: "device_error", error: "unavailable", ms: 0 };
+        return { ok: true, value: { apps: [{ pkg, label: pkg, versionCode: 1, versionName: "1.0" }] }, ms: 0 };
+      },
+    } as unknown as BridgeClient;
+    const rec = createGraphRecorder(client, { dir });
+    await rec.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    expect(appsCalls).toBe(1);
+    expect(loadGraphByKeys("Test-Phone-sdk34", pkg, { dir }).appVersion).toBeUndefined();
+
+    appsOk = true;
+    await rec.recordScreen(
+      tree([node({ key: "0.0", gid: "beta", id: "beta-btn", cls: "android.widget.Button", clickable: true })], "hash-b"),
+    );
+    expect(appsCalls).toBe(2);
+    const recovered = loadGraphByKeys("Test-Phone-sdk34", pkg, { dir });
+    expect(recovered.appVersion).toBe("1:1.0");
+    expect(recovered.screens).toHaveLength(1);
+  });
+
+  test("app version cache expires after its TTL", async () => {
+    const dir = tempDir();
+    let versionName = "1.0";
+    let appsCalls = 0;
+    const client = {
+      async health() {
+        return { agent: { brand: "Test", model: "Phone", sdk: 34 } };
+      },
+      async call(op: string) {
+        if (op !== "apps") return { ok: false, code: "unknown_op", error: op, ms: 0 };
+        appsCalls += 1;
+        return { ok: true, value: { apps: [{ pkg, label: pkg, versionCode: 1, versionName }] }, ms: 0 };
+      },
+    } as unknown as BridgeClient;
+    const rec = createGraphRecorder(client, { dir, versionTtlMs: 0 });
+    await rec.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    expect(appsCalls).toBe(1);
+    expect(loadGraphByKeys("Test-Phone-sdk34", pkg, { dir }).appVersion).toBe("1:1.0");
+
+    versionName = "2.0";
+    expect(await rec.peekGraph(pkg)).toBeUndefined();
+    expect(appsCalls).toBe(2);
+
+    await rec.recordScreen(
+      tree([node({ key: "0.0", gid: "beta", id: "beta-btn", cls: "android.widget.Button", clickable: true })], "hash-b"),
+    );
+    const upgraded = loadGraphByKeys("Test-Phone-sdk34", pkg, { dir });
+    expect(upgraded.appVersion).toBe("1:2.0");
+    expect(upgraded.screens).toHaveLength(1);
+  });
+
+  test("external disk update wins over a stale in-memory app version", async () => {
+    const dir = tempDir();
+    const client = countingClient([pkg]);
+    const rec = createGraphRecorder(client, { dir });
+    await rec.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    const path = graphFilePath("Test-Phone-sdk34", pkg, dir);
+    saveGraph(
+      {
+        schema: 1,
+        device: "Test-Phone-sdk34",
+        pkg,
+        appVersion: "2:2.0",
+        updatedAt: 0,
+        screens: [screen("external", 1000)],
+        edges: [],
+      },
+      { dir },
+    );
+    // Force a distinct mtime without guessing a wall-clock duration.
+    utimesSync(path, 2_000_000_000, 2_000_000_000);
+
+    const reloaded = await peekClientGraph(client, pkg, { dir, appVersion: "2:2.0" });
+    expect(reloaded?.appVersion).toBe("2:2.0");
+    expect(reloaded?.screens.map((entry) => entry.id)).toEqual(["external"]);
+  });
+
+  test("sharedCache:false keeps recorder caches separate", async () => {
+    const dir = tempDir();
+    const client = countingClient([pkg]);
+    const first = createGraphRecorder(client, { dir, sharedCache: false });
+    await first.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    const firstGraph = await first.peekGraph(pkg);
+    expect(firstGraph?.screens).toHaveLength(1);
+
+    const second = createGraphRecorder(client, { dir, sharedCache: false });
+    const secondGraph = await second.peekGraph(pkg);
+    expect(secondGraph?.screens).toHaveLength(1);
+    expect(secondGraph).not.toBe(firstGraph);
+    expect(client.stats.health).toBe(2);
+    expect(client.stats.apps).toBe(2);
   });
 });
 

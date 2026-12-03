@@ -239,8 +239,8 @@ export const SCHEMA: SchemaDoc = {
         'ax auto "<goal>" [--dry-run] [--keep] [--lock|--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
         '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
         '          [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]\n' +
-        '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--visual] [--graph|--no-graph]\n' +
-        '          [--persist-labels] [--json]',
+        '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--visual|--no-visual] [--graph|--no-graph]\n' +
+        '          [--emit-flow] [--flow-out PATH] [--persist-labels] [--json]',
       mutates: true,
       flags: [
         { name: "dry-run", type: "boolean", note: "print the planned flow without acting" },
@@ -303,6 +303,13 @@ export const SCHEMA: SchemaDoc = {
         { name: "keep", type: "boolean", note: "keep the temp audit flow" },
         { name: "shot-on-fail", type: "boolean", note: "write a temp PNG when the run fails" },
         { name: "visual", type: "boolean", note: "compare target bounds PNG crop before/after click when tree does not change" },
+        { name: "no-visual", type: "boolean", note: "disable the visual bounds-diff fallback (wins over --visual)" },
+        {
+          name: "emit-flow",
+          type: "boolean",
+          note: "include reproducible flow JSON in --json output, or print it in human mode",
+        },
+        { name: "flow-out", type: "string", note: "write the reproducible flow JSON to this path on success or --dry-run" },
         JSON_FLAG,
       ],
       output: "both",

@@ -15,6 +15,7 @@ import {
   readSync,
   readdirSync,
   renameSync,
+  statSync,
   unlinkSync,
   writeFileSync,
   type Stats,
@@ -52,6 +53,7 @@ import type {
   GraphNodeSummary,
   GraphPathStep,
   GraphScreen,
+  Health,
   ScrollDirection,
   Selector,
   TreeInfo,
@@ -632,15 +634,20 @@ export async function resolveDeviceKey(
   const signal = opts.signal ?? AbortSignal.timeout(ms);
   try {
     const health = await raceAbort(client.health(ms), signal);
-    const agent = health.agent;
-    const brand = typeof agent.brand === "string" && agent.brand !== "" ? agent.brand : agent.manufacturer;
-    const model = typeof agent.model === "string" ? agent.model : "";
-    const sdk = typeof agent.sdk === "number" && Number.isFinite(agent.sdk) ? `sdk${agent.sdk}` : "";
-    const key = [brand, model, sdk].filter((part): part is string => typeof part === "string" && part !== "").join("-");
-    return sanitizeName(key, "default");
+    return deviceKeyFromHealth(health);
   } catch {
     return "default";
   }
+}
+
+/** Stable device label from a health payload; "default" means discovery failed. */
+function deviceKeyFromHealth(health: Health): string {
+  const agent = health.agent;
+  const brand = typeof agent.brand === "string" && agent.brand !== "" ? agent.brand : agent.manufacturer;
+  const model = typeof agent.model === "string" ? agent.model : "";
+  const sdk = typeof agent.sdk === "number" && Number.isFinite(agent.sdk) ? `sdk${agent.sdk}` : "";
+  const key = [brand, model, sdk].filter((part): part is string => typeof part === "string" && part !== "").join("-");
+  return sanitizeName(key, "default");
 }
 
 export async function resolveAppVersion(
@@ -963,6 +970,10 @@ export interface GraphRecorderOptions {
   deadline?: number;
   /** Persist vetted static UI labels; default stores structure only. */
   persistLabels?: boolean;
+  /** Share the device/version/loaded-graph cache across recorders for the same client; default true. */
+  sharedCache?: boolean;
+  /** App-version cache TTL in ms; default 30000. */
+  versionTtlMs?: number;
 }
 
 export interface GraphRecorder {
@@ -979,6 +990,179 @@ function transitionIsMeaningful(step: GraphTransitionStep): boolean {
   return step.selector !== undefined || step.gid !== undefined || step.target !== undefined || step.label !== undefined;
 }
 
+interface CachedClientGraph {
+  graph: GraphFile;
+  /** File mtime when loaded/saved, or null while the file has never existed. */
+  mtimeMs: number | null;
+}
+
+interface CachedAppVersion {
+  promise: Promise<string | undefined>;
+  at: number;
+}
+
+interface ClientGraphCache {
+  /** Cleared on failed discovery so the next call retries instead of pinning a fallback. */
+  deviceKey?: Promise<string>;
+  versions: Map<string, CachedAppVersion>;
+  graphs: Map<string, CachedClientGraph>;
+}
+
+const VERSION_TTL_MS = 30_000;
+
+/** Warm per-client cache so MCP/REPL calls reuse one discovery and one file read. */
+const clientGraphCaches = new WeakMap<BridgeClient, ClientGraphCache>();
+
+function graphCacheKey(dir: string, device: string, pkg: string): string {
+  return `${dir}\u0000${device}\u0000${pkg}`;
+}
+
+function graphMtimeMs(device: string, pkg: string, dir: string): number | null {
+  try {
+    const stat = statSync(graphFilePath(device, pkg, dir));
+    // NaN never matches a cached mtime, so a replaced non-file path is invalidated.
+    return stat.isFile() ? stat.mtimeMs : Number.NaN;
+  } catch {
+    return null;
+  }
+}
+
+function newClientGraphCache(deviceKey?: string): ClientGraphCache {
+  return {
+    ...(deviceKey === undefined ? {} : { deviceKey: Promise.resolve(deviceKey) }),
+    versions: new Map(),
+    graphs: new Map(),
+  };
+}
+
+function clientGraphCache(
+  client: BridgeClient,
+  opts: { deviceKey?: string; sharedCache?: boolean },
+): ClientGraphCache {
+  // An explicit device must never leak into the shared per-client cache.
+  if (opts.sharedCache === false || opts.deviceKey !== undefined) {
+    return newClientGraphCache(opts.deviceKey);
+  }
+  let cache = clientGraphCaches.get(client);
+  if (cache === undefined) {
+    cache = newClientGraphCache();
+    clientGraphCaches.set(client, cache);
+  }
+  return cache;
+}
+
+function clientDeviceKey(
+  client: BridgeClient,
+  cache: ClientGraphCache,
+  deadline?: number,
+): Promise<string> {
+  if (cache.deviceKey !== undefined) return cache.deviceKey;
+  const ms = deadline === undefined ? 500 : Math.max(1, Math.min(500, deadline - Date.now()));
+  const probe = client.health(ms).then(
+    (health) => {
+      const key = deviceKeyFromHealth(health);
+      // "default" is the failure label; never keep it across calls.
+      if (key === "default") cache.deviceKey = undefined;
+      return key;
+    },
+    () => {
+      cache.deviceKey = undefined;
+      return "default";
+    },
+  );
+  cache.deviceKey = probe;
+  return probe;
+}
+
+/** Throws on a bridge failure (unlike resolveAppVersion) so the caller can retry later. */
+async function fetchAppVersion(
+  client: BridgeClient,
+  pkg: string,
+  timeoutMs: number,
+): Promise<string | undefined> {
+  const apps = await listApps(client, { timeoutMs });
+  const app = apps.find((entry) => entry.pkg === pkg);
+  if (app === undefined) return undefined;
+  return `${app.versionCode ?? ""}:${app.versionName ?? ""}`;
+}
+
+function clientAppVersion(
+  client: BridgeClient,
+  cache: ClientGraphCache,
+  pkg: string,
+  deadline?: number,
+  ttlMs = VERSION_TTL_MS,
+): Promise<string | undefined> {
+  const now = Date.now();
+  const cached = cache.versions.get(pkg);
+  if (cached !== undefined && now - cached.at < ttlMs) return cached.promise;
+  const ms = deadline === undefined ? 800 : Math.max(1, Math.min(800, deadline - Date.now()));
+  let promise: Promise<string | undefined>;
+  promise = fetchAppVersion(client, pkg, ms).catch(() => {
+    // Transport failures must not poison the TTL cache; retry on the next call.
+    if (cache.versions.get(pkg)?.promise === promise) cache.versions.delete(pkg);
+    return undefined;
+  });
+  cache.versions.set(pkg, { promise, at: now });
+  return promise;
+}
+
+function loadCachedGraph(
+  cache: ClientGraphCache,
+  dir: string,
+  device: string,
+  pkg: string,
+  appVersion: string | undefined,
+  onWarn?: (msg: string) => void,
+): GraphFile {
+  const key = graphCacheKey(dir, device, pkg);
+  const entry = cache.graphs.get(key);
+  const diskMtime = graphMtimeMs(device, pkg, dir);
+  // Disk truth first: an externally updated file must be reloaded before any
+  // in-memory version mismatch can replace it with an empty graph.
+  if (entry !== undefined && diskMtime === entry.mtimeMs) {
+    const versionChanged =
+      appVersion !== undefined &&
+      appVersion !== "" &&
+      entry.graph.appVersion !== appVersion;
+    if (!versionChanged) return entry.graph;
+    const graph = emptyGraph(entry.graph.device, entry.graph.pkg, appVersion);
+    cache.graphs.set(key, { graph, mtimeMs: diskMtime });
+    return graph;
+  }
+  if (entry !== undefined) cache.graphs.delete(key);
+  const graph = loadGraphByKeys(device, pkg, { dir, appVersion, onWarn });
+  cache.graphs.set(key, { graph, mtimeMs: graphMtimeMs(device, pkg, dir) });
+  return graph;
+}
+
+/**
+ * Returns the warm cached graph for `pkg` on this client, loading from disk
+ * only when nothing is cached or the file changed externally. `appVersion`
+ * lets callers skip the `apps` lookup when they already know it.
+ */
+export async function peekClientGraph(
+  client: BridgeClient,
+  pkg: string,
+  opts: GraphRecorderOptions & { appVersion?: string } = {},
+): Promise<GraphFile | undefined> {
+  if (opts.enabled === false || pkg === "" || isBlockedPkg(pkg)) return undefined;
+  if (opts.deadline !== undefined && Date.now() >= opts.deadline) return undefined;
+  const dir = opts.dir ?? graphDir();
+  const cache = clientGraphCache(client, opts);
+  try {
+    const device = await clientDeviceKey(client, cache, opts.deadline);
+    const appVersion =
+      opts.appVersion !== undefined
+        ? opts.appVersion
+        : await clientAppVersion(client, cache, pkg, opts.deadline, opts.versionTtlMs);
+    const graph = loadCachedGraph(cache, dir, device, pkg, appVersion, opts.onWarn);
+    return graph.screens.length > 0 ? graph : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Per-run edge recorder. Best effort: every failure is reported through
  * `onWarn` and never breaks the automation that produced the transition.
@@ -992,38 +1176,19 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
     opts.onWarn?.(err instanceof Error ? err.message : String(err));
   };
   const expired = (): boolean => opts.deadline !== undefined && Date.now() >= opts.deadline;
-  const capped = (maxMs: number): { timeoutMs: number; signal: AbortSignal } => {
-    const ms = opts.deadline === undefined ? maxMs : Math.max(1, Math.min(maxMs, opts.deadline - Date.now()));
-    return { timeoutMs: ms, signal: AbortSignal.timeout(ms) };
-  };
-  const deviceKey =
-    opts.deviceKey !== undefined
-      ? Promise.resolve(opts.deviceKey)
-      : resolveDeviceKey(client, capped(500)).catch(() => "default");
-  const versions = new Map<string, Promise<string | undefined>>();
-  const graphs = new Map<string, GraphFile>();
+  const cache = clientGraphCache(client, opts);
+  /** Graphs this recorder loaded, so flush never rewrites peek-only entries. */
+  const touched = new Set<string>();
 
-  const versionOf = (pkg: string): Promise<string | undefined> => {
-    let version = versions.get(pkg);
-    if (version === undefined) {
-      version = resolveAppVersion(client, pkg, capped(800)).catch(() => undefined);
-      versions.set(pkg, version);
-    }
-    return version;
-  };
+  const versionOf = (pkg: string): Promise<string | undefined> =>
+    clientAppVersion(client, cache, pkg, opts.deadline, opts.versionTtlMs);
 
   const graphFor = async (pkg: string): Promise<GraphFile> => {
-    const device = await deviceKey;
+    const device = await clientDeviceKey(client, cache, opts.deadline);
+    const key = graphCacheKey(dir, device, pkg);
     const appVersion = await versionOf(pkg);
-    const cacheKey = `${device}\u0000${pkg}`;
-    let graph = graphs.get(cacheKey);
-    if (graph === undefined) {
-      graph = loadGraphByKeys(device, pkg, { dir, appVersion, onWarn: warn });
-      graphs.set(cacheKey, graph);
-    } else if (appVersion !== undefined && appVersion !== "" && graph.appVersion !== appVersion) {
-      graph = emptyGraph(graph.device, graph.pkg, appVersion);
-      graphs.set(cacheKey, graph);
-    }
+    const graph = loadCachedGraph(cache, dir, device, pkg, appVersion, warn);
+    touched.add(key);
     return graph;
   };
 
@@ -1031,6 +1196,10 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
     if (expired()) return false;
     try {
       saveGraph(graph, { dir, persistLabels });
+      cache.graphs.set(graphCacheKey(dir, graph.device, graph.pkg), {
+        graph,
+        mtimeMs: graphMtimeMs(graph.device, graph.pkg, dir),
+      });
       return true;
     } catch (err) {
       warn(err);
@@ -1104,12 +1273,9 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
     async peekGraph(pkg) {
       if (!enabled || expired() || pkg === "" || isBlockedPkg(pkg)) return undefined;
       try {
-        const device = await deviceKey;
+        const device = await clientDeviceKey(client, cache, opts.deadline);
         const appVersion = await versionOf(pkg);
-        const cacheKey = `${device}\u0000${pkg}`;
-        const existing = graphs.get(cacheKey);
-        if (existing !== undefined) return existing.screens.length > 0 ? existing : undefined;
-        const loaded = loadGraphByKeys(device, pkg, { dir, appVersion, onWarn: warn });
+        const loaded = loadCachedGraph(cache, dir, device, pkg, appVersion, warn);
         return loaded.screens.length > 0 ? loaded : undefined;
       } catch (err) {
         warn(err);
@@ -1132,8 +1298,9 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
       if (!enabled) return true;
       if (expired()) return false;
       let ok = true;
-      for (const graph of graphs.values()) {
-        if (!persist(graph)) ok = false;
+      for (const key of touched) {
+        const entry = cache.graphs.get(key);
+        if (entry !== undefined && !persist(entry.graph)) ok = false;
       }
       return ok;
     },

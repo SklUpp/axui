@@ -1702,6 +1702,60 @@ describe("ax_graph_path", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 
+  test("ax_auto emitFlow returns flow and ax_graph_path reuses the warm cache", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+    fake.state.screen = "drawer";
+
+    const auto = await session.callTool(1, "ax_auto", {
+      goal: "click Wi-Fi",
+      emitFlow: true,
+      timeoutMs: 8000,
+    });
+    expect(auto.isError).toBe(false);
+    const autoValue = obj(auto.structuredContent);
+    const flow = obj(autoValue.flow);
+    expect(list(flow.steps).length).toBeGreaterThan(0);
+    expect(list(obj(autoValue.untrusted).fields)).toContain("flow");
+
+    const appsBefore = fake.state.opLog.filter((op) => op === "apps").length;
+    const path = await session.callTool(2, "ax_graph_path", { app: PKG, query: "button" });
+    expect(path.isError).toBe(false);
+    const pathValue = obj(path.structuredContent);
+    expect(pathValue.ok).toBe(true);
+    expect(pathValue.found).toBe(true);
+    expect(fake.state.opLog.filter((op) => op === "apps").length).toBe(appsBefore);
+
+    const failed = await session.callTool(3, "ax_auto", {
+      goal: "click NoSuchControl",
+      emitFlow: true,
+      maxScroll: 0,
+      captureOnFail: false,
+      timeoutMs: 3000,
+    });
+    expect(failed.isError).toBe(true);
+    expect(obj(failed.structuredContent).flow).toBeUndefined();
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
+  test("ax_auto emitFlow keeps flow text verbatim and marks it untrusted", async () => {
+    const fake = await bridge();
+    fake.state.focusedKey = "0.1";
+    const session = await initialized(fake);
+    const result = await session.callTool(1, "ax_auto", {
+      steps: [{ action: "type", text: "a  b" }],
+      dryRun: true,
+      emitFlow: true,
+    });
+    expect(result.isError).toBe(false);
+    const value = obj(result.structuredContent);
+    expect(JSON.stringify(value.flow)).toContain("a  b");
+    expect(list(obj(value.untrusted).fields)).toContain("flow");
+    expect(await session.end()).toBe(0);
+  });
+
   test("defaults fromScreenId with structural, label-aware, and variant resolution", async () => {
     const fake = await bridge();
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
