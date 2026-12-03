@@ -57,7 +57,7 @@ ax screenshot --scale 0.5 -o shot.png
 
 ## Agents (MCP)
 
-`ax mcp` is a JSON-RPC 2.0 stdio server with seven tools: `ax_inspect`, `ax_act`, `ax_auto`, `ax_screenshot`, `ax_app`, `ax_service`, `ax_flow`.
+`ax mcp` is a JSON-RPC 2.0 stdio server with eight tools: `ax_inspect`, `ax_act`, `ax_auto`, `ax_screenshot`, `ax_app`, `ax_service`, `ax_flow`, `ax_graph_path`.
 
 ```json
 {
@@ -71,7 +71,7 @@ ax screenshot --scale 0.5 -o shot.png
 token saved by `ax connect`/`ax pair` (or `AX_TOKEN`/`AX_URL`), so the client config holds no
 path or secret. Restart the client after changing its MCP config.
 
-Preferred loop: `ax_inspect` once → `ax_auto` (or `ax_act` for a single verified action) → `ax_screenshot` only when an image is needed. Failures are `isError: true` with partial steps, warnings and `observed`.
+Preferred loop: `ax_inspect` once → `ax_graph_path` (when a cached screen graph applies) → `ax_auto` (or `ax_act` for a single verified action) → `ax_screenshot` only when an image is needed. Failures are `isError: true` with partial steps, warnings and `observed`.
 
 ## Commands
 
@@ -82,8 +82,9 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 | `ax connect` | Auto-connect: adb forward/install/token import on a PC, loopback probe on Termux; `--json` |
 | `ax inspect` | Screen map; `--full` tree, `--query` search, `--all`, `--windows`, `--wait-idle` |
 | `ax act` | One verified action: click, long, type, swipe, key, scroll, check, focus, wait, gesture; `--steps` for batches (local `wait {ms}` pauses) |
-| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--explore` opens one drawer/menu, `--hud` adds Abort, `--allow-permissions` grants OS permissions |
-| `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first, `--allow-permissions` grants OS permissions |
+| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--explore` opens one drawer/menu, `--hud` adds Abort, `--no-graph` disables edge recording, `--allow-permissions` grants OS permissions |
+| `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first, `--no-graph` disables edge recording, `--allow-permissions` grants OS permissions |
+| `ax graph screens\|show\|find\|path\|build\|prune` | Structural screen graph cache: list/inspect/search screens, BFS paths, bounded safe crawl, prune stale entries (`--persist-labels` opts into static labels) |
 | `ax script` | Run a Bun script with the UI API |
 | `ax screenshot` | PNG with `--scale` / `--crop x,y,w,h`, JSON geometry |
 | `ax open` / `ax apps` | Launch by package, label, or http(s) URI (`--uri`); list launchable apps |

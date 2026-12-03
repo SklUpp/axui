@@ -231,7 +231,7 @@ ax auto "open Settings; click Open accessibility settings" --dry-run --json | jq
 ok "inspect/auto"
 
 echo "== schema"
-ax schema | jq -e '.commands | length == 22' >/dev/null || fail "schema catalog"
+ax schema | jq -e '.commands | length == 23' >/dev/null || fail "schema catalog"
 ok "schema"
 
 echo "== mcp tools/call"
@@ -242,7 +242,7 @@ cat >"$WORK/mcp-in.jsonl" <<'EOF'
 EOF
 ax mcp <"$WORK/mcp-in.jsonl" >"$WORK/mcp.jsonl" 2>"$WORK/mcp.err" || fail "mcp exited non-zero"
 MCP_TOOLS=$(sed -n '2p' "$WORK/mcp.jsonl" | jq -r '.result.tools | length')
-[ "$MCP_TOOLS" = "7" ] || fail "mcp tools/list count=$MCP_TOOLS ($(cat "$WORK/mcp.err"))"
+[ "$MCP_TOOLS" = "8" ] || fail "mcp tools/list count=$MCP_TOOLS ($(cat "$WORK/mcp.err"))"
 MCP_PKG=$(sed -n '3p' "$WORK/mcp.jsonl" | jq -r '.result.structuredContent.pkg')
 [ "$MCP_PKG" = "$PKG" ] || fail "mcp ax_inspect pkg=$MCP_PKG ($(cat "$WORK/mcp.err"))"
 ok "mcp"

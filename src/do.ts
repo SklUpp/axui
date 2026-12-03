@@ -1769,6 +1769,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
                   ? findFocusedEditable(beforeTree.root)
                   : AxSelect.find(beforeTree.root, choice.selector, { limit: 1 })[0]?.node ?? null;
             const previous = previousNode?.text ?? "";
+            recorder?.noteInput(text);
             try {
               if (choice.target) {
                 await typeText(client, {

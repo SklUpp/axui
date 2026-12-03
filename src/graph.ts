@@ -689,15 +689,29 @@ function safeStaticLabel(value: string): string | undefined {
   return label;
 }
 
+function isSuppressedLabel(label: string, suppressHashes?: ReadonlySet<string>): boolean {
+  if (suppressHashes === undefined || suppressHashes.size === 0) return false;
+  if (suppressHashes.has(sha1(label)) || suppressHashes.has(sha1(label.toLowerCase()))) return true;
+  for (const token of label.toLowerCase().split(/[\s:;,.!?/\\|()[\]{}<>"']+/).filter((t) => t.length >= 3)) {
+    if (suppressHashes.has(sha1(token))) return true;
+  }
+  return false;
+}
+
 /** Persisted labels are limited to interactive, non-secret control names. */
-function staticLabel(node: UiNode, insideScrollable: boolean): string | undefined {
+function staticLabel(
+  node: UiNode,
+  insideScrollable: boolean,
+  suppressHashes?: ReadonlySet<string>,
+): string | undefined {
   if (!isInteractiveNode(node) || isPrivateNode(node)) return undefined;
   const role = roleOf(node);
   if (role === "edit") return undefined;
   if (insideScrollable) return undefined;
-  return safeStaticLabel(node.text) ?? safeStaticLabel(node.desc);
+  const label = safeStaticLabel(node.text) ?? safeStaticLabel(node.desc);
+  if (label !== undefined && isSuppressedLabel(label, suppressHashes)) return undefined;
+  return label;
 }
-
 interface ScreenIdentity {
   id: string;
   fingerprint: string;
@@ -715,12 +729,16 @@ export function graphScreenIdOf(tree: TreeInfo, persistLabels = false): string {
 }
 
 /** Fingerprint = ordered (depth,role,id) skeleton + sorted optional static labels. */
-function screenIdentity(tree: TreeInfo, persistLabels = false): ScreenIdentity {
+function screenIdentity(
+  tree: TreeInfo,
+  persistLabels = false,
+  suppressHashes?: ReadonlySet<string>,
+): ScreenIdentity {
   const parts: string[] = [];
   const labels = new Set<string>();
   const walk = (node: UiNode, insideScrollable: boolean): void => {
     parts.push(`${node.depth}:${roleOf(node)}:${node.id}`);
-    const label = persistLabels ? staticLabel(node, insideScrollable) : undefined;
+    const label = persistLabels ? staticLabel(node, insideScrollable, suppressHashes) : undefined;
     if (label !== undefined) labels.add(label);
     const childInside = insideScrollable || node.scrollable;
     for (const child of node.children) walk(child, childInside);
@@ -735,7 +753,12 @@ function screenIdentity(tree: TreeInfo, persistLabels = false): ScreenIdentity {
   };
 }
 
-function nodeSummary(node: UiNode, insideScrollable: boolean, persistLabels: boolean): GraphNodeSummary {
+function nodeSummary(
+  node: UiNode,
+  insideScrollable: boolean,
+  persistLabels: boolean,
+  suppressHashes?: ReadonlySet<string>,
+): GraphNodeSummary {
   const summary: GraphNodeSummary = {
     gid: node.gid,
     role: roleOf(node),
@@ -748,16 +771,20 @@ function nodeSummary(node: UiNode, insideScrollable: boolean, persistLabels: boo
     depth: node.depth,
   };
   if (persistLabels) {
-    const label = staticLabel(node, insideScrollable);
+    const label = staticLabel(node, insideScrollable, suppressHashes);
     if (label !== undefined) summary.label = label;
   }
   return summary;
 }
 
-function summarizeTree(tree: TreeInfo, persistLabels = false): GraphNodeSummary[] {
+function summarizeTree(
+  tree: TreeInfo,
+  persistLabels = false,
+  suppressHashes?: ReadonlySet<string>,
+): GraphNodeSummary[] {
   const nodes: GraphNodeSummary[] = [];
   const walk = (node: UiNode, insideScrollable: boolean): void => {
-    nodes.push(nodeSummary(node, insideScrollable, persistLabels));
+    nodes.push(nodeSummary(node, insideScrollable, persistLabels, suppressHashes));
     const childInside = insideScrollable || node.scrollable;
     for (const child of node.children) walk(child, childInside);
   };
@@ -780,6 +807,8 @@ function sameGids(nodes: GraphNodeSummary[], fresh: GraphNodeSummary[]): boolean
 export interface RecordScreenOptions {
   /** Persist vetted static control labels; default stores structure only. */
   persistLabels?: boolean;
+  /** In-memory SHA-1 hashes of recently typed inputs to avoid persisting echoed secrets. */
+  suppressHashes?: ReadonlySet<string>;
 }
 
 export function recordScreen(
@@ -789,8 +818,8 @@ export function recordScreen(
 ): GraphScreen | undefined {
   if (tree.pkg === "" || tree.pkg !== graph.pkg || isBlockedPkg(tree.pkg)) return undefined;
   const persistLabels = opts.persistLabels === true;
-  const identity = screenIdentity(tree, persistLabels);
-  const nodes = summarizeTree(tree, persistLabels);
+  const identity = screenIdentity(tree, persistLabels, opts.suppressHashes);
+  const nodes = summarizeTree(tree, persistLabels, opts.suppressHashes);
   const now = Date.now();
   let screen = graph.screens.find((entry) => entry.id === identity.id);
   if (screen === undefined) {
@@ -877,9 +906,9 @@ function dismissLabels(tree: TreeInfo): string[] {
   return [...labels].sort().slice(0, 5);
 }
 
-function guardsOf(before: TreeInfo, after: TreeInfo): string[] {
+function guardsOf(before: TreeInfo, after: TreeInfo, suppressHashes?: ReadonlySet<string>): string[] {
   const prior = new Set(dismissLabels(before));
-  return dismissLabels(after).filter((label) => !prior.has(label));
+  return dismissLabels(after).filter((label) => !prior.has(label) && !isSuppressedLabel(label, suppressHashes));
 }
 
 function scrollDirection(value: string | undefined): ScrollDirection {
@@ -937,10 +966,11 @@ export interface GraphRecorderOptions {
 export interface GraphRecorder {
   recordScreen(tree: TreeInfo): Promise<GraphScreen | undefined>;
   recordTransition(beforeTree: TreeInfo, afterTree: TreeInfo, step: GraphTransitionStep): Promise<void>;
+  /** Registers typed text (hashed only in RAM) so echoed controls never persist under persistLabels. */
+  noteInput(text: string): void;
   /** True when every cached graph was written successfully. */
   flush(): Promise<boolean>;
 }
-
 function transitionIsMeaningful(step: GraphTransitionStep): boolean {
   return step.selector !== undefined || step.gid !== undefined || step.target !== undefined || step.label !== undefined;
 }
@@ -953,9 +983,11 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
   const enabled = opts.enabled !== false;
   const persistLabels = opts.persistLabels === true;
   const dir = opts.dir ?? graphDir();
+  const suppressedHashes = new Set<string>();
   const warn = (err: unknown): void => {
     opts.onWarn?.(err instanceof Error ? err.message : String(err));
   };
+  const expired = (): boolean => opts.deadline !== undefined && Date.now() >= opts.deadline;
   const capped = (maxMs: number): { timeoutMs: number; signal: AbortSignal } => {
     const ms = opts.deadline === undefined ? maxMs : Math.max(1, Math.min(maxMs, opts.deadline - Date.now()));
     return { timeoutMs: ms, signal: AbortSignal.timeout(ms) };
@@ -992,6 +1024,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
   };
 
   const persist = (graph: GraphFile): boolean => {
+    if (expired()) return false;
     try {
       saveGraph(graph, { dir, persistLabels });
       return true;
@@ -1003,10 +1036,11 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
 
   return {
     async recordScreen(tree) {
-      if (!enabled || isBlockedPkg(tree.pkg)) return undefined;
+      if (!enabled || expired() || isBlockedPkg(tree.pkg)) return undefined;
       try {
         const graph = await graphFor(tree.pkg);
-        const screen = recordScreen(graph, tree, { persistLabels });
+        if (expired()) return undefined;
+        const screen = recordScreen(graph, tree, { persistLabels, suppressHashes: suppressedHashes });
         if (screen !== undefined) persist(graph);
         return screen;
       } catch (err) {
@@ -1016,13 +1050,14 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
     },
 
     async recordTransition(beforeTree, afterTree, step) {
-      if (!enabled) return;
+      if (!enabled || expired()) return;
       try {
         if (beforeTree.pkg === "" || afterTree.pkg === "" || beforeTree.pkg !== afterTree.pkg) return;
         if (isBlockedPkg(beforeTree.pkg) || isBlockedPkg(afterTree.pkg)) return;
         const graph = await graphFor(afterTree.pkg);
-        const beforeScreen = recordScreen(graph, beforeTree, { persistLabels });
-        const afterScreen = recordScreen(graph, afterTree, { persistLabels });
+        if (expired()) return;
+        const beforeScreen = recordScreen(graph, beforeTree, { persistLabels, suppressHashes: suppressedHashes });
+        const afterScreen = recordScreen(graph, afterTree, { persistLabels, suppressHashes: suppressedHashes });
         if (beforeScreen === undefined || afterScreen === undefined) return;
         const meaningful =
           beforeScreen.id !== afterScreen.id ||
@@ -1031,7 +1066,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
 
         const action = actionOf(step, beforeTree, afterTree);
         const delta = deltaOf(beforeTree, afterTree);
-        const guards = persistLabels ? guardsOf(beforeTree, afterTree) : [];
+        const guards = persistLabels ? guardsOf(beforeTree, afterTree, suppressedHashes) : [];
         const now = Date.now();
         const key = edgeKey({ from: beforeScreen.id, to: afterScreen.id, action });
         const existing = graph.edges.find((edge) => edgeKey(edge) === key);
@@ -1063,8 +1098,20 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
       }
     },
 
+    noteInput(text) {
+      const clean = sanitizeDeviceText(text);
+      if (clean === "") return;
+      if (suppressedHashes.size >= 512) suppressedHashes.clear();
+      suppressedHashes.add(sha1(clean));
+      suppressedHashes.add(sha1(clean.toLowerCase()));
+      for (const token of clean.toLowerCase().split(/[\s:;,.!?/\\|()[\]{}<>"']+/).filter((t) => t.length >= 3)) {
+        suppressedHashes.add(sha1(token));
+      }
+    },
+
     async flush() {
       if (!enabled) return true;
+      if (expired()) return false;
       let ok = true;
       for (const graph of graphs.values()) {
         if (!persist(graph)) ok = false;

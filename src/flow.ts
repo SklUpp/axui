@@ -569,6 +569,8 @@ interface FlowGraph {
   observe(tree: TreeInfo | null | undefined): void;
   /** Marks a successful action as awaiting its destination tree. */
   action(step: GraphTransitionStep): void;
+  /** Registers typed input (hashed only in RAM) so echoed labels never persist. */
+  noteInput(text: string): void;
   /** Drops the cached screen after a step that may have changed it without a tree. */
   forget(): void;
   peek(): TreeInfo | null;
@@ -581,6 +583,7 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
     return {
       observe() {},
       action() {},
+      noteInput() {},
       forget() {},
       peek() {
         return null;
@@ -663,6 +666,7 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
   return {
     observe,
     action,
+    noteInput: (text: string) => recorder.noteInput(text),
     forget,
     peek: () => last,
     screen,
@@ -922,6 +926,7 @@ async function executeStep(
     if (found) {
       let staged = false;
       try {
+        graph.noteInput(resolved.type.text);
         await found.setText(resolved.type.text, resolved.type.clear === true);
         graph.observe(found.tree);
         graph.action(typeStep(found.node.gid));
@@ -933,6 +938,7 @@ async function executeStep(
     }
     let staged = false;
     try {
+      graph.noteInput(resolved.type.text);
       const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
       if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
       graph.action(typeStep(focusedGid));

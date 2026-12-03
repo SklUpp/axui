@@ -10,7 +10,13 @@ import { startFakeBridge } from "../tests/fake-device.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "axui-e2e-"));
 const bridge = startFakeBridge();
-const env = { ...process.env, AX_URL: bridge.url, AX_TOKEN: bridge.token, AX_CONFIG_DIR: join(dir, "cfg") };
+const env = {
+  ...process.env,
+  AX_URL: bridge.url,
+  AX_TOKEN: bridge.token,
+  AX_CONFIG_DIR: join(dir, "cfg"),
+  AX_GRAPH_DIR: join(dir, "graphs"),
+};
 let failures = 0;
 
 const script = `const PKG = "com.example.app";
@@ -149,6 +155,26 @@ check(
   `code=${doRun.code}`,
 );
 
+const graphScreens = await cli(["graph", "screens", "--app", "com.example.app", "--json"]);
+const graphScreensDoc = json<{ screens?: { id: string }[] }>(graphScreens.out);
+const recordedIds = (graphScreensDoc?.screens ?? []).map((entry) => entry.id);
+check(
+  "graph recorded screens from auto",
+  graphScreens.code === 0 && recordedIds.length >= 2,
+  `code=${graphScreens.code} count=${recordedIds.length}`,
+);
+
+const graphPath =
+  recordedIds.length >= 2
+    ? await cli(["graph", "path", recordedIds[1]!, "--app", "com.example.app", "--from", recordedIds[0]!, "--json"])
+    : { code: 1, out: "", err: "" };
+const graphPathDoc = json<{ ok?: boolean; found?: boolean; steps?: unknown[] }>(graphPath.out);
+check(
+  "graph path finds recorded route",
+  graphPath.code === 0 && graphPathDoc?.ok === true && (graphPathDoc?.steps?.length ?? 0) >= 1,
+  `code=${graphPath.code}`,
+);
+
 await cli(["open", "com.example.app"]);
 const waited = await cli(["act", "wait", "--json", "--text", "Login", "--timeout", "2000"]);
 const waitDoc = json<{ found: boolean }>(waited.out);
@@ -277,6 +303,23 @@ mcp.stdin.write(
   JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "ax_inspect", arguments: {} } }) +
     "\n",
 );
+if (recordedIds.length >= 2) {
+  mcp.stdin.write(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "ax_graph_path",
+        arguments: {
+          app: "com.example.app",
+          fromScreenId: recordedIds[0],
+          toScreenId: recordedIds[1],
+        },
+      },
+    }) + "\n",
+  );
+}
 await mcp.stdin.flush();
 mcp.stdin.end();
 const [mcpCode, mcpRaw] = await Promise.all([mcp.exited, mcpText]);
@@ -288,24 +331,27 @@ const toolsResult = mcpLines[1]?.result as { tools?: { name?: string }[] } | und
 const toolNames = (toolsResult?.tools ?? []).map((tool) => tool.name);
 const callMsg = mcpLines[2];
 const callResult = callMsg?.result as { structuredContent?: { pkg?: string } } | undefined;
+const graphMcpMsg = mcpLines[3];
+const graphMcpResult = graphMcpMsg?.result as { structuredContent?: { found?: boolean; steps?: unknown[] } } | undefined;
 check(
-  "mcp tools/list is the 7 unified tools",
+  "mcp tools/list is the 8 unified tools",
   mcpCode === 0 &&
-    toolNames.length === 7 &&
-    ["ax_inspect", "ax_act", "ax_auto", "ax_screenshot", "ax_app", "ax_service", "ax_flow"].every((name) =>
-      toolNames.includes(name),
+    toolNames.length === 8 &&
+    ["ax_inspect", "ax_act", "ax_auto", "ax_screenshot", "ax_app", "ax_service", "ax_flow", "ax_graph_path"].every(
+      (name) => toolNames.includes(name),
     ),
   `code=${mcpCode} tools=${toolNames.join(",")}`,
 );
 check(
   "mcp tools/call round trip",
   mcpCode === 0 &&
-    mcpLines.length === 3 &&
+    mcpLines.length === (recordedIds.length >= 2 ? 4 : 3) &&
     mcpLines[0]?.result !== undefined &&
-    callResult?.structuredContent?.pkg === "com.example.app",
+    callResult?.structuredContent?.pkg === "com.example.app" &&
+    (recordedIds.length < 2 ||
+      (graphMcpResult?.structuredContent?.found === true && (graphMcpResult?.structuredContent?.steps?.length ?? 0) >= 1)),
   `code=${mcpCode}`,
 );
-
 bridge.stop();
 rmSync(dir, { recursive: true, force: true });
 console.log(failures === 0 ? "E2E PASS" : `E2E FAIL (${failures})`);

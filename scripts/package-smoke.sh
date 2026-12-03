@@ -70,7 +70,7 @@ printf '%s\n' \
 grep -q '"id":1' "$tmp/mcp.jsonl" || fail "MCP initialize returned no response"
 grep -q '"id":2' "$tmp/mcp.jsonl" || fail "MCP tools/list returned no response"
 tool_count="$(grep -o '"name":"ax_[a-z_]*"' "$tmp/mcp.jsonl" | sort -u | wc -l | tr -d ' ')"
-[ "$tool_count" = "7" ] || fail "expected 7 MCP tools, found $tool_count"
+[ "$tool_count" = "8" ] || fail "expected 8 MCP tools, found $tool_count"
 [ ! -e "$HOME/.config/axui/config.json" ] || fail "MCP handshake created a config/token file"
 
 echo "== reinstall over existing version"

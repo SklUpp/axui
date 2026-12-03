@@ -148,13 +148,6 @@ interface ContentItem {
   data?: string;
   mimeType?: string;
 }
-
-/** Graph recording flags forwarded to `runDo`/`runFlow` (owned by the engines). */
-interface GraphEngineOptions {
-  graph?: boolean;
-  persistLabels?: boolean;
-}
-
 const STRING = { type: "string" } as const;
 const BOOLEAN = { type: "boolean" } as const;
 const INTEGER = { type: "integer" } as const;
@@ -2243,7 +2236,7 @@ async function callTool(
       const graphEnabled = boolArg(args, "graph") ?? process.env.AX_GRAPH !== "0";
       const persistLabels = boolArg(args, "persistLabels") === true;
       const run = (): Promise<DoResult> => {
-        const options: DoOptions & GraphEngineOptions = {
+        const options: DoOptions = {
           ...(goal === undefined ? {} : { goal }),
           ...(steps === undefined ? {} : { steps }),
           ...(aliases === undefined ? {} : { aliases }),
@@ -2645,7 +2638,7 @@ async function callTool(
       const graphEnabled = boolArg(args, "graph") ?? process.env.AX_GRAPH !== "0";
       const persistLabels = boolArg(args, "persistLabels") === true;
       const runFlowLocked = () => {
-        const options: FlowOptions & GraphEngineOptions = {
+        const options: FlowOptions = {
           json: false,
           vars,
           allowPermissions,

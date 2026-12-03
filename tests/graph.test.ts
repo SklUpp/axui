@@ -1255,4 +1255,24 @@ describe("crawler safety", () => {
     const loaded = loadGraphByKeys("test-device", "com.example.app", { dir });
     expect(loaded.edges[0]?.action).toEqual({ kind: "type", gid: "pin" });
   });
+
+  test("noteInput suppresses echoed typed tokens even with persistLabels: true", async () => {
+    const dir = tempDir();
+    const before = tree([node({ key: "0.0", gid: "ok", cls: "android.widget.Button", text: "Continue", clickable: true })], "a");
+    const after = tree(
+      [
+        node({ key: "0.0", gid: "echo", cls: "android.widget.Button", text: "Hi secret42", clickable: true }),
+        node({ key: "0.1", gid: "save", cls: "android.widget.Button", text: "Save", clickable: true }),
+      ],
+      "b",
+    );
+    const client = machineClient({ pkg: "com.example.app", states: { a: before }, initial: "a" });
+    const rec = createGraphRecorder(client, { dir, deviceKey: "test-device", persistLabels: true });
+    rec.noteInput("secret42");
+    await rec.recordTransition(before, after, { action: "type", gid: "pin" });
+    const loaded = loadGraphByKeys("test-device", "com.example.app", { dir });
+    const screenB = loaded.screens.find((s) => s.id !== loaded.screens[0]?.id) ?? loaded.screens[1];
+    expect(screenB?.labels).toEqual(["Save"]);
+    expect(screenB?.nodes.find((n) => n.gid === "echo")?.label).toBeUndefined();
+  });
 });
