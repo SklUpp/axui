@@ -1934,6 +1934,17 @@ describe("ax graph", () => {
     expect(fake.state.opLog).toContain("apps");
   });
 
+  test("a local app graph still reads when the bridge rejects auth", async () => {
+    const fake = await bridge();
+    const { env } = graphEnv(fixture());
+    const result = await runCli(
+      ["graph", "screens", "--app", PKG, "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: "wrong-token" },
+    );
+    expect(result.code).toBe(0);
+    expect(list(obj(JSON.parse(result.stdout)).screens)).toHaveLength(2);
+  });
+
   test("a flag swallowed as a value is a usage error", async () => {
     const { env } = graphEnv(fixture());
     const result = await runCli(["graph", "screens", "--app", "--json"], env);

@@ -344,11 +344,20 @@ async function resolveGraphKeys(parsed: ParsedArgv): Promise<GraphKeys> {
     const candidates = entries
       .filter((entry) => entry.pkg === app)
       .sort((a, b) => b.updatedAt - a.updatedAt);
-    const live = await resolveLiveGraphDevice(clientFromEnv());
-    const matched = live === undefined ? undefined : candidates.find((entry) => entry.device === live);
-    if (matched !== undefined) return { device: matched.device, pkg: app, liveDevice: live };
     const latest = candidates[0];
-    if (latest !== undefined) return { device: latest.device, pkg: app };
+    if (latest !== undefined) {
+      let live: string | undefined;
+      try {
+        live = await resolveLiveGraphDevice(clientFromEnv());
+      } catch {
+        live = undefined;
+      }
+      const matched = live === undefined ? undefined : candidates.find((entry) => entry.device === live);
+      return matched !== undefined
+        ? { device: matched.device, pkg: app, liveDevice: live }
+        : { device: latest.device, pkg: app };
+    }
+    const live = await resolveLiveGraphDevice(clientFromEnv());
     const device = live ?? "default";
     return live === undefined ? { device, pkg: app } : { device, pkg: app, liveDevice: live };
   }
