@@ -267,8 +267,8 @@ describe("schema", () => {
     expect(doc.version).toBe(PACKAGE_VERSION);
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
-    expect(names).toHaveLength(22);
-    expect(new Set(names).size).toBe(22);
+    expect(names).toHaveLength(23);
+    expect(new Set(names).size).toBe(23);
     expect([...names].sort()).toEqual(
       [
         "act",
@@ -280,6 +280,7 @@ describe("schema", () => {
         "disable",
         "doctor",
         "flow",
+        "graph",
         "help",
         "init",
         "inspect",

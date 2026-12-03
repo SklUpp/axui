@@ -56,7 +56,19 @@ import { analyzeScreen, renderAnalyze } from "./analyze.ts";
 import { doPublic, runDo, summarizeDo, type DoResult, type UntilCondition } from "./do.ts";
 import { AmbiguousError, candidateViews, failureShotFile, resolveCandidates } from "./recover.ts";
 import { SCHEMA, canonicalCode, exitCodeFor } from "./schema.ts";
+import {
+  buildGraph,
+  findInGraph,
+  listGraphs,
+  listScreens,
+  loadGraphByKeys,
+  pruneGraphs,
+  resolveAppVersion,
+  shortestPath,
+  showScreen,
+} from "./graph.ts";
 import { buildScreen, renderScreen, toBriefNode } from "./screen.ts";
+import { sanitizeDeviceText } from "./safety.ts";
 import { AxSelect, shorthandSelector, treeContainsText } from "./select.ts";
 import type {
   ActAction,
@@ -71,6 +83,7 @@ import type {
   Event,
   Flow,
   FlowStep,
+  GraphFile,
   KeyName,
   LockState,
   ScrollDirection,
@@ -239,6 +252,318 @@ async function cmdInit(rest: string[]): Promise<number> {
   saveConfig({ url: DEFAULT_URL, token: "" });
   log(`config created at ${configPath()}`);
   return 0;
+}
+
+const MAX_GRAPH_AGE_MS = 3650 * 86_400_000;
+
+const GRAPH_FLAG_TOKENS = new Set(
+  (SCHEMA.commands.find((command) => command.name === "graph")?.flags ?? []).map((flag) => `--${flag.name}`),
+);
+GRAPH_FLAG_TOKENS.add("--help");
+GRAPH_FLAG_TOKENS.add("-h");
+
+/** `--older-than` is milliseconds bare, or suffixed Nd/Nh/Nm/Nms. */
+function graphAgeMs(raw: string): number {
+  const match = /^(\d+(?:\.\d+)?)(ms|d|h|m)?$/i.exec(raw.trim());
+  if (!match) throw new UsageError("--older-than expects milliseconds or Nd/Nh/Nm/Nms");
+  const factor = { ms: 1, d: 86_400_000, h: 3_600_000, m: 60_000 }[
+    (match[2]?.toLowerCase() ?? "ms") as "ms" | "d" | "h" | "m"
+  ];
+  const ms = Number(match[1]) * factor;
+  if (!Number.isFinite(ms) || ms > MAX_GRAPH_AGE_MS || !Number.isSafeInteger(Math.round(ms))) {
+    throw new UsageError("--older-than is too large (max 3650d)");
+  }
+  return Math.round(ms);
+}
+
+/** Non-empty flag value; blank values and swallowed flags are usage errors. */
+function graphFlag(parsed: ParsedArgv, name: string): string | undefined {
+  const value = flagValue(parsed.flags, name);
+  if (value === undefined) return undefined;
+  if (value.trim() === "" || GRAPH_FLAG_TOKENS.has(value.split("=")[0] ?? value)) {
+    throw new UsageError(`--${name} needs a value`);
+  }
+  return value;
+}
+
+interface GraphKeys {
+  device: string;
+  pkg: string;
+  /** Device key resolved from the live bridge; only then is a version trusted. */
+  liveDevice?: string;
+}
+
+/** Reads a graph, resolving appVersion only for a device discovered live. */
+async function loadGraphForRead(keys: GraphKeys): Promise<GraphFile> {
+  let appVersion: string | undefined;
+  if (keys.liveDevice !== undefined && keys.liveDevice === keys.device) {
+    try {
+      appVersion = await resolveAppVersion(clientFromEnv(), keys.pkg, { timeoutMs: 600 });
+    } catch {
+      appVersion = undefined;
+    }
+  }
+  return loadGraphByKeys(keys.device, keys.pkg, appVersion === undefined ? {} : { appVersion });
+}
+
+/** Device key from a live bridge; auth/timeouts propagate, offline returns undefined. */
+async function resolveLiveGraphDevice(client: BridgeClient): Promise<string | undefined> {
+  let health;
+  try {
+    health = await client.health(600);
+  } catch (err) {
+    if (err instanceof BridgeError) {
+      const code = canonicalCode(err.code);
+      if (code === "unauthorized") throw err;
+      if (code === "unreachable" || code === "no_bridge") {
+        if (exitCodeFor(err.code, err.message) !== 4 && !/timed?\s*out|timeout/i.test(err.message)) return undefined;
+      }
+    }
+    throw err;
+  }
+  const agent = health.agent;
+  const brand = typeof agent.brand === "string" && agent.brand !== "" ? agent.brand : agent.manufacturer;
+  const model = typeof agent.model === "string" ? agent.model : "";
+  const sdk = typeof agent.sdk === "number" && Number.isFinite(agent.sdk) ? `sdk${agent.sdk}` : "";
+  const key = [brand, model, sdk].filter((part) => typeof part === "string" && part !== "").join("-");
+  const cleaned = key.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
+  return cleaned === "" ? undefined : cleaned.slice(0, 80).replace(/[-.]+$/g, "") || undefined;
+}
+
+/**
+ * Resolves `(device, pkg)` offline from flags and recorded graphs, contacting
+ * the bridge only when the device or foreground app is not derivable locally.
+ */
+async function resolveGraphKeys(parsed: ParsedArgv): Promise<GraphKeys> {
+  const app = graphFlag(parsed, "app");
+  const deviceFlag = graphFlag(parsed, "device");
+  // Both supplied: never touch the bridge, so explicit offline reads stay offline.
+  if (app !== undefined && deviceFlag !== undefined) return { device: deviceFlag, pkg: app };
+  const entries = listGraphs();
+  if (app !== undefined) {
+    const candidates = entries
+      .filter((entry) => entry.pkg === app)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const latest = candidates[0];
+    if (latest !== undefined) {
+      let live: string | undefined;
+      try {
+        live = await resolveLiveGraphDevice(clientFromEnv());
+      } catch {
+        live = undefined;
+      }
+      const matched = live === undefined ? undefined : candidates.find((entry) => entry.device === live);
+      return matched !== undefined
+        ? { device: matched.device, pkg: app, liveDevice: live }
+        : { device: latest.device, pkg: app };
+    }
+    const live = await resolveLiveGraphDevice(clientFromEnv());
+    const device = live ?? "default";
+    return live === undefined ? { device, pkg: app } : { device, pkg: app, liveDevice: live };
+  }
+  if (deviceFlag !== undefined) {
+    const forDevice = entries.filter((entry) => entry.device === deviceFlag);
+    const only = forDevice[0];
+    if (only !== undefined && forDevice.length === 1) return { device: deviceFlag, pkg: only.pkg };
+  }
+  const client = clientFromEnv();
+  const pkg = (await currentApp(client)).pkg;
+  if (deviceFlag !== undefined) return { device: deviceFlag, pkg };
+  const live = await resolveLiveGraphDevice(client);
+  const device = live ?? "default";
+  return live === undefined ? { device, pkg } : { device, pkg, liveDevice: live };
+}
+
+async function cmdGraph(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertCommandFlags("graph", parsed.flags);
+  const sub = parsed.positionals[0];
+  const json = hasFlag(parsed.flags, "json");
+  const accept = (allowed: readonly string[]): void => {
+    for (const flag of parsed.flags) {
+      if (!allowed.includes(flag.name)) {
+        throw new UsageError(`graph ${sub} does not accept --${flag.name}`);
+      }
+    }
+  };
+  const noExtra = (maxPositionals: number): void => {
+    const extra = parsed.positionals[maxPositionals + 1];
+    if (extra !== undefined) throw new UsageError(`unexpected argument ${extra}`);
+  };
+  const READ_FLAGS = ["app", "device", "json"] as const;
+
+  if (sub === "screens") {
+    accept(READ_FLAGS);
+    noExtra(0);
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const graph = await loadGraphForRead(keys);
+    const screens = listScreens(graph);
+    if (json) out(JSON.stringify({ ok: true, device, pkg, screens }) + "\n");
+    else if (screens.length === 0) {
+      log(`no screens for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
+    } else {
+      for (const screen of screens) {
+        const activity = screen.activity === "" ? "-" : sanitizeDeviceText(screen.activity);
+        log(`${sanitizeDeviceText(screen.id)}  ${activity}  nodes=${screen.nodes.length}  labels=${screen.labels.length}  seen=${screen.seen}`);
+      }
+    }
+    return 0;
+  }
+
+  if (sub === "show") {
+    accept(READ_FLAGS);
+    noExtra(1);
+    const screenId = parsed.positionals[1];
+    if (screenId === undefined) throw new UsageError("graph show needs a screen id");
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const screen = showScreen(await loadGraphForRead(keys), screenId);
+    if (screen === undefined) {
+      throw new OpError("not_found", `no screen ${sanitizeDeviceText(screenId)} for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
+    }
+    if (json) out(JSON.stringify({ ok: true, device, pkg, screen }) + "\n");
+    else {
+      const activity = screen.activity === "" ? "-" : sanitizeDeviceText(screen.activity);
+      log(`${sanitizeDeviceText(screen.id)}  ${activity}  fingerprint=${sanitizeDeviceText(screen.fingerprint)}`);
+      for (const node of screen.nodes) {
+        const id = node.id === "" ? "" : ` id=${sanitizeDeviceText(node.id)}`;
+        const label = node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`;
+        const depth = Math.max(0, Math.min(20, Math.trunc(node.depth)));
+        log(`${"  ".repeat(depth)}${sanitizeDeviceText(node.role)} ${sanitizeDeviceText(node.gid)}${id}${label}`);
+      }
+    }
+    return 0;
+  }
+
+  if (sub === "find") {
+    accept(READ_FLAGS);
+    noExtra(1);
+    const query = parsed.positionals[1];
+    if (query === undefined || query.trim() === "") throw new UsageError("graph find needs a query");
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const hits = findInGraph(await loadGraphForRead(keys), query);
+    if (json) out(JSON.stringify({ ok: true, device, pkg, hits }) + "\n");
+    else if (hits.length === 0) log(`no matches for ${JSON.stringify(query)} in ${sanitizeDeviceText(pkg)}`);
+    else {
+      for (const hit of hits) {
+        const node = hit.node;
+        const match = node === undefined
+          ? "(screen)"
+          : `${sanitizeDeviceText(node.role)} ${sanitizeDeviceText(node.gid)}${node.id === "" ? "" : ` id=${sanitizeDeviceText(node.id)}`}${node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`}`;
+        log(`${sanitizeDeviceText(hit.screenId)}  ${sanitizeDeviceText(hit.matched)}  ${match}`);
+      }
+    }
+    return 0;
+  }
+
+  if (sub === "path") {
+    accept(["app", "device", "from", "json"]);
+    noExtra(1);
+    const target = parsed.positionals[1];
+    if (target === undefined || target.trim() === "") throw new UsageError("graph path needs a target screen id or query");
+    const from = graphFlag(parsed, "from");
+    if (from === undefined) throw new UsageError("graph path needs --from <screen-id>");
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const graph = await loadGraphForRead(keys);
+    if (showScreen(graph, from) === undefined) {
+      throw new OpError("not_found", `no screen ${sanitizeDeviceText(from)} for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
+    }
+    const steps = shortestPath(graph, from, target);
+    const message = `no verified path from ${sanitizeDeviceText(from)} to ${JSON.stringify(target)}`;
+    if (steps === null) {
+      if (json) {
+        out(JSON.stringify({ ok: false, code: "not_found", error: message, found: false }) + "\n");
+        return 1;
+      }
+      throw new OpError("not_found", message);
+    }
+    if (json) out(JSON.stringify({ ok: true, found: true, device, pkg, from, target, steps }) + "\n");
+    else if (steps.length === 0) log(`already at ${sanitizeDeviceText(from)}`);
+    else {
+      steps.forEach((step, index) => {
+        const guards = step.guards.length === 0
+          ? ""
+          : `  guards=${step.guards.map(sanitizeDeviceText).join(",")}`;
+        log(`${index + 1}. ${step.action.kind} ${sanitizeDeviceText(step.from)} -> ${sanitizeDeviceText(step.to)}${guards}`);
+      });
+    }
+    return 0;
+  }
+
+  if (sub === "prune") {
+    accept(["app", "device", "older-than", "json"]);
+    noExtra(0);
+    const older = flagValue(parsed.flags, "older-than");
+    if (older === "") throw new UsageError("--older-than needs a value");
+    const deviceKey = graphFlag(parsed, "device");
+    const pkg = graphFlag(parsed, "app");
+    const result = pruneGraphs({
+      ...(deviceKey === undefined ? {} : { deviceKey }),
+      ...(pkg === undefined ? {} : { pkg }),
+      ...(older === undefined ? {} : { olderThanMs: graphAgeMs(older) }),
+    });
+    const errors = result.errors ?? [];
+    if (json) {
+      out(JSON.stringify({
+        ...result,
+        ok: errors.length === 0,
+        ...(errors.length === 0 ? {} : { code: "internal", error: errors.join("; ") }),
+      }) + "\n");
+    } else {
+      log(`pruned ${result.files} graph(s): ${result.removedScreens} screens, ${result.removedEdges} edges, ${result.removedFiles} file(s)`);
+      for (const error of errors) log(`  ${sanitizeDeviceText(error)}`);
+    }
+    return errors.length === 0 ? 0 : 1;
+  }
+
+  if (sub === "build") {
+    accept(["app", "device", "max-screens", "max-actions", "timeout", "allow-toggles", "persist-labels", "json"]);
+    noExtra(1);
+    const appFlag = graphFlag(parsed, "app");
+    const positional = parsed.positionals[1];
+    if (positional !== undefined && appFlag !== undefined && positional !== appFlag) {
+      throw new UsageError("graph build: positional app and --app disagree");
+    }
+    const app = positional ?? appFlag;
+    const deviceKey = graphFlag(parsed, "device");
+    const maxScreens = intFlag(parsed.flags, "max-screens", 20) ?? 20;
+    if (maxScreens < 1) throw new UsageError("--max-screens must be >= 1");
+    const maxActions = intFlag(parsed.flags, "max-actions", 60) ?? 60;
+    if (maxActions < 1) throw new UsageError("--max-actions must be >= 1");
+    const timeoutMs = intFlag(parsed.flags, "timeout", 60000) ?? 60000;
+    if (timeoutMs < 1) throw new UsageError("--timeout must be >= 1");
+    const warnings: string[] = [];
+    const result = await buildGraph(clientFromEnv(), {
+      ...(app === undefined ? {} : { app }),
+      ...(deviceKey === undefined ? {} : { deviceKey }),
+      maxScreens,
+      maxActions,
+      timeoutMs,
+      allowToggles: hasFlag(parsed.flags, "allow-toggles"),
+      persistLabels: hasFlag(parsed.flags, "persist-labels"),
+      onWarn: (message) => warnings.push(message),
+    });
+    if (!result.saved) {
+      result.failures.push({ reason: "graph file was not written" });
+      for (const warning of warnings) result.failures.push({ reason: warning });
+    }
+    if (json) out(JSON.stringify({ ok: result.saved, ...result }) + "\n");
+    else {
+      log(`built ${sanitizeDeviceText(result.pkg) || "(unknown)"}: ${result.screens} screens, ${result.edges} edges, ${result.skipped} skipped`);
+      for (const failure of result.failures) {
+        const target = failure.label === undefined ? "" : ` ${sanitizeDeviceText(failure.label)}`;
+        log(`  ${sanitizeDeviceText(failure.reason)}${target}`);
+      }
+      if (!result.saved) log("graph: not saved");
+    }
+    return result.saved ? 0 : 1;
+  }
+
+  if (sub === undefined) throw new UsageError("graph needs screens, show, find, path, prune, or build");
+  throw new UsageError(`graph expects screens, show, find, path, prune, or build, got ${JSON.stringify(sub)}`);
 }
 
 async function cmdConnect(rest: string[]): Promise<number> {
@@ -827,6 +1152,11 @@ function eventSignature(data: Record<string, unknown>): string {
 
 /** Flow subcommands narrow the catalog's union; each set stays a subset of it. */
 const FLOW_FLAGS = schemaFlagNames("flow");
+const FLOW_BOOLEAN_FLAGS = new Set(
+  (SCHEMA.commands.find((command) => command.name === "flow")?.flags ?? [])
+    .filter((flag) => flag.type === "boolean")
+    .map((flag) => flag.name),
+);
 const FLOW_RUN_FLAGS = FLOW_FLAGS.filter((name) => !["o", "output", "duration", "force"].includes(name));
 const FLOW_RECORD_FLAGS = FLOW_FLAGS.filter((name) => ["o", "output", "duration", "json"].includes(name));
 const FLOW_SCAFFOLD_FLAGS = FLOW_FLAGS.filter((name) => ["o", "output", "force", "json"].includes(name));
@@ -1769,6 +2099,8 @@ interface FlowOptions {
   hudSignals?: boolean;
   allowPermissions?: boolean;
   timeoutMs?: number;
+  graph?: boolean;
+  persistLabels?: boolean;
 }
 
 interface FlowModule {
@@ -1842,6 +2174,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
     for (const flag of parsed.flags) {
       if (!allowed.includes(flag.name)) continue;
       if (flag.value === true) tokens.push(`--${flag.name}`);
+      else if (FLOW_BOOLEAN_FLAGS.has(flag.name)) tokens.push(`--${flag.name}=${flag.value}`);
       else tokens.push(`--${flag.name}`, flag.value);
     }
     return tokens;
@@ -1909,7 +2242,13 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
   // Input lock is opt-in: --lock blocks user touches for the run.
   const lock = hasFlag(parsed.flags, "lock") && !hasFlag(parsed.flags, "no-lock");
   const hud = !hasFlag(parsed.flags, "no-hud") && hasFlag(parsed.flags, "hud");
-  const opts: FlowOptions = {
+  // Recording defaults on unless AX_GRAPH=0; --no-graph wins over --graph.
+  const graphEnabled = hasFlag(parsed.flags, "no-graph")
+    ? false
+    : hasFlag(parsed.flags, "graph")
+      ? true
+      : process.env.AX_GRAPH !== "0";
+  const opts = {
     json: hasFlag(parsed.flags, "json"),
     vars,
     ...(journal === undefined ? {} : { journal }),
@@ -1922,11 +2261,12 @@ async function cmdFlowRun(rest: string[]): Promise<number> {
     hudSignals: hud,
     allowPermissions: hasFlag(parsed.flags, "allow-permissions"),
     ...(hasFlag(parsed.flags, "no-dismiss") ? { allowDismiss: false } : {}),
+    graph: graphEnabled,
+    ...(hasFlag(parsed.flags, "persist-labels") ? { persistLabels: true } : {}),
   };
-  const run = (): Promise<number> => mod.runFlow(client, file, opts);
   const code = lock
-    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
-    : await run();
+    ? await withLock(client, { ...lockNotes(), signals: !hud }, () => mod.runFlow(client, file, opts))
+    : await mod.runFlow(client, file, opts);
   return Number.isInteger(code) ? code : 0;
 }
 
@@ -2036,7 +2376,13 @@ async function cmdAuto(rest: string[]): Promise<number> {
   // The HUD is opt-in: a short run must not flash a second overlay.
   const hud = !dryRun && !hasFlag(parsed.flags, "no-hud") && hasFlag(parsed.flags, "hud");
   const client = clientFromEnv();
-  const run = (): Promise<DoResult> => runDo(client, {
+  // Recording defaults on unless AX_GRAPH=0; --no-graph wins over --graph.
+  const graphEnabled = hasFlag(parsed.flags, "no-graph")
+    ? false
+    : hasFlag(parsed.flags, "graph")
+      ? true
+      : process.env.AX_GRAPH !== "0";
+  const runOpts = {
     goal,
     dryRun,
     timeoutMs,
@@ -2062,10 +2408,12 @@ async function cmdAuto(rest: string[]): Promise<number> {
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
     ...(sid === undefined ? {} : { sid }),
     ...(nodeKey === undefined ? {} : { node: nodeKey }),
-  });
+    graph: graphEnabled,
+    ...(hasFlag(parsed.flags, "persist-labels") ? { persistLabels: true } : {}),
+  };
   const result = lock && !dryRun
-    ? await withLock(client, { ...lockNotes(), signals: !hud }, run)
-    : await run();
+    ? await withLock(client, { ...lockNotes(), signals: !hud }, () => runDo(client, runOpts))
+    : await runDo(client, runOpts);
   if (result.code === "aborted" && hasFlag(parsed.flags, "json")) log("aborted by user");
   let shotPath: string | undefined;
   if (result.exitCode !== 0 && hasFlag(parsed.flags, "shot-on-fail")) {
@@ -2175,6 +2523,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdAuto(rest);
     case "flow":
       return cmdFlow(rest);
+    case "graph":
+      return cmdGraph(rest);
     case "script":
       return cmdScript(rest);
     case "screenshot":

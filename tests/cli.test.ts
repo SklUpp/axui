@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { saveGraph } from "../src/graph.ts";
+import type { GraphFile } from "../src/types.ts";
 import {
   PKG,
   SERVICE_PKG,
@@ -1729,5 +1731,294 @@ describe("ax auto until shorthand and multi-attempt retry", () => {
     const doc = obj(JSON.parse(result.stdout));
     expect(doc.ok).toBe(true);
     expect(doc.text).toBe("Login");
+  });
+});
+
+describe("ax graph", () => {
+  function fixture(ageMs = 0): GraphFile {
+    const lastSeen = Date.now() - ageMs;
+    return {
+      schema: 1,
+      device: "dev-a",
+      pkg: PKG,
+      updatedAt: lastSeen,
+      screens: [
+        {
+          id: "screen01",
+          fingerprint: "fp1",
+          pkg: PKG,
+          activity: `${PKG}/.Main`,
+          windowType: 0,
+          labels: ["Home"],
+          nodes: [{
+            gid: "111111111111",
+            role: "button",
+            cls: "android.widget.Button",
+            id: "go",
+            label: "Go",
+            clickable: true,
+            longClickable: false,
+            scrollable: false,
+            editable: false,
+            depth: 1,
+          }],
+          seen: 1,
+          lastSeen,
+        },
+        {
+          id: "screen02",
+          fingerprint: "fp2",
+          pkg: PKG,
+          activity: `${PKG}/.Main`,
+          windowType: 0,
+          labels: ["Settings"],
+          nodes: [{
+            gid: "222222222222",
+            role: "text",
+            cls: "android.widget.TextView",
+            id: "title",
+            label: "Settings",
+            clickable: false,
+            longClickable: false,
+            scrollable: false,
+            editable: false,
+            depth: 1,
+          }],
+          seen: 1,
+          lastSeen,
+        },
+      ],
+      edges: [{
+        from: "screen01",
+        to: "screen02",
+        action: { kind: "click", gid: "111111111111" },
+        seen: 1,
+        ok: 1,
+        lastSeen,
+      }],
+    };
+  }
+
+  function graphEnv(graph?: GraphFile): { env: Record<string, string | undefined>; dir: string } {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-cli-"));
+    if (graph !== undefined) saveGraph(graph, { dir, persistLabels: true });
+    return {
+      dir,
+      env: {
+        ...BASE_ENV,
+        AX_GRAPH_DIR: dir,
+        AX_URL: "http://127.0.0.1:9",
+        AX_TOKEN: "offline",
+        AX_CONFIG_DIR: mkdtempSync(join(tmpdir(), "axui-test-")),
+      },
+    };
+  }
+
+  test("screens, show, find, and path read a stored graph offline", async () => {
+    const { env } = graphEnv(fixture());
+    const common = ["--app", PKG, "--device", "dev-a", "--json"];
+
+    const screens = await runCli(["graph", "screens", ...common], env);
+    expect(screens.code).toBe(0);
+    const screensDoc = obj(JSON.parse(screens.stdout));
+    expect(screensDoc.ok).toBe(true);
+    expect(list(screensDoc.screens)).toHaveLength(2);
+
+    const show = await runCli(["graph", "show", "screen01", ...common], env);
+    expect(show.code).toBe(0);
+    const showDoc = obj(JSON.parse(show.stdout));
+    expect(obj(showDoc.screen).id).toBe("screen01");
+    expect(list(obj(showDoc.screen).nodes)).toHaveLength(1);
+
+    const find = await runCli(["graph", "find", "Settings", ...common], env);
+    expect(find.code).toBe(0);
+    const findDoc = obj(JSON.parse(find.stdout));
+    expect(findDoc.ok).toBe(true);
+    expect(list(findDoc.hits).length).toBeGreaterThan(0);
+
+    const path = await runCli(["graph", "path", "screen02", "--from", "screen01", ...common], env);
+    expect(path.code).toBe(0);
+    const pathDoc = obj(JSON.parse(path.stdout));
+    expect(pathDoc.ok).toBe(true);
+    expect(pathDoc.found).toBe(true);
+    const steps = list(pathDoc.steps);
+    expect(steps).toHaveLength(1);
+    expect(obj(steps[0]).to).toBe("screen02");
+
+    const already = await runCli(["graph", "path", "screen01", "--from", "screen01", ...common], env);
+    expect(already.code).toBe(0);
+    const alreadyDoc = obj(JSON.parse(already.stdout));
+    expect(alreadyDoc.found).toBe(true);
+    expect(list(alreadyDoc.steps)).toHaveLength(0);
+  });
+
+  test("show and path report not_found for an unknown screen", async () => {
+    const { env } = graphEnv(fixture());
+    const common = ["--app", PKG, "--device", "dev-a", "--json"];
+    const show = await runCli(["graph", "show", "missing", ...common], env);
+    expect(show.code).toBe(1);
+    expect(obj(JSON.parse(show.stdout)).code).toBe("not_found");
+
+    const path = await runCli(["graph", "path", "screen02", "--from", "missing", ...common], env);
+    expect(path.code).toBe(1);
+    expect(obj(JSON.parse(path.stdout)).code).toBe("not_found");
+
+    const missingTarget = await runCli(["graph", "path", "missing-query", "--from", "screen01", ...common], env);
+    expect(missingTarget.code).toBe(1);
+    const missingDoc = obj(JSON.parse(missingTarget.stdout));
+    expect(missingDoc.code).toBe("not_found");
+    expect(missingDoc.found).toBe(false);
+  });
+
+  test("prune drops stale screens and edges", async () => {
+    const { env } = graphEnv(fixture(10 * 86_400_000));
+    const result = await runCli(
+      ["graph", "prune", "--app", PKG, "--device", "dev-a", "--older-than", "1d", "--json"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.removedEdges).toBe(1);
+    expect(doc.removedScreens).toBe(2);
+  });
+
+  test("prune treats a bare --older-than as milliseconds", async () => {
+    const { env } = graphEnv(fixture(10 * 86_400_000));
+    const result = await runCli(
+      ["graph", "prune", "--app", PKG, "--device", "dev-a", "--older-than", "1000", "--json"],
+      env,
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.removedEdges).toBe(1);
+    expect(doc.removedScreens).toBe(2);
+  });
+
+  test("bridge errors are not masked as not_found", async () => {
+    const { env } = graphEnv(fixture());
+    const result = await runCli(["graph", "screens", "--json"], env);
+    expect(result.code).toBe(3);
+    expect(obj(JSON.parse(result.stdout)).code).toBe("unreachable");
+  });
+
+  test("offline device keys never borrow a connected bridge version", async () => {
+    const fake = await bridge();
+    const { env } = graphEnv({ ...fixture(), appVersion: "stale" });
+    const liveEnv = { ...env, AX_URL: fake.url, AX_TOKEN: fake.token };
+
+    const explicit = await runCli(
+      ["graph", "screens", "--app", PKG, "--device", "dev-a", "--json"],
+      liveEnv,
+    );
+    expect(explicit.code).toBe(0);
+    expect(list(obj(JSON.parse(explicit.stdout)).screens)).toHaveLength(2);
+
+    const deviceOnly = await runCli(["graph", "screens", "--device", "dev-a", "--json"], liveEnv);
+    expect(deviceOnly.code).toBe(0);
+    expect(list(obj(JSON.parse(deviceOnly.stdout)).screens)).toHaveLength(2);
+    expect(fake.state.opLog).not.toContain("apps");
+  });
+
+  test("a matching live device invalidates the cached app version", async () => {
+    const fake = await bridge();
+    const device = "google-fake-2109119DG-sdk31";
+    const { env } = graphEnv({ ...fixture(), device, appVersion: "stale" });
+    const result = await runCli(
+      ["graph", "screens", "--app", PKG, "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(result.code).toBe(0);
+    expect(list(obj(JSON.parse(result.stdout)).screens)).toHaveLength(0);
+    expect(fake.state.opLog).toContain("apps");
+  });
+
+  test("a local app graph still reads when the bridge rejects auth", async () => {
+    const fake = await bridge();
+    const { env } = graphEnv(fixture());
+    const result = await runCli(
+      ["graph", "screens", "--app", PKG, "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: "wrong-token" },
+    );
+    expect(result.code).toBe(0);
+    expect(list(obj(JSON.parse(result.stdout)).screens)).toHaveLength(2);
+  });
+
+  test("a flag swallowed as a value is a usage error", async () => {
+    const { env } = graphEnv(fixture());
+    const result = await runCli(["graph", "screens", "--app", "--json"], env);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("--app needs a value");
+  });
+
+  test("human output strips device control characters", async () => {
+    const graph = fixture();
+    graph.screens[0]!.activity = "Main\u0007\nInjected";
+    graph.screens[0]!.nodes[0]!.label = "Go\u0007";
+    const { env } = graphEnv(graph);
+    const result = await runCli(["graph", "show", "screen01", "--app", PKG, "--device", "dev-a"], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("\u0007");
+    expect(result.stderr).not.toContain("\nInjected");
+  });
+
+  test("build crawls the bridge and saves a graph", async () => {
+    const fake = await bridge();
+    const { env, dir } = graphEnv();
+    const result = await runCli(
+      ["graph", "build", PKG, "--max-screens", "1", "--max-actions", "1", "--timeout", "8000", "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    expect(doc.ok).toBe(true);
+    expect(doc.pkg).toBe(PKG);
+    expect(doc.saved).toBe(true);
+    expect(readdirSync(dir).some((name) => name.endsWith(".json"))).toBe(true);
+  }, 20000);
+
+  test("auto --no-graph records nothing", async () => {
+    const fake = await bridge();
+    const { env, dir } = graphEnv();
+    const result = await runCli(
+      ["auto", "wait 10", "--no-graph", "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(result.code).toBe(0);
+    expect(readdirSync(dir)).toHaveLength(0);
+  }, 20000);
+});
+
+describe("ax flow boolean forwarding", () => {
+  test("--persist-labels=false is not forwarded as a positional", async () => {
+    const fake = await bridge();
+    const env = { ...envFor(fake), AX_GRAPH_DIR: mkdtempSync(join(tmpdir(), "axui-graph-cli-")) };
+    const file = join(mkdtempSync(join(tmpdir(), "axui-flow-")), "flow.json");
+    writeFileSync(file, JSON.stringify({ steps: [{ log: "ok" }] }));
+    const result = await runCli(["flow", "run", file, "--persist-labels=false"], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("unexpected argument");
+  }, 20000);
+});
+
+describe("ax schema catalog", () => {
+  test("lists graph plus 23 commands with recording flags", async () => {
+    const fake = await bridge();
+    const result = await runCli(["schema"], envFor(fake));
+    expect(result.code).toBe(0);
+    const doc = obj(JSON.parse(result.stdout));
+    const commands = list(doc.commands).map(obj);
+    expect(commands).toHaveLength(23);
+    const graph = commands.find((command) => command.name === "graph");
+    expect(graph).toBeDefined();
+    const graphFlags = list(graph?.flags).map(obj).map((flag) => String(flag.name));
+    expect(graphFlags).toEqual(expect.arrayContaining([
+      "app", "device", "from", "older-than", "max-screens", "max-actions",
+      "timeout", "allow-toggles", "persist-labels", "json",
+    ]));
+    const auto = commands.find((command) => command.name === "auto");
+    const autoFlags = list(auto?.flags).map(obj).map((flag) => String(flag.name));
+    expect(autoFlags).toEqual(expect.arrayContaining(["graph", "no-graph", "persist-labels"]));
   });
 });
