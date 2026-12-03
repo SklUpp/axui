@@ -350,6 +350,21 @@ export const SCHEMA: SchemaDoc = {
       output: "both",
     },
     {
+      name: "apk",
+      summary: "Build or read a static APK index: package version, locale strings, and translations by resource id.",
+      usage:
+        "ax apk index <pkg> [--apk PATH] [--adb SERIAL] [--refresh] [--json] | " +
+        "ax apk translate <pkg> <text> [--apk PATH] [--adb SERIAL] [--refresh] [--json]",
+      mutates: true,
+      flags: [
+        { name: "apk", type: "string", note: "explicit APK path; default ~/.cache/axui/apk/<pkg>/base.apk" },
+        { name: "adb", type: "string", note: "serial used for pm path/pull" },
+        { name: "refresh", type: "boolean", note: "ignore the cache and rebuild the index" },
+        JSON_FLAG,
+      ],
+      output: "both",
+    },
+    {
       name: "lock",
       summary: "Block user touches with a full-screen overlay, or report/unlock it.",
       usage: "ax lock on|off [--message S] [--timeout 60000] [--json]",

@@ -19,6 +19,7 @@ import {
 } from "./args.ts";
 import { BridgeClient, BridgeError, clientFromEnv } from "./client.ts";
 import { DEFAULT_URL, configPath, loadConfig, readConfig, saveConfig } from "./config.ts";
+import { defaultApkPath, loadApkIndex, translatePhrase } from "./apk.ts";
 import { runConnect, runDoctor } from "./doctor.ts";
 import {
   OpError,
@@ -93,7 +94,7 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax act --steps '<json|@file|->' [--json] ordered steps (wait pauses locally)
   ax auto "<goal>" [--dry-run] [--keep] [--lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
             [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
-            [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
+            [--no-back] [--no-dismiss] [--allow-permissions] [--explore] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
                                            deterministic executor: open/click/type/wait/swipe/scroll
   ax flow run <flow.json> [--app <pkg|label>] [--lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout N] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
   ax flow record [-o flow.json] [--duration 15000] [--json]
@@ -103,6 +104,10 @@ const USAGE = `ax — control an Android app through the axbridge accessibility 
   ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 10000] [--json]
                                            start app/URI and wait until its window is active
   ax apps [--json]                         launchable packages
+  ax apk index <pkg> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
+                                           static APK index in the default cache; pulls base.apk when needed
+  ax apk translate <pkg> <text> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
+                                           locale strings sharing the resource id of <text>
   ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
   ax disable [--json]                      stop the bridge and disable the accessibility service
   ax watch [--interval 400] [--count N] [--json]
@@ -122,6 +127,52 @@ Act actions: click long type swipe key scroll check uncheck imeEnter paste copy 
 Act verify: --gone <key> --gone-gid G --appear S --verify-pkg P [--timeout 5000]; failure exits 5
 Key names: back home recents notifications quickSettings powerDialog splitScreen volumeUp volumeDown
 Exit codes: 0 ok, 1 device/op error, 2 usage, 3 bridge unreachable/service off, 4 timeout, 5 assertion failed`;
+
+async function cmdApk(rest: string[]): Promise<number> {
+  const parsed = splitArgv(rest);
+  assertFlags(parsed.flags, ["apk", "adb", "refresh", "json"]);
+  const [sub, pkg, text] = parsed.positionals;
+  if (sub === undefined || pkg === undefined) {
+    throw new UsageError("usage: ax apk index <pkg> [--apk PATH] | ax apk translate <pkg> <text>");
+  }
+  const opts = {
+    ...(flagValue(parsed.flags, "apk") === undefined ? {} : { apk: flagValue(parsed.flags, "apk") }),
+    ...(flagValue(parsed.flags, "adb") === undefined ? {} : { adb: flagValue(parsed.flags, "adb") }),
+    refresh: hasFlag(parsed.flags, "refresh"),
+  };
+  if (sub === "index") {
+    const index = loadApkIndex(pkg, opts);
+    if (hasFlag(parsed.flags, "json")) {
+      out(JSON.stringify({
+        ok: true,
+        pkg: index.pkg,
+        versionCode: index.versionCode,
+        versionName: index.versionName,
+        apkPath: index.apkPath,
+        resources: index.resources.length,
+        index: defaultApkPath(pkg).replace(/base\.apk$/, "index.json"),
+      }) + "\n");
+    } else {
+      log(`indexed ${index.pkg} ${index.versionName} (${index.versionCode}), ${index.resources.length} string resources`);
+      log(defaultApkPath(pkg).replace(/base\.apk$/, "index.json"));
+    }
+    return 0;
+  }
+  if (sub === "translate") {
+    if (text === undefined) throw new UsageError("usage: ax apk translate <pkg> <text>");
+    const index = loadApkIndex(pkg, opts);
+    const candidates = translatePhrase(index, text);
+    if (hasFlag(parsed.flags, "json")) {
+      out(JSON.stringify({ ok: true, pkg: index.pkg, text, candidates }) + "\n");
+    } else if (candidates.length === 0) {
+      log(`no resource string matched ${JSON.stringify(text)}`);
+    } else {
+      for (const candidate of candidates) log(`${candidate.text}\t(${candidate.locale || "default"}, ${candidate.name})`);
+    }
+    return 0;
+  }
+  throw new UsageError(`unknown apk subcommand: ${sub}`);
+}
 
 const KEY_NAMES: Readonly<Record<string, KeyName>> = {
   back: "back",
@@ -2003,6 +2054,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     "no-back",
     "no-dismiss",
     "allow-permissions",
+    "explore",
     "journal",
     "sid",
     "node",
@@ -2057,6 +2109,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     allowBack: !hasFlag(parsed.flags, "no-back"),
     allowDismiss: !hasFlag(parsed.flags, "no-dismiss"),
     allowPermissions: hasFlag(parsed.flags, "allow-permissions"),
+    explore: hasFlag(parsed.flags, "explore"),
     ...(journal === undefined ? {} : { journal }),
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
     ...(sid === undefined ? {} : { sid }),
@@ -2182,6 +2235,8 @@ async function main(argv: string[]): Promise<number> {
       return cmdOpen(rest);
     case "apps":
       return cmdApps(rest);
+    case "apk":
+      return cmdApk(rest);
     case "lock":
       return cmdLock(rest);
     case "disable":

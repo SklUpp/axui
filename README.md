@@ -16,7 +16,7 @@ Termux: ax ──HTTP 127.0.0.1:9318──▶ axbridge (AccessibilityService)
 curl -fsSL https://raw.githubusercontent.com/SklUpp/axui/main/scripts/install.sh | bash
 # offline / from a checkout:
 bash scripts/install.sh                       # uses the latest GitHub release
-AXUI_TARBALL=/path/axui-0.1.3.tgz bash scripts/install.sh
+AXUI_TARBALL=/path/axui-0.1.6.tgz bash scripts/install.sh
 # or just the package (after npm publication; no APK download):
 bun install -g axui
 ```
@@ -50,7 +50,7 @@ ax auto "open com.android.settings; click Wi-Fi" --json
 ax screenshot --scale 0.5 -o shot.png
 ```
 
-`ax auto` is deterministic: it locates targets in the tree, scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; `--lock` blocks user input for the run; `--shot-on-fail` saves a PNG on failure. `--app` launches first; `--hud` adds a small floating `ax: …` HUD with **Abort**; plain runs show no HUD. Abort stops the run with exit 1 and `code:"aborted"`, removes the HUD, and releases the lock. `--allow-permissions` is off by default; with it off, a recognized system permission dialog stops the run. When set, recovery grants permission dialogs before any BACK/settle for the whole run; this grants real OS permissions, and `--max-actions` still applies.
+`ax auto` is deterministic: it locates targets in the tree; structured `--steps` is language-neutral, while goal verbs are English and target labels are used verbatim., scrolls within limits when needed, and verifies every action. `--dry-run` prints the planned flow without acting; `--lock` blocks user input for the run; `--shot-on-fail` saves a PNG on failure. `--app` launches first; `--hud` adds a small floating `ax: …` HUD with **Abort**; plain runs show no HUD. Abort stops the run with exit 1 and `code:"aborted"`, removes the HUD, and releases the lock. `--explore` opens one drawer or overflow menu when a target is not visible. `--allow-permissions` is off by default; with it off, a recognized system permission dialog stops the run. When set, recovery grants permission dialogs before any BACK/settle for the whole run; this grants real OS permissions, and `--max-actions` still applies.
 
 ## Agents (MCP)
 
@@ -79,11 +79,12 @@ Run `ax help`; the machine-readable catalog is `ax schema`.
 | `ax connect` | Auto-connect: adb forward/install/token import on a PC, loopback probe on Termux; `--json` |
 | `ax inspect` | Screen map; `--full` tree, `--query` search, `--all`, `--windows`, `--wait-idle` |
 | `ax act` | One verified action: click, long, type, swipe, key, scroll, check, focus, wait, gesture; `--steps` for batches (local `wait {ms}` pauses) |
-| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--hud` adds Abort, `--allow-permissions` grants OS permissions |
+| `ax auto` | Deterministic goal executor (open/click/type/wait/scroll); `--app` launches first, `--explore` opens one drawer/menu, `--hud` adds Abort, `--allow-permissions` grants OS permissions |
 | `ax flow run\|record\|scaffold` | JSON flows, recording, skeleton generation; `run --app` launches first, `--allow-permissions` grants OS permissions |
 | `ax script` | Run a Bun script with the UI API |
 | `ax screenshot` | PNG with `--scale` / `--crop x,y,w,h`, JSON geometry |
 | `ax open` / `ax apps` | Launch by package, label, or http(s) URI (`--uri`); list launchable apps |
+| `ax apk index / translate` | Static APK index: default cached base APK, version, locale strings, resource-id translations. ADB only pulls the APK; UI truth stays in axui. |
 | `ax lock on\|off`, `ax disable` | Block input; stop the bridge remotely |
 | `ax status`, `ax doctor` | Health and diagnostics (`--json`) |
 
@@ -101,6 +102,7 @@ Output: human text on stderr, `--json` on stdout. Exit codes: `0` ok, `1` device
 - [docs/PROTOCOL.md](docs/PROTOCOL.md) — HTTP protocol, ops, CLI contract.
 - [docs/SETUP.md](docs/SETUP.md) — device setup and troubleshooting.
 - [docs/DEVICE.md](docs/DEVICE.md) — bridge behavior, foreground service, input lock.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — process model, task runtime, state/cache/language contracts.
 - [docs/MCP.md](docs/MCP.md) — tools and schemas.
 - [docs/FLOW.md](docs/FLOW.md) — flow format, guards, retries.
 - [docs/BENCH.md](docs/BENCH.md) — emulator benchmark.

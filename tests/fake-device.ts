@@ -181,6 +181,8 @@ export interface FakeState {
     | "scopetext"
     | "destructive"
     | "dupgids"
+    | "drawer"
+    | "draweropen"
     | "relaunch";
   fields: Record<string, string>;
   focusedKey: string;
@@ -364,6 +366,21 @@ function welcomeScreen(state: FakeState): UiNode {
     }),
     node({ cls: "android.widget.ImageView", desc: "avatar", bounds: [100, 400, 300, 600] }),
     node({ cls: "android.widget.Button", text: "Logout", clickable: true, bounds: [100, 700, 980, 820] }),
+  ]);
+}
+
+function drawerScreen(open: boolean): UiNode {
+  return node({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+    node({ cls: "android.widget.TextView", text: "Home", bounds: [100, 200, 980, 320] }),
+    node({
+      cls: "android.widget.ImageButton",
+      desc: "More options",
+      clickable: true,
+      bounds: [900, 100, 1050, 250],
+    }),
+    ...(open
+      ? [node({ cls: "android.widget.Button", text: "Wi-Fi", clickable: true, bounds: [100, 400, 980, 520] })]
+      : []),
   ]);
 }
 
@@ -729,7 +746,11 @@ export function buildTree(state: FakeState, visibleOnly = true, includeActions =
                                   ? destructiveScreen()
                                   : state.screen === "dupgids"
                                     ? dupGidScreen()
-                                    : genericScreen(state.pkg);
+                                    : state.screen === "drawer"
+                                      ? drawerScreen(false)
+                                      : state.screen === "draweropen"
+                                        ? drawerScreen(true)
+                                        : genericScreen(state.pkg);
   if (state.delayedNode && Date.now() >= state.delayedNode.readyAt) {
     root.children.push(
       node({ cls: "android.widget.Button", text: state.delayedNode.text, clickable: true, bounds: [100, 1200, 980, 1300] }),
@@ -954,7 +975,11 @@ function expectMatches(n: UiNode, e: Expect | undefined): boolean {
 function tap(state: FakeState, n: UiNode): void {
   state.lastAction = `click:${n.text || n.id || n.cls}`;
   if (n.editable && n.key) state.focusedKey = n.key;
-  if (n.text === "Login") {
+  if (n.desc === "More options") {
+    state.screen = "draweropen";
+  } else if (n.text === "Wi-Fi" && state.screen === "draweropen") {
+    state.screen = "welcome";
+  } else if (n.text === "Login") {
     if (state.fields.username) {
       state.screen = "welcome";
       state.toast = null;

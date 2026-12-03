@@ -82,6 +82,7 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   to: true,
   path: true,
   steps: true,
+  apk: true,
   appear: true,
   gone: true,
 };

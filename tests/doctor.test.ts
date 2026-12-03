@@ -218,13 +218,13 @@ describe("doctor --fix-commands", () => {
     expect(commands(doc.fixCommands).length).toBeGreaterThan(0);
   });
 
-  test("schema lists the flag and still has 21 commands", async () => {
+  test("schema lists the flag and still has 22 commands", async () => {
     const fake = startFakeBridge();
     bridges.push(fake);
     const result = await runCli(["schema"], envFor(fake, TOKEN));
     expect(result.code).toBe(0);
     const doc = obj(JSON.parse(result.stdout));
-    expect(Array.isArray(doc.commands) ? doc.commands.length : -1).toBe(21);
+    expect(Array.isArray(doc.commands) ? doc.commands.length : -1).toBe(22);
     const doctor = (doc.commands as Record<string, unknown>[]).find((command) => command.name === "doctor");
     const flags = doctor?.flags as { name: string }[];
     expect(flags.some((flag) => flag.name === "fix-commands")).toBe(true);

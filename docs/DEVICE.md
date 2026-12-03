@@ -191,6 +191,32 @@ from `shared_prefs/axbridge.xml` through `run-as`; a non-debug APK cannot be rea
 `ax connect` prints the manual `ax pair <token>` instruction. The token is never printed
 by the CLI. `--json` emits one object; progress goes to stderr.
 
+For parallel pipelines, give each device its own host port and config directory; the
+bridge still listens on device port 9318 and `adb forward` maps it:
+
+```sh
+AX_CONFIG_DIR=$HOME/.config/axui-dev1 ax connect --adb SERIAL1 --url http://127.0.0.1:9401
+AX_CONFIG_DIR=$HOME/.config/axui-dev2 ax connect --adb SERIAL2 --url http://127.0.0.1:9402
+AX_CONFIG_DIR=$HOME/.config/axui-dev1 ax inspect --json
+```
+
+`AX_URL`/`AX_TOKEN` override the saved profile, so a wrapper can keep one profile per
+worker. This is transport, not a second backend: actions still require the accessibility
+APK. A direct adb-only tree/tap fallback would be a separate, lossy implementation.
+
+### Static APK index
+
+`ax apk index <pkg>` takes the package name only. Over adb it runs
+`pm path <pkg>`, gets the installed source path such as
+`/data/app/.../base.apk`, and pulls that base APK to the local cache for the
+host-side `aapt2`. The cache path is `~/.cache/axui/apk/<pkg>/base.apk`; `--apk`
+is only an override for a manually supplied file, never required for adb. `ax apk translate
+<pkg> <text>` returns values for the same resource id in other locales, which
+lets a model map the user's language to the label actually rendered without
+hardcoding a language pair. The cache stores package version, APK size, and
+mtime; it is rebuilt when the installed version or APK bytes change, or with
+`--refresh`. Runtime UI truth remains the accessibility tree.
+
 If automatic import is not possible, pair manually:
 
 ```sh

@@ -612,9 +612,14 @@ describe("ax mcp server", () => {
     expect(current.pkg).toBe(PKG);
     expect(typeof current.activity).toBe("string");
     const launched = obj(
-      (await callToolResult(31, "ax_app", { op: "launch", app: "com.android.settings" })).structuredContent,
+      (await callToolResult(31, "ax_app", {
+        op: "launch",
+        app: "com.android.settings",
+        inspect: true,
+      })).structuredContent,
     );
     expect(launched.pkg).toBe("com.android.settings");
+    expect(list(obj(launched.snapshot).nodes).length).toBeGreaterThan(0);
     const checked = obj(
       (await callToolResult(43, "ax_act", {
         action: "check",
@@ -848,8 +853,13 @@ describe("ax mcp server", () => {
       action: "type",
       target: { id: "username" },
       text: dirty,
+      inspect: true,
     });
     expect(typed.isError).toBe(false);
+    const typedDoc = obj(typed.structuredContent);
+    expect(obj(typedDoc.snapshot).pkg).toBe("com.example.app");
+    expect(list(obj(typedDoc.snapshot).nodes).length).toBeGreaterThan(0);
+    expect(list(obj(typedDoc.untrusted).fields)).toContain("snapshot");
 
     const observed = obj((await session.callTool(3, "ax_inspect", {})).structuredContent);
     const nodes = list(observed.nodes).map(obj);
@@ -1471,6 +1481,31 @@ describe("gid targets, single-dump gates, and URI launch", () => {
     expect(fake.state.fields.password).toBe("");
     expect(await session.end()).toBe(0);
   }, 20000);
+
+  test("runDo explores one hidden drawer when the target is not visible", async () => {
+    const fake = await bridge();
+    fake.state.screen = "drawer";
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDo(client, { goal: "нажми Wi-Fi", explore: true });
+    expect(result.ok).toBe(true);
+    expect<string>(fake.state.screen).toBe("welcome");
+    expect(obj(list(result.steps)[0]).warnings).toEqual([
+      'opened hidden container "More options" to find "Wi-Fi"',
+    ]);
+  });
+
+  test("runDo applies exact phrase aliases before matching", async () => {
+    const fake = await bridge();
+    fake.state.screen = "welcome";
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDo(client, {
+      goal: "нажми Выйти",
+      aliases: { "Выйти": "Logout" },
+    });
+    expect(result.ok).toBe(true);
+    expect<string>(fake.state.screen).toBe("login");
+    expect(result.warnings.join(" ")).toContain('"Выйти" -> "Logout"');
+  });
 
   test("ax_auto dry-run does not plan a type step without a safe focused field", async () => {
     const fake = await bridge();

@@ -63,6 +63,8 @@ export interface DoSegment {
 export interface DoOptions {
   goal?: string;
   steps?: unknown;
+  /** Exact phrase aliases applied to segment targets, e.g. RU goal label -> on-screen EN label. */
+  aliases?: Record<string, string>;
   dryRun?: boolean;
   timeoutMs?: number;
   maxScroll?: number;
@@ -84,6 +86,8 @@ export interface DoOptions {
   allowDismiss?: boolean;
   /** Opt-in: tap allow controls on recognized system permission dialogs. */
   allowPermissions?: boolean;
+  /** Opt-in: open a navigation drawer or overflow menu once when the target is not visible. */
+  explore?: boolean;
   journal?: string;
   shotOnFail?: boolean;
   sid?: string;
@@ -553,6 +557,39 @@ function alternativeSelectors(
   return out;
 }
 
+const OPEN_AFFORDANCE =
+  /^(open navigation drawer|navigation drawer|open menu|show menu|more options|overflow menu|menu|меню|ещё|еще|открыть меню)$/i;
+
+/** First visible clickable-looking drawer/overflow affordance, else null. */
+function findOpenAffordance(root: UiNode): UiNode | null {
+  const label = `${root.text ?? ""} ${root.desc ?? ""}`.trim();
+  if (label !== "" && OPEN_AFFORDANCE.test(label) && (root.clickable || root.children.length === 0)) {
+    return root;
+  }
+  for (const child of root.children) {
+    const found = findOpenAffordance(child);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
+/** Clicks one drawer/overflow opener and returns the changed tree, or null when nothing changed. */
+async function openHiddenContainer(
+  client: BridgeClient,
+  tree: TreeInfo,
+  deadline: number,
+  aborted?: () => void,
+): Promise<{ tree: TreeInfo; label: string } | null> {
+  const opener = findOpenAffordance(tree.root);
+  if (opener === null) return null;
+  const label = (opener.desc || opener.text || "").trim();
+  const selector: Selector = opener.text ? [{ text: opener.text }] : [{ desc: opener.desc ?? label }];
+  const before = snapshot(tree);
+  await clickMatch(client, selector, { timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, deadline - Date.now())) });
+  const outcome = await pollForChange(client, before, null, false, deadline, aborted);
+  return outcome.changed ? { tree: outcome.tree, label } : null;
+}
+
 async function locate(
   client: BridgeClient,
   query: string,
@@ -567,11 +604,13 @@ async function locate(
     first?: boolean;
     sid?: string;
     node?: string;
+    explore?: boolean;
     aborted?: () => void;
   },
 ): Promise<Located> {
   const warnings: string[] = [];
   let scrolls = 0;
+  let explored = false;
   let tree = await dumpTree(client);
   for (;;) {
     opts.aborted?.();
@@ -632,6 +671,15 @@ async function locate(
         warnings.push(`alternatives: ${attempts.slice(1).map((attempt) => JSON.stringify(attempt.selector)).join(", ")}`);
       }
       return { tree, attempts, scrolls, warnings };
+    }
+    if (opts.explore === true && !explored) {
+      explored = true;
+      const opened = await openHiddenContainer(client, tree, opts.deadline, opts.aborted);
+      if (opened !== null) {
+        tree = opened.tree;
+        warnings.push(`opened hidden container ${JSON.stringify(opened.label)} to find ${JSON.stringify(query)}`);
+        continue;
+      }
     }
     if (scrolls >= opts.maxScroll) {
       throw new DoAbort(
@@ -789,6 +837,17 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
 
   const steps: DoStepResult[] = [];
   const warnings: string[] = [];
+  const aliases = options.aliases;
+  if (aliases !== undefined) {
+    for (const segment of segments) {
+      const target = segment.target?.trim();
+      if (target === undefined) continue;
+      const mapped = aliases[target];
+      if (mapped === undefined || mapped === target) continue;
+      segment.target = mapped;
+      warnings.push(`alias ${JSON.stringify(target)} -> ${JSON.stringify(mapped)}`);
+    }
+  }
   const errors: string[] = [];
   const flowSteps: FlowStep[] = [];
   const completedSegments: DoSegment[] = [];
@@ -993,6 +1052,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         first: options.first === true,
         ...(options.sid === undefined ? {} : { sid: options.sid }),
         ...(options.node === undefined ? {} : { node: options.node }),
+        explore: options.explore === true,
         aborted: checkAborted,
       };
       switch (segment.action) {

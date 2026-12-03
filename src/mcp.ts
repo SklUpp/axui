@@ -320,6 +320,7 @@ const ACT_SCHEMA = objectSchema(
     candidates: { type: "array", items: CANDIDATE_SCHEMA },
     shotPath: STRING,
     image: IMAGE_SCHEMA,
+    snapshot: OBSERVE_SCHEMA,
     untrusted: UNTRUSTED_SCHEMA,
   },
   ["ok", "action", "verified"],
@@ -390,6 +391,7 @@ const APP_SCHEMA = objectSchema(
       type: "array",
       items: objectSchema({ pkg: STRING, label: STRING }, ["pkg"]),
     },
+    snapshot: OBSERVE_SCHEMA,
     untrusted: UNTRUSTED_SCHEMA,
   },
   ["op"],
@@ -477,20 +479,28 @@ const TOOLS: ToolDef[] = [
       "imeEnter, paste, copy, cut, focus, wait) on a target node or the focused editor. Clicks " +
       "on destructive labels return confirmation_required until retried with confirm:true. A " +
       "supplied verify block is authoritative: an unmet condition returns isError " +
-      "with the observed package/hash and, unless captureOnFail=false, a failure screenshot.",
+      "with the observed package/hash and, unless captureOnFail=false, a failure screenshot. " +
+      "Set inspect:true to append the post-action screen snapshot and skip a second ax_inspect. " +
+      "Set explore:true to open one navigation drawer or overflow menu when a goal target is not visible.",
     inputSchema: objectSchema(
       {
-        action: { type: "string", enum: ACT_ACTIONS },
-        key: STRING,
+        action: { type: "string", enum: ACT_ACTIONS, description: "One action to perform." },
+        key: { ...STRING, description: "Node key or key name for action=key." },
         target: TARGET_SCHEMA,
-        text: STRING,
-        clear: BOOLEAN,
-        direction: { type: "string", enum: [...SWIPE_DIRECTIONS, ...DIRECTIONS] },
+        text: { ...STRING, description: "Text to type; omit to type into the focused editor." },
+        clear: { ...BOOLEAN, description: "Clear the target field before typing." },
+        direction: {
+          type: "string",
+          enum: [...SWIPE_DIRECTIONS, ...DIRECTIONS],
+          description: "Swipe or scroll direction.",
+        },
         verify: VERIFY_SCHEMA,
-        captureOnFail: BOOLEAN,
-        timeoutMs: INTEGER,
-        first: BOOLEAN,
-        confirm: BOOLEAN,
+        captureOnFail: { ...BOOLEAN, description: "Save a failure screenshot; default true." },
+        timeoutMs: { ...INTEGER, description: "Action/verify timeout in milliseconds." },
+        first: { ...BOOLEAN, description: "Act on the top candidate when the selector is ambiguous." },
+        confirm: { ...BOOLEAN, description: "Confirm a verified destructive target." },
+        inspect: { ...BOOLEAN, description: "Return the post-action screen snapshot." },
+        max: { ...INTEGER, description: "Snapshot node cap; default 40." },
       },
       ["action"],
     ),
@@ -501,8 +511,9 @@ const TOOLS: ToolDef[] = [
     name: "ax_auto",
     title: "Deterministic executor",
     description:
-      "Preferred multi-step tool. Accepts a structured steps array (or a goal string on the " +
-      "CLI): open/click/long/type/wait/swipe. It analyzes the full tree, scrolls within bounds, " +
+      "Preferred multi-step tool. Accepts a structured steps array (language-neutral) or a goal " +
+      "string whose verbs are English; target labels are never translated, so pass the user's/on-screen " +
+      "label or an alias. It analyzes the full tree, scrolls within bounds, " +
       "prefers unique selectors, retries one alternate, verifies each action, and returns " +
       "structured warnings. Failures return isError with the partial steps and a screenshot. " +
       "allowPermissions:true taps the allow control on recognized system permission dialogs " +
@@ -510,8 +521,14 @@ const TOOLS: ToolDef[] = [
       "off, a recognized permission dialog stops the run instead of being clicked.",
     inputSchema: objectSchema(
       {
-        goal: STRING,
+        goal: { ...STRING, description: "Goal string, e.g. 'open 1dm; click FINISHED'." },
+        aliases: {
+          type: "object",
+          additionalProperties: STRING,
+          description: "Exact user-language phrase to rendered-label map; omit when labels already match.",
+        },
         steps: {
+          description: "Structured steps; mutually exclusive with goal.",
           type: "array",
           items: objectSchema({
             action: { type: "string", enum: ["open", "click", "long", "type", "wait", "swipe"] },
@@ -521,8 +538,9 @@ const TOOLS: ToolDef[] = [
             direction: { type: "string", enum: ["up", "down", "left", "right"] },
           }),
         },
-        dryRun: BOOLEAN,
-        maxScroll: INTEGER,
+        dryRun: { ...BOOLEAN, description: "Plan only; no device actions." },
+        explore: { ...BOOLEAN, description: "Open one drawer/overflow menu when a target is hidden." },
+        maxScroll: { ...INTEGER, description: "Maximum scrolls per target; default 5." },
         maxActions: INTEGER,
         timeoutMs: INTEGER,
         keep: BOOLEAN,
@@ -553,13 +571,18 @@ const TOOLS: ToolDef[] = [
   {
     name: "ax_app",
     title: "Apps",
-    description: "Launch an app by package or label, open an http(s) URI, list launchable packages, or report the current app.",
+    description:
+      "Launch an app by package or label (case-insensitive substring, so 1dm resolves 1DM+), " +
+      "open an http(s) URI, list launchable packages, or report the current app. " +
+      "Set inspect:true on launch to return the first screen snapshot in the same call.",
     inputSchema: objectSchema(
       {
-        op: { type: "string", enum: ["launch", "list", "current"] },
-        app: STRING,
-        uri: STRING,
-        timeoutMs: INTEGER,
+        op: { type: "string", enum: ["launch", "list", "current"], description: "Operation to perform." },
+        app: { ...STRING, description: "Package or case-insensitive label substring, e.g. 1dm." },
+        uri: { ...STRING, description: "http(s) URI to open instead of app." },
+        timeoutMs: { ...INTEGER, description: "Launch wait timeout in milliseconds; default 20000." },
+        inspect: { ...BOOLEAN, description: "Return the launched screen snapshot." },
+        max: { ...INTEGER, description: "Snapshot node cap; default 40." },
       },
       ["op"],
     ),
@@ -619,6 +642,20 @@ function strArg(args: Record<string, unknown>, name: string): string | undefined
 function boolArg(args: Record<string, unknown>, name: string): boolean | undefined {
   const value = args[name];
   return typeof value === "boolean" ? value : undefined;
+}
+
+function stringMapArg(args: Record<string, unknown>, name: string): Record<string, string> | undefined {
+  const value = args[name];
+  if (value === undefined) return undefined;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new OpError("bad_request", `${name} must be an object of string values`);
+  }
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry !== "string") throw new OpError("bad_request", `${name} must be an object of string values`);
+    out[key] = entry;
+  }
+  return out;
 }
 
 function intArg(args: Record<string, unknown>, name: string): number | undefined {
@@ -857,6 +894,31 @@ function observeNode(node: BriefNode): Record<string, unknown> {
     editable: node.editable,
     clickable: node.clickable,
     offscreen: node.offscreen,
+  };
+}
+
+/** Compact post-action screen snapshot; one call replaces act + inspect. */
+async function snapshotField(
+  client: BridgeClient,
+  args: Record<string, unknown>,
+): Promise<{ snapshot?: Record<string, unknown> }> {
+  if (boolArg(args, "inspect") !== true) return {};
+  const max = boundedArg(args, "max", MAX_NODES) ?? DEFAULT_OBSERVE_MAX;
+  const tree = await dumpTree(client);
+  const screen = buildScreen(tree, { max });
+  return {
+    snapshot: {
+      pkg: sanitizeDeviceText(tree.pkg),
+      activity: sanitizeDeviceText(tree.activity),
+      screenId: sanitizeDeviceText(screen.screenId),
+      screen: tree.screen,
+      rotation: tree.rotation,
+      hash: tree.hash,
+      stable: true,
+      nodes: screen.nodes.map(observeNode),
+      total: screen.total,
+      truncated: screen.truncated,
+    },
   };
 }
 
@@ -1693,6 +1755,7 @@ async function callTool(
           verified: true,
           observed: deviceObserved(check.observed),
           ...detail,
+          ...(await snapshotField(client, args)),
         };
         return outcome(markUntrusted(value, deviceFields));
       }
@@ -1703,8 +1766,12 @@ async function callTool(
         verified: true,
         ...(result.observed === undefined ? {} : { observed: deviceObserved(result.observed) }),
         ...detail,
+        ...(await snapshotField(client, args)),
       };
-      return outcome(markUntrusted(value, deviceFields));
+      return outcome(markUntrusted(
+        value,
+        boolArg(args, "inspect") === true ? [...deviceFields, "snapshot"] : deviceFields,
+      ));
     }
     case "ax_auto": {
       const goal = strArg(args, "goal");
@@ -1734,7 +1801,9 @@ async function callTool(
       const run = (): Promise<DoResult> => runDo(client, {
         ...(goal === undefined ? {} : { goal }),
         ...(steps === undefined ? {} : { steps }),
+        ...(stringMapArg(args, "aliases") === undefined ? {} : { aliases: stringMapArg(args, "aliases") }),
         dryRun,
+        explore: boolArg(args, "explore") === true,
         maxScroll: intArg(args, "maxScroll"),
         maxActions: intArg(args, "maxActions"),
         timeoutMs: timeoutArg(args, "timeoutMs"),
@@ -1859,7 +1928,13 @@ async function callTool(
           timeoutMs: timeoutArg(args, "timeoutMs"),
           ...(uri === undefined ? {} : { uri }),
         });
-        return outcome(markUntrusted({ op, ok: true, pkg: sanitizeDeviceText(result.pkg), ms: result.ms }, ["pkg"]));
+        return outcome(markUntrusted({
+          op,
+          ok: true,
+          pkg: sanitizeDeviceText(result.pkg),
+          ms: result.ms,
+          ...(await snapshotField(client, args)),
+        }, boolArg(args, "inspect") === true ? ["pkg", "snapshot"] : ["pkg"]));
       }
       if (op === "list") {
         const res = await client.call("apps", {}, 15000, { signal });

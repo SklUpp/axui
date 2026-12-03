@@ -267,11 +267,12 @@ describe("schema", () => {
     expect(doc.version).toBe(PACKAGE_VERSION);
     const commands = list(doc.commands).map(obj);
     const names = commands.map((command) => String(command.name));
-    expect(names).toHaveLength(21);
-    expect(new Set(names).size).toBe(21);
+    expect(names).toHaveLength(22);
+    expect(new Set(names).size).toBe(22);
     expect([...names].sort()).toEqual(
       [
         "act",
+        "apk",
         "apps",
         "auto",
         "clipboard",

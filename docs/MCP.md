@@ -31,7 +31,7 @@ not on PATH, add `$(bun pm bin -g)` or use the absolute installed path.
 
 `initialize` returns `protocolVersion: "2025-06-18"`,
 `capabilities: {tools: {listChanged: false}}`, `serverInfo: {name: "axui",
-version: "0.1.3"}`, and `instructions`. `notifications/initialized` is silent and
+version: "0.1.6"}`, and `instructions`. `notifications/initialized` is silent and
 `ping` returns `{}`. `tools/list` returns all tools in one page (no cursor).
 
 ## Tools
@@ -41,10 +41,10 @@ The surface is intentionally seven tools: inspect, act, auto, screenshot, app, s
 | Tool         | Purpose                                                        | Hints                            | Key arguments |
 | ------------ | -------------------------------------------------------------- | -------------------------------- | ------------- |
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
-| `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm` |
-| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions` |
+| `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm`, `inspect`, `max` |
+| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe              | destructive, not idempotent      | `steps` \| `goal`, `aliases`, `explore`, `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
-| `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs` |
+| `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs`, `inspect`, `max` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
 | `ax_flow`    | Run a flow from a file or inline steps                          | destructive, not idempotent      | `file` or `steps`, `vars`, `confirm`, `allowPermissions`, `timeoutMs` |
 
@@ -130,7 +130,12 @@ carries `retry: {…original arguments, confirm: true}`.
 
 ### `ax_auto`
 
-Structured `steps` (preferred) or a `goal` string. It analyzes each segment, scrolls
+Structured `steps` (preferred, language-neutral) or a `goal` string. Goal verbs are English;
+target labels are never translated. `aliases` maps an exact goal phrase to the
+on-screen label, so a Russian goal can target an English UI without guessing:
+mapping each user-language phrase to the label the app actually renders. `explore:true` opens one recognized
+navigation drawer or overflow menu when the target is not visible; the rest of the run is
+unchanged. It analyzes each segment, scrolls
 within `maxScroll`, prefers unique selectors, retries one alternate, and verifies every
 action. `dryRun: true` plans without acting; `keep: true` keeps the temp audit flow.
 `lock: true` locks input around the run. Failures do not throw away partial data: the
@@ -206,6 +211,8 @@ Obtain explicit user approval before setting it.
   service. Returns `{op:"disable", off:true, disabled:true, ok:true}`. It requires
   `confirm: true`.
 
+`ax_act` and `ax_app op=launch` accept `inspect:true` (and optional `max`) to append a compact
+`snapshot` of the resulting screen, so one call replaces the action plus `ax_inspect`.
 `ax_flow` accepts `file` or `steps` (mutually exclusive); inline steps avoid creating a
 temporary flow file. When the body or `vars` contains a destructive
 word it returns `confirmation_required` until retried with `confirm: true`. This is a

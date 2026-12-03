@@ -475,7 +475,7 @@ ax act <action> [target flags] [--json]  one verified action; actions: click lon
 ax act --steps <json|@file|-> [--json]   ordered steps (wait pauses locally)
 ax auto "<goal>" [--dry-run] [--keep] [--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]
           [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]
-          [--no-back] [--no-dismiss] [--allow-permissions] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
+          [--no-back] [--no-dismiss] [--allow-permissions] [--explore] [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--json]
 ax flow run <flow.json> [--app <pkg|label>] [--no-lock] [--hud|--no-hud] [--var k=v ...] [--within <selector>] [--timeout 300000] [--allow-permissions] [--journal PATH] [--shot-on-fail] [--json]
 ax flow record [-o flow.json] [--duration 15000] [--json]
 ax flow scaffold [-o flow.json] [--force] [--json]
@@ -483,6 +483,10 @@ ax script <file.js> [args...] [--json]
 ax screenshot [-o file.png] [--scale 1] [--crop x,y,w,h] [--json]
 ax open <pkg|label|http(s)-uri> [--uri URL] [--timeout 20000]  start app/URI and wait until its window is active
 ax apps [--json]                         launchable packages
+ax apk index <pkg> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
+                                         static APK index in ~/.cache/axui/apk/<pkg>/
+ax apk translate <pkg> <text> [--apk PATH] [--adb SERIAL] [--refresh] [--json]
+                                         locale values sharing <text>'s resource id
 ax lock on|off [--message S] [--timeout 60000] [--json]  block/report/unlock user input
 ax disable [--json]                      shut the bridge down (stop switch)
 ax watch [--interval 400] [--count N] [--json]   stream events (falls back to long-poll)

@@ -86,6 +86,18 @@ describe("ax auto", () => {
     expect(fake.state.fields.username).toBe("bob");
   });
 
+  test("--explore opens one hidden drawer", async () => {
+    const fake = await bridge();
+    fake.state.screen = "drawer";
+    const result = await runCli(["auto", "нажми Wi-Fi", "--explore", "--json"], envFor(fake));
+    expect(result.code).toBe(0);
+    expect<string>(fake.state.screen).toBe("welcome");
+    const doc = obj(JSON.parse(result.stdout));
+    expect(obj(list(doc.steps)[0]).warnings).toContain(
+      'opened hidden container "More options" to find "Wi-Fi"',
+    );
+  });
+
   test("resolves app labels and rejects ambiguous labels", async () => {
     const fake = await bridge();
     const env = envFor(fake);
