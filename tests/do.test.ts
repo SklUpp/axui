@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { writeApkIndex } from "../src/apk.ts";
 import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
+import { listGraphs } from "../src/graph.ts";
 import { findByKey } from "../src/recover.ts";
-import type { Bounds, TreeInfo, UiNode } from "../src/types.ts";
+import type { Bounds, GraphFile, TreeInfo, UiNode } from "../src/types.ts";
 import { PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -1653,4 +1654,79 @@ describe("runDo task mode and viewport behavior", () => {
     expect(result.code).toBe("scope_not_found");
     expect(device.clicks).toEqual([]);
   }, 10000);
+});
+
+describe("runDo structural graph recording", () => {
+  function transitionDevice(): StubDevice {
+    const save = uiNode({ cls: "android.widget.Button", text: "Save", clickable: true, bounds: [100, 400, 980, 520] });
+    const root = uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [save]);
+    const device: StubDevice = {
+      tree: stubTree(root, "h1"),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onClick = () => {
+      root.children = [uiNode({ cls: "android.widget.TextView", text: "Saved", bounds: [100, 400, 980, 520] })];
+      indexKeys(root);
+      device.tree.hash = "h2";
+    };
+    return device;
+  }
+
+  test("records screens and a verified click edge by default", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-do-"));
+    try {
+      const result = await runDo(stubClient(transitionDevice()), { goal: "click Save", graphDir: dir });
+      expect(result.ok).toBe(true);
+      const entries = listGraphs(dir);
+      expect(entries).toHaveLength(1);
+      const graph = JSON.parse(readFileSync(entries[0]!.path, "utf8")) as GraphFile;
+      expect(graph.pkg).toBe(PKG);
+      expect(graph.screens.length).toBeGreaterThanOrEqual(2);
+      expect(graph.edges.some((edge) => edge.action.kind === "click")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  test("graph:false and AX_GRAPH=0 skip recording", async () => {
+    const offDir = mkdtempSync(join(tmpdir(), "axui-graph-do-off-"));
+    const envDir = mkdtempSync(join(tmpdir(), "axui-graph-do-env-"));
+    const saved = process.env.AX_GRAPH;
+    try {
+      const disabled = await runDo(stubClient(transitionDevice()), {
+        goal: "click Save",
+        graphDir: offDir,
+        graph: false,
+      });
+      expect(disabled.ok).toBe(true);
+      expect(listGraphs(offDir)).toEqual([]);
+
+      process.env.AX_GRAPH = "0";
+      const envDisabled = await runDo(stubClient(transitionDevice()), { goal: "click Save", graphDir: envDir });
+      expect(envDisabled.ok).toBe(true);
+      expect(listGraphs(envDir)).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.AX_GRAPH;
+      else process.env.AX_GRAPH = saved;
+      rmSync(offDir, { recursive: true, force: true });
+      rmSync(envDir, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  test("an unwritable graphDir never fails the run", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-do-bad-"));
+    try {
+      const blocker = join(dir, "not-a-dir");
+      writeFileSync(blocker, "blocked");
+      const result = await runDo(stubClient(transitionDevice()), { goal: "click Save", graphDir: blocker });
+      expect(result.ok).toBe(true);
+      expect(result.code).toBeUndefined();
+      expect(listGraphs(blocker)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
 });

@@ -1,10 +1,11 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BridgeClient, BridgeError } from "../src/client.ts";
 import { runFlow } from "../src/flow.ts";
-import type { CommandResult, OpArgs, OpName, TreeInfo, UiNode } from "../src/types.ts";
+import { listGraphs } from "../src/graph.ts";
+import type { CommandResult, GraphFile, OpArgs, OpName, TreeInfo, UiNode } from "../src/types.ts";
 import { PKG, SETTINGS, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "axui-flow-"));
@@ -1355,4 +1356,78 @@ test("allowDismiss: false blocks recovery dialog dismissal", async () => {
   expect(dismissed).toBe(false);
   await withStdout(() => runFlow(new DialogClient(), file, { json: true }));
   expect(dismissed).toBe(true);
+});
+
+describe("runFlow structural graph recording", () => {
+  const loginFlow = () => ({
+    name: "recorded",
+    app: PKG,
+    steps: [
+      { launch: { app: PKG } },
+      { waitFor: { sel: [{ text: "Sign in" }], timeoutMs: 3000 } },
+      { type: { sel: [{ id: "username" }], text: "bob" } },
+      { click: { sel: [{ text: "Login" }] } },
+      { assert: { sel: [{ textContains: "Welcome" }], exists: true, timeoutMs: 3000 } },
+    ],
+  });
+
+  test("records screens and a verified click edge by default", async () => {
+    const { client } = makeClient();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-flow-"));
+    try {
+      const result = await withStdout(() => runFlow(client, writeFlow(loginFlow()), { graphDir: dir }));
+      expect(result.result).toBe(0);
+      const entries = listGraphs(dir);
+      expect(entries).toHaveLength(1);
+      const graph = JSON.parse(readFileSync(entries[0]!.path, "utf8")) as GraphFile;
+      expect(graph.pkg).toBe(PKG);
+      expect(graph.screens.length).toBeGreaterThanOrEqual(2);
+      expect(graph.edges.some((edge) => edge.action.kind === "click")).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("graph:false and AX_GRAPH=0 skip recording", async () => {
+    const offDir = mkdtempSync(join(tmpdir(), "axui-graph-flow-off-"));
+    const envDir = mkdtempSync(join(tmpdir(), "axui-graph-flow-env-"));
+    const saved = process.env.AX_GRAPH;
+    try {
+      const disabled = await withStdout(() =>
+        runFlow(makeClient().client, writeFlow(loginFlow()), { graphDir: offDir, graph: false }),
+      );
+      expect(disabled.result).toBe(0);
+      expect(listGraphs(offDir)).toEqual([]);
+
+      process.env.AX_GRAPH = "0";
+      const envDisabled = await withStdout(() =>
+        runFlow(makeClient().client, writeFlow(loginFlow()), { graphDir: envDir }),
+      );
+      expect(envDisabled.result).toBe(0);
+      expect(listGraphs(envDir)).toEqual([]);
+    } finally {
+      if (saved === undefined) delete process.env.AX_GRAPH;
+      else process.env.AX_GRAPH = saved;
+      rmSync(offDir, { recursive: true, force: true });
+      rmSync(envDir, { recursive: true, force: true });
+    }
+  }, 30000);
+
+  test("a symlinked graphDir never fails the flow", async () => {
+    const { client } = makeClient();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-flow-link-"));
+    try {
+      const real = join(dir, "real");
+      const link = join(dir, "link");
+      mkdirSync(real);
+      symlinkSync(real, link);
+      const result = await withStderr(() =>
+        withStdout(() => runFlow(client, writeFlow(loginFlow()), { graphDir: link })),
+      );
+      expect(result.result.result).toBe(0);
+      expect(listGraphs(link)).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
 });
