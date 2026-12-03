@@ -41,13 +41,13 @@ The surface is intentionally eight tools: inspect, act, auto, screenshot, app, s
 | Tool         | Purpose                                                        | Hints                            | Key arguments |
 | ------------ | -------------------------------------------------------------- | -------------------------------- | ------------- |
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
-| `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm`, `inspect`, `max` |
+| `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `maxScrolls`, `verify`, `captureOnFail`, `timeoutMs`, `confirm`, `inspect`, `max` |
 | `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions`, `visual`, `emitFlow`, `graph` (default `true`), `persistLabels` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs`, `inspect`, `max` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |
 | `ax_flow`    | Run a flow from a file or inline steps                          | destructive, not idempotent      | `file` or `steps`, `vars`, `confirm`, `allowPermissions`, `timeoutMs`, `graph` (default `true`), `persistLabels` |
-| `ax_graph_path` | Read-only stored route to a screen id or text query         | read-only, idempotent, open-world | `app`, `toScreenId` \| `query`, `fromScreenId`, `device`, `appVersion` |
+| `ax_graph_path` | Read-only stored route to a screen id or text query         | read-only, idempotent, open-world | `app`, `toScreenId` \| `query`, `fromScreenId`, `device`, `appVersion`, `emitFlow` |
 
 Every tool declares `title`, `annotations` (`readOnlyHint`, `destructiveHint`,
 `idempotentHint`, `openWorldHint`) and an `outputSchema`. Every `outputSchema` root is
@@ -95,12 +95,12 @@ node lies outside the screen or its scrollable ancestor viewports; it is marked,
 
 ### `ax_act`
 
-`action` is one of `click`, `long`, `type`, `swipe`, `key`, `scroll`, `check`,
+`action` is one of `click`, `long`, `type`, `swipe`, `key`, `scroll`, `scrollUntil`, `check`,
 `uncheck`, `imeEnter`, `paste`, `copy`, `cut`, `focus`, `wait`. Select a target with
 **exactly one** of `target.key`, `target.sid`, `target.gid`, `target.selector` (an array of condition
 objects, including `role` and `rightOf`/`leftOf`/`above`/`below`), or selector fields
-(`text`/`desc`/`id`/`cls`/`clickable`/`editable`/`scrollable`) inside `target`. Mixing
-`target.selector` with other selector fields, or with a top-level `key`, is
+(`text`/`textContains`/`desc`/`descContains`/`id`/`cls`/`clickable`/`editable`/`scrollable`) inside `target`. Mixing
+`target.selector` with other selector fields, or with a top-level `key` (except `scrollUntil`, where `key`/`target.sid` names an optional container while `target` holds match predicates), is
 `bad_request`. A `target.selector` with more than one match fails `isError: true`,
 `code:"ambiguous"` with candidate hints unless `first:true` (same semantics as
 `ax auto --first`). A structural `target.gid` (12 lowercase hex) resolves against a fresh
@@ -122,8 +122,9 @@ device. The English list is `delete`/`remove`/`uninstall`/`pay`/`send`/`transfer
 `retry: {…original arguments, confirm: true}`.
 
 - `text` — payload for `type` (with optional `clear`).
-- `direction` — `up`/`down`/`left`/`right` for `swipe`; `scroll` accepts the same
-  semantic names (`down` maps to `forward`, `up` to `backward`) plus `forward`/`backward`.
+- `direction` — `up`/`down`/`left`/`right` for `swipe`; `scroll` and `scrollUntil` accept the same
+  semantic names (`down` maps to `forward`, `up` to `backward`) plus `forward`/`backward` (`scrollUntil` defaults to `forward`).
+- `maxScrolls` — `scrollUntil` budget (`1..25`, default `5`).
 - `verify` — `{goneKey?, goneGid?, appearText?, pkg?, timeoutMs?}`. `goneGid` asserts no
   node with that structural id remains and is checked client-side. A failed assertion is
   authoritative: the tool returns `isError: true` with `{ok:false, verified:false,
@@ -229,11 +230,10 @@ and staleness it may make read-only bridge calls: `currentApp` when `app` is omi
 a label or the current app version. Accepts `toScreenId` or `query` (at least one; both
 may be combined), optional `app` (package or case-insensitive label; defaults to the
 foreground app), optional `device` (raw device key; defaults to the connected device key),
-and optional `fromScreenId` and `appVersion`. All supplied string arguments must be non-empty strings;
+and optional `fromScreenId`, `appVersion`, and `emitFlow`. All supplied string arguments must be non-empty strings;
 `app` is capped at 256 characters.
 
-Returns `{ok, pkg, device, fromScreenId, toScreenId?, query?, found, steps, untrusted}`.
-`fromScreenId` defaults to the stored graph screen matching the current tree: first
+Returns `{ok, pkg, device, fromScreenId, toScreenId?, query?, found, steps, flow?, untrusted}`.
 `graphScreenIdOf(currentTree, false)`, then the label-aware `graphScreenIdOf(currentTree,
 true)`, then a screen with the same package/activity whose fingerprint or variant
 matches either `screenFingerprint` form, falling back to the structural id. This is the
@@ -246,9 +246,9 @@ result exists, including `steps:[]` when already at the target; `found:false` wi
 graph is empty/stale. The app version is fetched (best effort, 1 s) so a graph recorded
 for another version is invalidated instead of returned. When `device` and `appVersion` are
 omitted, `ax_graph_path` reuses the client's warm in-memory graph cache (`mtimeMs`-checked)
-while still checking the live app version. `pkg`, `device`, and non-empty
-`steps` are device-derived and listed under `untrusted.fields`. Argument failures are
-`bad_request`; a failed app-label lookup returns a structured `{ok:false, code, error,
+while still checking the live app version. When `emitFlow: true` and `found: true`, `flow`
+contains the generated `Flow` JSON (`"flow"` added to `untrusted.fields`). `pkg`, `device`, non-empty
+`steps`, and `flow` are device-derived and listed under `untrusted.fields`. Argument failures are
 suggestions, untrusted}` result. The tool is idempotent
 and declared open-world because it may read the device, but it never changes screen
 state.
