@@ -2,6 +2,8 @@
 // they accept; this file only splits argv into positionals and ordered flags so
 // selector groups (`--or`) keep their order.
 
+import { SCHEMA } from "./schema.ts";
+
 export class UsageError extends Error {
   constructor(message: string) {
     super(message);
@@ -19,75 +21,32 @@ export interface ParsedArgv {
   flags: Flag[];
 }
 
-/** Flags that consume the next token as their value (including act target flags). */
-export const VALUE_FLAGS: Readonly<Record<string, true>> = {
-  // selector
-  text: true,
-  "text-contains": true,
-  "text-regex": true,
-  id: true,
-  "id-contains": true,
-  desc: true,
-  "desc-contains": true,
-  cls: true,
-  pkg: true,
-  bounds: true,
-  inside: true,
-  "area-min": true,
-  "area-max": true,
-  depth: true,
-  // commands
-  url: true,
-  adb: true,
-  install: true,
-  timeout: true,
-  key: true,
-  xy: true,
-  ms: true,
-  o: true,
-  output: true,
-  interval: true,
-  count: true,
-  max: true,
-  var: true,
-  scale: true,
-  crop: true,
-  scroll: true,
-  "verify-text": true,
-  "verify-pkg": true,
-  idem: true,
-  sid: true,
-  gid: true,
-  "gone-gid": true,
-  uri: true,
-  quiet: true,
-  since: true,
-  query: true,
-  action: true,
-  expect: true,
-  "max-scroll": true,
-  "max-actions": true,
-  "max-recover": true,
-  "max-back": true,
-  "max-attempts": true,
-  app: true,
-  within: true,
-  until: true,
-  journal: true,
-  duration: true,
-  node: true,
-  at: true,
-  value: true,
-  name: true,
-  direction: true,
-  from: true,
-  to: true,
-  path: true,
-  steps: true,
-  apk: true,
-  appear: true,
-  gone: true,
-};
+/**
+ * Flags that consume the next token as their value: every non-boolean schema
+ * flag, plus the selector-only flags that select.ts accepts but no command
+ * documents (`--bounds`, `--inside`, ...).
+ */
+function deriveValueFlags(): Record<string, true> {
+  const flags: Record<string, true> = {
+    "text-contains": true,
+    "text-regex": true,
+    "id-contains": true,
+    "desc-contains": true,
+    pkg: true,
+    bounds: true,
+    inside: true,
+    "area-min": true,
+    "area-max": true,
+  };
+  for (const command of SCHEMA.commands) {
+    for (const flag of command.flags) {
+      if (flag.type !== "boolean") flags[flag.name] = true;
+    }
+  }
+  return flags;
+}
+
+export const VALUE_FLAGS: Readonly<Record<string, true>> = deriveValueFlags();
 
 const SHORT_FLAGS: Readonly<Record<string, true>> = { o: true, h: true };
 

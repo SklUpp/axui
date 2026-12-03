@@ -14,7 +14,6 @@ import {
   numberList,
   splitArgv,
   UsageError,
-  VALUE_FLAGS,
   type ParsedArgv,
 } from "./args.ts";
 import { BridgeClient, BridgeError, clientFromEnv } from "./client.ts";
@@ -423,7 +422,7 @@ function lockNotes(): {
 }
 
 async function cmdLock(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest, { ...VALUE_FLAGS, message: true });
+  const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["message", "timeout", "json"]);
   if (parsed.positionals.length > 1) throw new UsageError(`unexpected argument ${parsed.positionals[1]}`);
   const action = parsed.positionals[0];
@@ -472,7 +471,7 @@ async function cmdApps(rest: string[]): Promise<number> {
 }
 
 async function cmdOpen(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest, { ...VALUE_FLAGS, uri: true });
+  const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["timeout", "uri", "json"]);
   const uri = flagValue(parsed.flags, "uri");
   if (uri === "") throw new UsageError("--uri needs a URL");
@@ -807,8 +806,6 @@ function parseGesturePath(raw: string | undefined): [number, number][] {
   return points;
 }
 
-const GESTURE_VALUE_FLAGS: Readonly<Record<string, true>> = { ...VALUE_FLAGS, path: true };
-
 function eventBounds(value: unknown): Bounds | null {
   if (!Array.isArray(value) || value.length !== 4) return null;
   const nums = value.map((part) => (typeof part === "number" && Number.isFinite(part) ? Math.round(part) : NaN));
@@ -856,10 +853,8 @@ function eventSignature(data: Record<string, unknown>): string {
 }
 
 /** Builds a flow from recorded accessibility input events. */
-const RECORD_VALUE_FLAGS: Readonly<Record<string, true>> = { ...VALUE_FLAGS, duration: true };
-
 async function cmdRecord(rest: string[]): Promise<number> {
-  const parsed = splitArgv(rest, RECORD_VALUE_FLAGS);
+  const parsed = splitArgv(rest);
   assertFlags(parsed.flags, ["o", "output", "duration", "json"]);
   if (parsed.positionals.length > 0) throw new UsageError("record takes no positional arguments");
   const file = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o");
