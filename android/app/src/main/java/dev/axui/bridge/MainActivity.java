@@ -563,18 +563,36 @@ public final class MainActivity extends Activity {
     private void updateStatus() {
         AxService service = AxService.get();
         boolean connected = service != null;
-        statusView.setText(connected ? R.string.status_on : R.string.status_off);
-        statusView.setTextColor(connected ? CONNECTED : DISCONNECTED);
+        String status = getString(connected ? R.string.status_on : R.string.status_off);
+        if (!status.contentEquals(statusView.getText())) {
+            statusView.setText(status);
+        }
+        int statusColor = connected ? CONNECTED : DISCONNECTED;
+        if (statusView.getCurrentTextColor() != statusColor) {
+            statusView.setTextColor(statusColor);
+        }
         String token = tokens.get();
         if (!token.contentEquals(tokenView.getText())) {
             tokenView.setText(token);
         }
         boolean overlays = Settings.canDrawOverlays(this);
-        overlayView.setText(overlays ? "Overlay: granted" : "Overlay: not granted");
-        overlayView.setTextColor(overlays ? CONNECTED : DISCONNECTED);
+        String overlay = overlays ? "Overlay: granted" : "Overlay: not granted";
+        if (!overlay.contentEquals(overlayView.getText())) {
+            overlayView.setText(overlay);
+        }
+        int overlayColor = overlays ? CONNECTED : DISCONNECTED;
+        if (overlayView.getCurrentTextColor() != overlayColor) {
+            overlayView.setTextColor(overlayColor);
+        }
         boolean locked = connected && service.lockActive();
-        lockView.setText(locked ? "Input: locked" : "Input: not locked");
-        lockView.setTextColor(locked ? LOCKED : MUTED);
+        String lock = locked ? "Input: locked" : "Input: not locked";
+        if (!lock.contentEquals(lockView.getText())) {
+            lockView.setText(lock);
+        }
+        int lockColor = locked ? LOCKED : MUTED;
+        if (lockView.getCurrentTextColor() != lockColor) {
+            lockView.setTextColor(lockColor);
+        }
     }
 
     /**

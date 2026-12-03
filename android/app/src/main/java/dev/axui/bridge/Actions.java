@@ -7,6 +7,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -1232,6 +1233,17 @@ final class Actions {
             JSONObject app = Json.obj();
             Json.put(app, "pkg", entry.getKey());
             Json.put(app, "label", entry.getValue());
+            PackageInfo pi = null;
+            try {
+                pi = manager.getPackageInfo(entry.getKey(), 0);
+            } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+                // Uninstalled or inaccessible packages simply omit version data.
+            }
+            if (pi != null) {
+                Json.put(app, "versionName", pi.versionName != null ? pi.versionName : "");
+                Json.put(app, "versionCode", Build.VERSION.SDK_INT >= 28
+                        ? pi.getLongVersionCode() : (long) pi.versionCode);
+            }
             Json.add(array, app);
         }
         JSONObject value = Json.obj();
