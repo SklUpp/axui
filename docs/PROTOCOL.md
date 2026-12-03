@@ -235,7 +235,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 | `currentApp` | `{}` | `{pkg, activity}` |
 | `screenshot` | `{scale?, crop?:{x,y,width,height}}` | `{png, width, height, screen:{width,height}, crop?}` (best effort, needs API 30+ and service capability) |
 | `clipboard` | `{get?, set?}` | `{text}` |
-| `apps` | `{}` | `{apps:[{pkg, label}]}` |
+| `apps` | `{}` | `{apps:[{pkg, label, versionName?, versionCode?}]}` |
 | `idle` | `{timeoutMs?, quietMs?}` | `{stable, hash, waitedMs}` |
 | `act` | see §4.1 | `{acted, verified, deduped?, observed, ms}` |
 | `windows` | `{}` | `{activeId, windows:[WindowInfo]}` |
