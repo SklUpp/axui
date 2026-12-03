@@ -499,3 +499,139 @@ export interface Flow {
   guards?: FlowGuard[];
   steps: FlowStep[];
 }
+
+// --- structural graph (docs/STRUCTURAL.md M2–M4) ---------------------------
+// Only structural identities and labels are persisted: never bounds, raw
+// screen text, tokens, or screenshots.
+
+/** Compact node kept in a graph screen for `show`/`find`, not for actions. */
+export interface GraphNodeSummary {
+  gid: string;
+  role: Role;
+  cls: string;
+  id: string;
+  /** Static label used for matching; absent when the node has none. */
+  label?: string;
+  clickable: boolean;
+  longClickable: boolean;
+  scrollable: boolean;
+  editable: boolean;
+  depth: number;
+}
+
+/** A verified screen: static skeleton plus the observations that produced it. */
+export interface GraphScreen {
+  /** 12-hex `sha1(pkg|activity|fingerprint)`. */
+  id: string;
+  /** 12-hex skeleton hash: ordered (role,id,depth) plus static labels. */
+  fingerprint: string;
+  pkg: string;
+  activity: string;
+  /** Accessibility window type; 0 for the application window. */
+  windowType: number;
+  /** Static labels that participated in the fingerprint, stable order. */
+  labels: string[];
+  nodes: GraphNodeSummary[];
+  seen: number;
+  lastSeen: number;
+  /** Fingerprints attributed to this screen when volatile regions shifted. */
+  variants?: string[];
+}
+
+/** Observed transition action; arguments are identities, never coordinates. */
+export type GraphAction =
+  | { kind: "launch"; pkg: string }
+  | { kind: "click"; gid: string }
+  | { kind: "long"; gid: string }
+  | { kind: "scroll"; dir: ScrollDirection; containerGid?: string }
+  | { kind: "key"; name: "back" | "home" }
+  | { kind: "type"; gid: string; valueHash: string };
+
+/** Skeleton change across a transition: added/removed roles. */
+export interface GraphDelta {
+  added: string[];
+  removed: string[];
+}
+
+/** A transition verified by a screen fingerprint change or expected delta. */
+export interface GraphEdge {
+  from: string;
+  to: string;
+  action: GraphAction;
+  /** Total observations, including failed ones. */
+  seen: number;
+  /** Observations that landed on `to`. */
+  ok: number;
+  lastSeen: number;
+  delta?: GraphDelta;
+  /** Dialog labels that appeared between the action and the target screen. */
+  guards?: string[];
+  appVersion?: string;
+  device?: string;
+}
+
+/** One verified hop of a graph path, with the guards to satisfy on the way. */
+export interface GraphPathStep {
+  from: string;
+  to: string;
+  action: GraphAction;
+  guards: string[];
+  delta?: GraphDelta;
+}
+
+/** Structural match returned by `ax graph find`. */
+export interface GraphFindHit {
+  screenId: string;
+  /** Absent for screen-level hits (label or fingerprint match). */
+  node?: GraphNodeSummary;
+  matched: "label" | "id" | "role";
+}
+
+/** `ax graph build` limits; every bound is optional except the app. */
+export interface GraphBuildOptions {
+  /** Package or label resolved through the bridge `apps` op. */
+  app: string;
+  maxScreens?: number;
+  maxActions?: number;
+  maxDepth?: number;
+  /** Wall-clock budget in milliseconds; the partial graph is saved on exhaustion. */
+  budgetMs?: number;
+  dryRun?: boolean;
+  /** Flip switches/checkboxes during crawl; default records but does not flip. */
+  allowToggles?: boolean;
+}
+
+/** Why a crawl candidate was not followed or a transition was rejected. */
+export interface GraphBuildFailure {
+  screenId?: string;
+  gid?: string;
+  label?: string;
+  reason: string;
+}
+
+export interface GraphBuildResult {
+  pkg: string;
+  dryRun: boolean;
+  /** Screens observed (new or existing). */
+  screens: number;
+  /** Verified edges observed. */
+  edges: number;
+  /** Controls deliberately not followed (destructive, input, toggle). */
+  skipped: number;
+  failures: GraphBuildFailure[];
+  elapsedMs: number;
+  /** False for `--dry-run` or when persistence failed. */
+  saved: boolean;
+}
+
+/** On-disk graph document: `<device>-<pkg>.json`, schema-versioned. */
+export interface GraphFile {
+  /** Bump on breaking shape changes; loaders ignore other versions. */
+  schema: number;
+  device: string;
+  pkg: string;
+  appVersion?: string;
+  updatedAt: number;
+  screens: GraphScreen[];
+  edges: GraphEdge[];
+}

@@ -386,6 +386,13 @@ export type AppResolution =
   | { ok: false; code: "ambiguous"; candidates: AppInfo[] }
   | { ok: false; code: "not_found"; suggestions: string[] };
 
+/** Lists launchable apps through the bridge `apps` op. */
+export async function listApps(client: BridgeClient): Promise<AppInfo[]> {
+  const res = await client.call("apps", {});
+  checkResult(res);
+  return appsFromValue(res.value);
+}
+
 /**
  * Resolves a package or human label through the bridge `apps` op.
  * Case-insensitive labels; duplicate matches are reported, never guessed.
@@ -395,9 +402,7 @@ export async function resolveAppPackage(
   client: BridgeClient,
   query: string,
 ): Promise<AppResolution> {
-  const res = await client.call("apps");
-  checkResult(res);
-  const apps = appsFromValue(res.value);
+  const apps = await listApps(client);
   const exactPkg = apps.find((app) => app.pkg === query);
   if (exactPkg) return { ok: true, pkg: exactPkg.pkg };
   const lowered = query.toLowerCase();
