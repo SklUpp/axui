@@ -16,9 +16,10 @@ import {
   type Api,
 } from "./api.ts";
 import { HudSession, OpError, act, launchApp, type LaunchResult } from "./ops.ts";
+import { createGraphRecorder, type GraphTransitionStep } from "./graph.ts";
 import { GuardRunner, isRecoverableAttemptError, scopedEntries, substitute, validateGuards } from "./guards.ts";
 import { exitCodeFor } from "./schema.ts";
-import { AxSelect } from "./select.ts";
+import { AxSelect, treeFromValue } from "./select.ts";
 import {
   AmbiguousError,
   ExhaustedError,
@@ -46,6 +47,7 @@ import type {
   KeyName,
   Selector,
   TreeInfo,
+  UiNode,
 } from "./types.ts";
 
 export interface FlowOptions {
@@ -75,6 +77,12 @@ export interface FlowOptions {
   maxRecover?: number;
   /** Whole-run deadline in ms (1..600000); undefined means unbounded. */
   timeoutMs?: number;
+  /** Record observed screens and verified transitions into the structural graph (default on). */
+  graph?: boolean;
+  /** Graph storage directory; defaults to the shared graph directory. */
+  graphDir?: string;
+  /** Persist vetted static UI labels in the graph; structure only by default. */
+  persistLabels?: boolean;
 }
 
 const STEP_KEYS = [
@@ -545,6 +553,163 @@ async function locateTypingTarget(
   return null;
 }
 
+/** Focused editable node in a tree, or null when none is focused. */
+function findFocusedEditable(node: UiNode): UiNode | null {
+  if (node.focused && node.editable) return node;
+  for (const child of node.children) {
+    const found = findFocusedEditable(child);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Best-effort structural graph writer for flow steps; disabled means every method is a no-op. */
+interface FlowGraph {
+  /** Natural tree observed by the engine; resolves a pending action edge. */
+  observe(tree: TreeInfo | null | undefined): void;
+  /** Marks a successful action as awaiting its destination tree. */
+  action(step: GraphTransitionStep): void;
+  /** Drops the cached screen after a step that may have changed it without a tree. */
+  forget(): void;
+  peek(): TreeInfo | null;
+  screen(tree: TreeInfo | null | undefined): void;
+  flush(failed: boolean): Promise<void>;
+}
+
+function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: number): FlowGraph {
+  if (opts.graph === false || process.env.AX_GRAPH === "0") {
+    return {
+      observe() {},
+      action() {},
+      forget() {},
+      peek() {
+        return null;
+      },
+      screen() {},
+      async flush() {},
+    };
+  }
+  const finite = Number.isFinite(deadline);
+  const recorder = createGraphRecorder(client, {
+    enabled: true,
+    dir: opts.graphDir,
+    persistLabels: opts.persistLabels,
+    ...(finite ? { deadline } : {}),
+    onWarn: (message) => process.stderr.write(`graph: ${message}\n`),
+  });
+  let last: TreeInfo | null = null;
+  let pending: { beforeTree: TreeInfo; step: GraphTransitionStep } | null = null;
+  /** Serialized best-effort graph writes; never awaited on the action hot path. */
+  let queue: Promise<void> = Promise.resolve();
+  const enqueue = (work: () => Promise<unknown>): void => {
+    queue = queue
+      .then(async () => {
+        if (finite && Date.now() >= deadline) return;
+        await work();
+      })
+      .then(
+        () => undefined,
+        (err) => {
+          process.stderr.write(`graph: ${err instanceof Error ? err.message : String(err)}\n`);
+        },
+      );
+  };
+  const captureWithin = async (capMs: number): Promise<TreeInfo | null> => {
+    const signal = AbortSignal.timeout(capMs);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const res = await Promise.race([
+        client.call("tree", {}, capMs, { signal }),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => resolve(null), capMs);
+        }),
+      ]);
+      if (res === null || !res.ok) return null;
+      if (finite && Date.now() >= deadline) return null;
+      return treeFromValue(res.value);
+    } catch {
+      return null;
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
+  const observe = (tree: TreeInfo | null | undefined): void => {
+    if (!tree) {
+      last = null;
+      return;
+    }
+    const waiting = pending;
+    pending = null;
+    if (waiting !== null) enqueue(() => recorder.recordTransition(waiting.beforeTree, tree, waiting.step));
+    last = tree;
+  };
+  const action = (step: GraphTransitionStep): void => {
+    if (last === null) {
+      pending = null;
+      return;
+    }
+    pending = { beforeTree: last, step };
+    last = null;
+  };
+  const forget = (): void => {
+    last = null;
+    pending = null;
+  };
+  const screen = (tree: TreeInfo | null | undefined): void => {
+    if (!tree) return;
+    observe(tree);
+    enqueue(() => recorder.recordScreen(tree));
+  };
+  return {
+    observe,
+    action,
+    forget,
+    peek: () => last,
+    screen,
+    async flush(failed) {
+      const before = finite ? deadline - Date.now() : undefined;
+      if (before !== undefined && before <= 0) {
+        pending = null;
+        return;
+      }
+      if (pending !== null) {
+        if (!failed && (before === undefined || before > 400)) {
+          const capMs = before === undefined ? 300 : Math.min(300, before - 150);
+          const tree = await captureWithin(capMs);
+          if (tree !== null) observe(tree);
+          else {
+            pending = null;
+            last = null;
+          }
+        } else {
+          pending = null;
+        }
+      }
+      const remaining = finite ? deadline - Date.now() : undefined;
+      if (remaining !== undefined && remaining <= 0) return;
+      const finish = queue.then(async () => {
+        if (finite && Date.now() >= deadline) return;
+        await recorder.flush();
+      });
+      if (remaining === undefined) {
+        await finish;
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          finish,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+    },
+  };
+}
+
 async function executeStep(
   client: BridgeClient,
   api: Api,
@@ -553,6 +718,7 @@ async function executeStep(
   vars: Record<string, string>,
   guards: GuardRunner | null,
   launcher: (app: string, timeoutMs?: number) => Promise<LaunchResult>,
+  graph: FlowGraph,
   within?: Selector,
   abort?: () => void,
 ): Promise<unknown> {
@@ -570,7 +736,7 @@ async function executeStep(
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         for (const nested of steps) {
-          await executeStep(client, api, nested, jsonMode, vars, guards, launcher, within, abort);
+          await executeStep(client, api, nested, jsonMode, vars, guards, launcher, graph, within, abort);
         }
         return { attempts: attempt };
       } catch (err) {
@@ -586,7 +752,8 @@ async function executeStep(
     abort?.();
     const launched = await launcher(resolved.launch.app, resolved.launch.timeoutMs);
     abort?.();
-    await assertLaunchedPkg(client, launched, (message) => new FlowAbort(message, "landed_other_pkg"));
+    const landed = await assertLaunchedPkg(client, launched, (message) => new FlowAbort(message, "landed_other_pkg"));
+    graph.screen(landed);
     return { pkg: launched.pkg };
   }
   if (resolved.waitFor) {
@@ -594,22 +761,28 @@ async function executeStep(
     if (within !== undefined) {
       const found = await waitScoped(client, resolved.waitFor.sel, within, timeoutMs, true, abort);
       if (!found) throw new WaitTimeoutError(resolved.waitFor.sel, timeoutMs);
+      graph.observe(found.tree);
       return { key: found.key(), text: found.text() };
     }
     const found = await waitPresent(client, resolved.waitFor.sel, timeoutMs, abort);
+    graph.observe(found.tree);
     return { key: found.key(), text: found.text() };
   }
   if (resolved.waitGone) {
     const { sel, timeoutMs = 5000 } = resolved.waitGone;
     if (within !== undefined) {
       await waitScoped(client, sel, within, timeoutMs, false, abort);
+      graph.forget();
       return { gone: true };
     }
     const deadline = Date.now() + Math.max(0, timeoutMs);
     const builder = selectorBuilder(client, sel);
     for (;;) {
       abort?.();
-      if (!(await builder.findOne())) return { gone: true };
+      if (!(await builder.findOne())) {
+        graph.forget();
+        return { gone: true };
+      }
       const left = deadline - Date.now();
       if (left <= 0) throw new ApiError(`selector still present: ${JSON.stringify(sel)}`, "timeout");
       await pause(Math.min(POLL_MS, left), abort);
@@ -626,9 +799,24 @@ async function executeStep(
       step.onAmbiguous,
       within,
     );
+    // Relocation inside NodeHandle rewrites `found.node`, so read the gid when staging.
+    const clickStep = (): GraphTransitionStep => ({
+      action: click.long === true ? "long" : "click",
+      selector: click.sel,
+      target: stepTarget(resolved),
+      gid: found.node.gid,
+    });
     if (!verifyRequested) {
-      const clicked = await found.click(click.long === true);
-      return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
+      let staged = false;
+      try {
+        const clicked = await found.click(click.long === true);
+        graph.observe(found.tree);
+        graph.action(clickStep());
+        staged = true;
+        return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
+      } finally {
+        if (!staged) graph.forget();
+      }
     }
     // The bridge caps verification near 55 s; clamp so callers can pass big numbers.
     const verifyTimeout = Math.min(Math.max(click.timeoutMs ?? 3000, 0), 55000);
@@ -644,79 +832,144 @@ async function executeStep(
     if (click.verifyText !== undefined && !scopedText) verify.appearText = click.verifyText;
     if (click.verifyPkg !== undefined) verify.pkg = click.verifyPkg;
     if (scopedText && click.verifyGone === undefined && click.verifyPkg === undefined) {
-      const clicked = await found.click(click.long === true);
+      let staged = false;
       try {
-        await waitScoped(
-          client,
-          [
-            { textContains: click.verifyText },
-            { descContains: click.verifyText },
-            { idContains: click.verifyText },
-            { clsContains: click.verifyText },
-          ],
-          within,
-          verifyTimeout,
-          true,
-          abort,
-        );
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
-        throw err;
-      }
-      return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord, verified: true };
-    }
-    const result = await act(client, {
-      action: click.long === true ? "longClick" : "click",
-      key: found.key(),
-      expect: expectOf(found.node),
-      verify,
-    });
-    abort?.();
-    if (!result.verified) throw new AssertionError("verification failed");
-    if (scopedText) {
-      try {
-        await waitScoped(
-          client,
-          [
-            { textContains: click.verifyText },
-            { descContains: click.verifyText },
-            { idContains: click.verifyText },
-            { clsContains: click.verifyText },
-          ],
-          within,
-          verifyTimeout,
-          true,
-          abort,
-        );
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
-        throw err;
+        const clicked = await found.click(click.long === true);
+        graph.observe(found.tree);
+        try {
+          const landed = await waitScoped(
+            client,
+            [
+              { textContains: click.verifyText },
+              { descContains: click.verifyText },
+              { idContains: click.verifyText },
+              { clsContains: click.verifyText },
+            ],
+            within,
+            verifyTimeout,
+            true,
+            abort,
+          );
+          // Stage the edge only after verification passes, then close it on the landed tree.
+          graph.action(clickStep());
+          if (landed) graph.observe(landed.tree);
+        } catch (err) {
+          if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
+          throw err;
+        }
+        staged = true;
+        return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord, verified: true };
+      } finally {
+        if (!staged) graph.forget();
       }
     }
-    return {
-      key: result.acted.key,
-      text: result.acted.text,
-      byCoord: result.acted.byCoord,
-      verified: true,
-    };
+    let staged = false;
+    try {
+      graph.observe(found.tree);
+      const result = await act(client, {
+        action: click.long === true ? "longClick" : "click",
+        key: found.key(),
+        expect: expectOf(found.node),
+        verify,
+      });
+      abort?.();
+      if (!result.verified) throw new AssertionError("verification failed");
+      let landed: NodeHandle | null = null;
+      if (scopedText) {
+        try {
+          landed = await waitScoped(
+            client,
+            [
+              { textContains: click.verifyText },
+              { descContains: click.verifyText },
+              { idContains: click.verifyText },
+              { clsContains: click.verifyText },
+            ],
+            within,
+            verifyTimeout,
+            true,
+            abort,
+          );
+        } catch (err) {
+          if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
+          throw err;
+        }
+      }
+      // Stage only after every verification passed, then close on the verified tree.
+      graph.action(clickStep());
+      if (landed !== null) graph.observe(landed.tree);
+      staged = true;
+      return {
+        key: result.acted.key,
+        text: result.acted.text,
+        byCoord: result.acted.byCoord,
+        verified: true,
+      };
+    } finally {
+      if (!staged) graph.forget();
+    }
   }
   if (resolved.type) {
     const found = await locateTypingTarget(client, resolved.type, step.onAmbiguous, within);
+    // Focused typing has no lookup tree; use the cached pre-action screen and its focused node.
+    const focusedTree = found === null ? graph.peek() : null;
+    const focusedGid = focusedTree === null ? undefined : findFocusedEditable(focusedTree.root)?.gid;
+    // Typed text is never passed to the graph: the action stores only the target gid.
+    const typeStep = (gid: string | undefined): GraphTransitionStep => ({
+      action: "type",
+      ...(gid === undefined || gid === "" ? {} : { gid }),
+    });
     if (found) {
-      await found.setText(resolved.type.text, resolved.type.clear === true);
-      return { key: found.key(), text: resolved.type.text };
+      let staged = false;
+      try {
+        await found.setText(resolved.type.text, resolved.type.clear === true);
+        graph.observe(found.tree);
+        graph.action(typeStep(found.node.gid));
+        staged = true;
+        return { key: found.key(), text: resolved.type.text };
+      } finally {
+        if (!staged) graph.forget();
+      }
     }
-    const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
-    if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
-    return { text: resolved.type.text };
+    let staged = false;
+    try {
+      const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
+      if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
+      graph.action(typeStep(focusedGid));
+      staged = true;
+      return { text: resolved.type.text };
+    } finally {
+      if (!staged) graph.forget();
+    }
   }
   if (resolved.swipe) {
-    await api.swipe(resolved.swipe.x1, resolved.swipe.y1, resolved.swipe.x2, resolved.swipe.y2, resolved.swipe.ms);
-    return undefined;
+    const { x1, y1, x2, y2, ms } = resolved.swipe;
+    const direction =
+      Math.abs(x2 - x1) > Math.abs(y2 - y1) ? (x2 < x1 ? "left" : "right") : y2 < y1 ? "forward" : "backward";
+    let staged = false;
+    try {
+      await api.swipe(x1, y1, x2, y2, ms);
+      graph.action({ action: "swipe", target: direction });
+      staged = true;
+      return undefined;
+    } finally {
+      if (!staged) graph.forget();
+    }
   }
   if (resolved.key) {
-    await api.key(resolved.key.name);
-    return { name: resolved.key.name };
+    let staged = false;
+    try {
+      await api.key(resolved.key.name);
+      if (resolved.key.name === "back" || resolved.key.name === "home") {
+        graph.action({ action: "key", target: resolved.key.name });
+      } else {
+        graph.forget();
+      }
+      staged = true;
+      return { name: resolved.key.name };
+    } finally {
+      if (!staged) graph.forget();
+    }
   }
   if (resolved.assertApp) {
     const current = await api.currentPackage();
@@ -747,8 +1000,14 @@ async function executeStep(
         } else await waitAbsent(client, assertion.sel, timeoutMs, abort);
       } else {
         try {
-          if (within !== undefined) await waitScoped(client, assertion.sel, within, timeoutMs, true, abort);
-          else await waitPresent(client, assertion.sel, timeoutMs, abort);
+          if (within !== undefined) {
+            const landed = await waitScoped(client, assertion.sel, within, timeoutMs, true, abort);
+            if (landed) graph.observe(landed.tree);
+            else graph.forget();
+          } else {
+            const landed = await waitPresent(client, assertion.sel, timeoutMs, abort);
+            graph.observe(landed.tree);
+          }
         } catch (err) {
           if (err instanceof WaitTimeoutError || (err instanceof ApiError && err.code === "timeout")) {
             throw new AssertionError(`expected node missing: ${JSON.stringify(assertion.sel)}`);
@@ -770,6 +1029,7 @@ async function executeStep(
     }
     const sel = setVar.sel as Selector;
     const found = await resolveNode(client, sel, "wait", step.onAmbiguous, within);
+    graph.observe(found.tree);
     const field: FlowVarField = setVar.field ?? "text";
     const value =
       field === "text" ? found.text() : field === "desc" ? found.desc() : field === "id" ? found.id() : found.cls();
@@ -786,6 +1046,7 @@ async function executeStep(
   }
   if (resolved.sleep !== undefined) {
     await pause(resolved.sleep, abort);
+    graph.forget();
     return undefined;
   }
   if (resolved.toast !== undefined) {
@@ -818,11 +1079,12 @@ async function assertLaunchedPkg(
   client: BridgeClient,
   launched: LaunchResult,
   fail: (message: string) => Error,
-): Promise<void> {
+): Promise<TreeInfo> {
   const landed = launched.tree ?? (await dumpTree(client));
   if (landed.pkg !== "" && landed.pkg !== launched.pkg) {
     throw fail(`launch landed on ${landed.pkg}, expected ${launched.pkg}`);
   }
+  return landed;
 }
 
 function stepExitCode(err: unknown): number {
@@ -883,6 +1145,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     return 2;
   }
 
+  const graph = createFlowGraph(client, opts, deadline);
   const guardWarnings: string[] = [];
   const api = createApi(client, opts.log === undefined ? {} : { log: opts.log });
   const guards =
@@ -917,10 +1180,12 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   const takeWarnings = (): string[] => [...guardWarnings.splice(0), ...recordGrants()];
   const completed: FlowStep[] = [];
   let exitCode = 0;
+  let failed = false;
   const hud = opts.hud === true
     ? new HudSession(client, { lock: opts.lock === true, signals: opts.hudSignals === true })
     : null;
   const abortedResult = (warnings: string[] = [], code = "aborted", message = "aborted by user"): number => {
+    failed = true;
     process.stderr.write(`${message}\n`);
     for (const warning of warnings) process.stderr.write(`  warning: ${warning}\n`);
     if (opts.json === true) {
@@ -935,6 +1200,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     return 1;
   };
   const timeoutResult = (): number => {
+    failed = true;
     const message = `flow timed out after ${timeoutMs ?? 0}ms`;
     process.stderr.write(`timeout: ${message}\n`);
     if (opts.json === true) {
@@ -1018,7 +1284,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       if (key === "log" || key === "screenshot" || key === "sleep" || key === "toast" || key === "assert" || key === "assertApp") {
         continue;
       }
-      await executeStep(client, api, entry, opts.json === true, vars, guards, launchWithWait, within, checkAborted);
+      await executeStep(client, api, entry, opts.json === true, vars, guards, launchWithWait, graph, within, checkAborted);
     }
   };
 
@@ -1026,7 +1292,8 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     if (Date.now() >= deadline) return timeoutResult();
     if (opts.app !== undefined) {
       const launched = await launchWithWait(opts.app, launchTimeout());
-      await assertLaunchedPkg(client, launched, (message) => new OpError("landed_other_pkg", message));
+      const landed = await assertLaunchedPkg(client, launched, (message) => new OpError("landed_other_pkg", message));
+      graph.screen(landed);
     }
     if (hud !== null) {
       await hud.start(opts.app === undefined ? "flow" : `app: ${opts.app}`);
@@ -1041,7 +1308,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       }
       const started = Date.now();
       const attempt = (): Promise<unknown> =>
-        executeStep(client, api, step, opts.json === true, vars, guards, launchWithWait, within, checkAborted);
+        executeStep(client, api, step, opts.json === true, vars, guards, launchWithWait, graph, within, checkAborted);
       try {
         let value: unknown;
         let attempts = 1;
@@ -1156,6 +1423,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
           }
         }
         const code = stepExitCode(err);
+        failed = true;
         if (exitCode === 0) exitCode = code;
         if (step.onFail !== "continue" || (err instanceof OpError && err.code === "landed_other_pkg")) return exitCode;
       }
@@ -1163,7 +1431,11 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(takeWarnings());
     if (Date.now() >= deadline && exitCode === 0) return timeoutResult();
     return exitCode;
+  } catch (err) {
+    failed = true;
+    throw err;
   } finally {
+    await graph.flush(failed);
     await hud?.end();
   }
 }
