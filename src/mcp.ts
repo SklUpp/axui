@@ -2138,7 +2138,7 @@ async function callTool(
           }
         }
       }
-      const cachePkg = app !== undefined ? appPkg : openCount > 0 ? undefined : session.lastPkg;
+      const cachePkg = openCount > 0 ? undefined : app !== undefined ? appPkg : session.lastPkg;
       const cachedAliases = cachePkg === undefined ? undefined : session.aliasesByPkg.get(cachePkg);
       const aliases =
         explicitAliases === undefined && cachedAliases === undefined
@@ -2186,7 +2186,9 @@ async function callTool(
         if (explicitAliases !== undefined) {
           const storePkg =
             openCount === 1
-              ? finalPkg
+              ? result.ok
+                ? finalPkg
+                : undefined
               : openCount > 1
                 ? undefined
                 : appPkg ?? cachePkg ?? finalPkg;

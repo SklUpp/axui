@@ -1846,3 +1846,60 @@ describe("ax_auto mid-goal app opens", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 });
+
+describe("ax_auto alias cache coexistence and early failure", () => {
+  test("an explicit app plus a goal open does not reuse the app's cached aliases", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    fake.state.pkg = SETTINGS;
+    fake.state.screen = "welcome";
+    await session.callTool(2, "ax_inspect", {});
+    const seeded = await session.callTool(3, "ax_auto", {
+      goal: "click выйти",
+      aliases: { выйти: "Logout" },
+    });
+    expect(seeded.isError).toBe(false);
+
+    fake.state.launchScreen = "welcome";
+    fake.state.pkg = SETTINGS;
+    fake.state.screen = "welcome";
+    fake.state.lastAction = null;
+    const coexisting = await session.callTool(4, "ax_auto", {
+      app: "com.android.settings",
+      goal: "open com.example.app; click выйти",
+      maxScroll: 0,
+      captureOnFail: false,
+    });
+    expect(coexisting.isError).toBe(true);
+    expect(fake.state.lastAction).not.toBe("click:Logout");
+    expect<string>(fake.state.pkg).toBe(PKG);
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("an early failure before the open never caches aliases under the prior package", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    fake.state.pkg = PKG;
+    fake.state.screen = "welcome";
+    await session.callTool(2, "ax_inspect", {});
+    const failed = await session.callTool(3, "ax_auto", {
+      goal: "click zzzz-not-a-widget; open com.android.settings; click выйти",
+      aliases: { выйти: "Logout" },
+      maxScroll: 0,
+      captureOnFail: false,
+    });
+    expect(failed.isError).toBe(true);
+    expect(fake.state.lastAction).not.toBe("click:Logout");
+
+    fake.state.screen = "welcome";
+    fake.state.lastAction = null;
+    const polluted = await session.callTool(4, "ax_auto", {
+      goal: "click выйти",
+      maxScroll: 0,
+      captureOnFail: false,
+    });
+    expect(polluted.isError).toBe(true);
+    expect(fake.state.lastAction).not.toBe("click:Logout");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});
