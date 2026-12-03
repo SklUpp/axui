@@ -1803,3 +1803,46 @@ describe("ax_auto review hardening", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 });
+
+describe("ax_auto mid-goal app opens", () => {
+  test("opening an app mid-goal neither leaks prior aliases nor caches under the old package", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    fake.state.screen = "welcome";
+    await session.callTool(2, "ax_inspect", {});
+    const seeded = await session.callTool(3, "ax_auto", {
+      goal: "click выйти",
+      aliases: { выйти: "Logout" },
+    });
+    expect(seeded.isError).toBe(false);
+    expect<string>(fake.state.screen).toBe("login");
+
+    fake.state.pkg = PKG;
+    fake.state.screen = "welcome";
+    fake.state.launchScreen = "welcome";
+    fake.state.lastAction = null;
+    const leaked = await session.callTool(4, "ax_auto", {
+      goal: "wait 10; open com.android.settings; click выйти",
+      maxScroll: 0,
+      captureOnFail: false,
+    });
+    expect(leaked.isError).toBe(true);
+    expect(fake.state.lastAction).not.toBe("click:Logout");
+
+    fake.state.pkg = PKG;
+    fake.state.screen = "welcome";
+    await session.callTool(5, "ax_inspect", {});
+    const opened = await session.callTool(6, "ax_auto", {
+      goal: "wait 10; open com.android.settings; click выйти",
+      aliases: { выйти: "Logout" },
+    });
+    expect(opened.isError).toBe(false);
+    expect<string>(fake.state.pkg).toBe(SETTINGS);
+
+    fake.state.screen = "welcome";
+    const reused = await session.callTool(7, "ax_auto", { goal: "click выйти" });
+    expect(reused.isError).toBe(false);
+    expect<string>(fake.state.screen).toBe("login");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+});

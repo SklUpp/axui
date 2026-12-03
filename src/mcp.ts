@@ -36,7 +36,7 @@ import {
 import { AxSelect, treeContainsText, type SelectorEntry } from "./select.ts";
 import { analyzeTree } from "./analyze.ts";
 import { runFlow } from "./flow.ts";
-import { doPublic, runDo, summarizeDo, type DoOptions, type DoResult, type UntilCondition } from "./do.ts";
+import { doPublic, parseGoal, runDo, summarizeDo, type DoOptions, type DoResult, type UntilCondition } from "./do.ts";
 import { AmbiguousError, candidateViews, failureShotFile, findByKey, resolveCandidates, type ResolveOptions } from "./recover.ts";
 import { exitCodeFor } from "./schema.ts";
 import { UsageError } from "./args.ts";
@@ -2109,13 +2109,22 @@ async function callTool(
             }
           : undefined;
       const explicitAliases = stringMapArg(args, "aliases");
-      const firstStep =
-        Array.isArray(steps) && steps[0] !== null && typeof steps[0] === "object" && !Array.isArray(steps[0])
-          ? (steps[0] as Record<string, unknown>)
-          : undefined;
-      const opensApp =
-        (goal !== undefined && /^\s*(?:open|открой)(?![\p{L}\p{M}\p{N}_])/iu.test(goal)) ||
-        firstStep?.action === "open";
+      let openCount = 0;
+      if (goal !== undefined) {
+        try {
+          openCount = parseGoal(goal).filter((segment) => segment.action === "open").length;
+        } catch {
+          openCount = Number.POSITIVE_INFINITY; // unparsable goal: never leak another package's aliases
+        }
+      } else if (Array.isArray(steps)) {
+        openCount = steps.filter(
+          (step) =>
+            step !== null &&
+            typeof step === "object" &&
+            !Array.isArray(step) &&
+            (step as Record<string, unknown>).action === "open",
+        ).length;
+      }
       let appPkg: string | undefined;
       if (app !== undefined) {
         if (PACKAGE_RE.test(app)) {
@@ -2129,7 +2138,7 @@ async function callTool(
           }
         }
       }
-      const cachePkg = app !== undefined ? appPkg : opensApp ? undefined : session.lastPkg;
+      const cachePkg = app !== undefined ? appPkg : openCount > 0 ? undefined : session.lastPkg;
       const cachedAliases = cachePkg === undefined ? undefined : session.aliasesByPkg.get(cachePkg);
       const aliases =
         explicitAliases === undefined && cachedAliases === undefined
@@ -2175,7 +2184,12 @@ async function callTool(
         }
         if (finalPkg !== undefined && PACKAGE_RE.test(finalPkg)) rememberPkg(session, finalPkg);
         if (explicitAliases !== undefined) {
-          const storePkg = appPkg ?? cachePkg ?? finalPkg;
+          const storePkg =
+            openCount === 1
+              ? finalPkg
+              : openCount > 1
+                ? undefined
+                : appPkg ?? cachePkg ?? finalPkg;
           if (storePkg !== undefined && PACKAGE_RE.test(storePkg)) {
             rememberAliases(session, storePkg, explicitAliases);
           }
