@@ -229,6 +229,7 @@ const FINAL_CODES: Record<string, true> = {
   loop_detected: true,
   confirmation_required: true,
   scope_not_found: true,
+  landed_other_pkg: true,
 };
 
 /**

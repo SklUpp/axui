@@ -1317,6 +1317,79 @@ describe("runDo task mode and viewport behavior", () => {
     expect(fired.device.clicks).toEqual([fired.logout.key]);
   });
 
+  test("a non-clickable label with no clickable ancestor taps its coordinates", async () => {
+    const label = uiNode({ cls: "android.widget.TextView", text: "Action", bounds: [100, 300, 500, 400] });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [label])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onClick = () => {
+      device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Action", maxScroll: 0, maxRecover: 0 });
+    expect(result.ok).toBe(true);
+    expect(device.clicks).toEqual([label.key]);
+  }, 10000);
+
+  test("long press promotes a long-clickable-only node", async () => {
+    const item = uiNode({
+      cls: "android.widget.TextView",
+      text: "Action",
+      longClickable: true,
+      clickable: false,
+      bounds: [100, 300, 500, 400],
+    });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [item])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onClick = () => {
+      device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), { goal: "long Action", maxScroll: 0, maxRecover: 0 });
+    expect(result.ok).toBe(true);
+    expect(device.clicks).toEqual([item.key]);
+  }, 10000);
+
+  test("a same-node fallback keeps the GID guard after a screen change", async () => {
+    const row = (gid: string): UiNode =>
+      uiNode(
+        {
+          cls: "android.widget.LinearLayout",
+          id: `row-${gid}`,
+          gid,
+          clickable: true,
+          bounds: [0, 300, 1080, 700],
+        },
+        [uiNode({ cls: "android.widget.TextView", text: "Action", bounds: [40, 340, 500, 500] })],
+      );
+    const first = row("g1");
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [first])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    const replacement = row("g2");
+    device.clickErrors = 1;
+    device.onClickError = () => {
+      device.tree.root.children = [replacement];
+      indexKeys(device.tree.root);
+      device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Action", maxScroll: 0, maxRecover: 0 });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).toEqual([first.key]);
+    expect((result.steps[0]?.warnings ?? []).join(" ")).toContain("screen moved to a different node");
+  }, 10000);
+
   test("a changed screen promotes a fallback label to its clickable row", async () => {
     const label = uiNode({ cls: "android.widget.TextView", text: "Action", bounds: [40, 340, 500, 500] });
     const row = uiNode(

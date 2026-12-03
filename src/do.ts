@@ -425,19 +425,30 @@ function assertScope(tree: TreeInfo, within: Selector | undefined): void {
   throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(within)}`, "scope_not_found");
 }
 
-/** Nearest enabled clickable ancestor for a matched node, honoring `within`. */
+/** Nearest enabled clickable/long-clickable ancestor for a matched node, honoring `within`. */
 function clickableTarget(
   tree: TreeInfo,
   entry: { node: UiNode; ancestors: UiNode[] },
+  action: "click" | "long",
   within?: Selector,
 ): UiNode | null {
   const allowed = (node: UiNode): boolean => within === undefined || nodeInScope(tree, node, within);
-  if (entry.node.clickable && entry.node.enabled && allowed(entry.node)) return entry.node;
-  for (let i = entry.ancestors.length - 1; i >= 0; i--) {
-    const ancestor = entry.ancestors[i];
-    if (ancestor && ancestor.clickable && ancestor.enabled && allowed(ancestor)) return ancestor;
+  const find = (accept: (node: UiNode) => boolean): UiNode | null => {
+    if (accept(entry.node) && entry.node.enabled && allowed(entry.node)) return entry.node;
+    for (let i = entry.ancestors.length - 1; i >= 0; i--) {
+      const ancestor = entry.ancestors[i];
+      if (ancestor && accept(ancestor) && ancestor.enabled && allowed(ancestor)) return ancestor;
+    }
+    return null;
+  };
+  if (action === "long") {
+    const target = find((node) => node.longClickable);
+    if (target !== null) return target;
   }
-  return null;
+  const target = find((node) => node.clickable);
+  if (target !== null) return target;
+  // No affordance: tap the matched coordinates, as clickNode still allows.
+  return entry.node.enabled ? entry.node : null;
 }
 
 /** Vertical, larger scrollables first: horizontal strips are a last resort. */
@@ -732,7 +743,6 @@ function actionable(
   const resolved = resolveTargetCached(tree, match.key, action, targets);
   if (!resolved) return null;
   if (action === "type" && !resolved.node.editable) return null;
-  if (action === "click" && !resolved.node.clickable) return null;
   if (action === "long" && !resolved.node.clickable && !resolved.node.longClickable) return null;
   return {
     selector: resolved.selector,
@@ -777,25 +787,31 @@ function describeMatch(match: MatchInfo): string {
   return `${JSON.stringify(label)} bounds=[${match.bounds.join(",")}] sid=${match.sid}`;
 }
 
+interface AlternativeChoice {
+  selector: Selector;
+  /** True when the selector targets the primary node (or its label). */
+  sameNode: boolean;
+}
+
 function alternativeSelectors(
   tree: TreeInfo,
   selected: Attempt,
   others: Attempt[],
   action: "click" | "long" | "type",
-): Selector[] {
-  const out: Selector[] = [];
-  const push = (selector: Selector, unique: boolean): void => {
+): AlternativeChoice[] {
+  const out: AlternativeChoice[] = [];
+  const push = (selector: Selector, unique: boolean, sameNode: boolean): void => {
     if (!unique) return;
     if (sameSelector(selector, selected.selector)) return;
     if (selector.some((group) => Object.keys(group).length === 0)) return;
-    if (out.some((entry) => sameSelector(entry, selector))) return;
-    out.push(selector);
+    if (out.some((entry) => sameSelector(entry.selector, selector))) return;
+    out.push({ selector, sameNode });
   };
   const resolved = resolveTarget(tree, selected.matchKey, action);
   if (resolved) {
-    for (const candidate of resolved.candidates) push(candidate.sel, candidate.unique);
+    for (const candidate of resolved.candidates) push(candidate.sel, candidate.unique, true);
   }
-  for (const other of others) push(other.selector, other.unique);
+  for (const other of others) push(other.selector, other.unique, false);
   return out;
 }
 
@@ -1567,7 +1583,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             { selector: primary.selector, target: primary.target },
           ];
           for (const alternative of alternatives) {
-            choices.push({ selector: alternative, target: undefined });
+            choices.push({
+              selector: alternative.selector,
+              target: alternative.sameNode ? primary.target : undefined,
+            });
           }
           let verified = false;
           const selector: Selector | undefined = primary.selector;
@@ -1593,7 +1612,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               continue;
             }
             const entry = matches[0];
-            const liveTarget = entry === undefined ? null : clickableTarget(currentTree, entry, within);
+            const liveTarget =
+              entry === undefined
+                ? null
+                : clickableTarget(currentTree, entry, segment.action === "long" ? "long" : "click", within);
             if (liveTarget === null) {
               stepWarnings.push(`attempt ${attemptIndex + 1} skipped: no enabled clickable target`);
               carriedTree = currentTree;
@@ -1667,8 +1689,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             choices.push({ selector: primary.selector, target: primary.target });
             const alternatives = alternativeSelectors(located.tree, primary, located.attempts.slice(1), "type");
             for (const alternative of alternatives) {
-              if (AxSelect.find(located.tree.root, alternative, { limit: 2 }).length === 1) {
-                choices.push({ selector: alternative, target: undefined });
+              if (AxSelect.find(located.tree.root, alternative.selector, { limit: 2 }).length === 1) {
+                choices.push({ selector: alternative.selector, target: undefined });
               }
             }
           }

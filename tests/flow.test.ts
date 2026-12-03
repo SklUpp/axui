@@ -1040,6 +1040,41 @@ describe("flow allowPermissions", () => {
     const doc = JSON.parse(output.trim().split("\n").pop() ?? "{}") as Record<string, unknown>;
     expect(doc.code).toBe("aborted");
   });
+
+  test("wrong-package launch stops without retrying", async () => {
+    class WrongPkgClient extends BridgeClient {
+      launches = 0;
+
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "launch") {
+          this.launches++;
+          return { ok: true, value: { pkg: "com.termux", ms: 1 }, ms: 1 };
+        }
+        if (op === "tree") {
+          return { ok: true, value: { ...permissionDialogTree(), pkg: "com.other.app", hash: "wrong-pkg" }, ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    const client = new WrongPkgClient();
+    const file = writeFlow({
+      steps: [
+        { launch: { app: "com.termux", timeoutMs: 150 } },
+        { log: "after" },
+      ],
+    });
+    const { result, output } = await withStdout(() =>
+      runFlow(client, file, { json: true, allowDismiss: false }),
+    );
+    expect(result).toBe(1);
+    expect(client.launches).toBe(1);
+    const doc = JSON.parse(output.trim().split("\n").pop() ?? "{}") as Record<string, unknown>;
+    expect(doc.code).toBe("landed_other_pkg");
+  });
 });
 
 test("guard failures surface as step warnings", async () => {

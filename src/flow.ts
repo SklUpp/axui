@@ -125,10 +125,10 @@ class AssertionError extends Error {
   }
 }
 
-/** Stops a flow when the HUD abort flag is set during a wait. */
+/** Stops a flow when the HUD aborts or a launch lands on the wrong package. */
 class FlowAbort extends Error {
-  constructor() {
-    super("aborted by user");
+  constructor(message = "aborted by user", readonly code = "aborted") {
+    super(message);
     this.name = "FlowAbort";
   }
 }
@@ -586,10 +586,7 @@ async function executeStep(
     abort?.();
     const launched = await launcher(resolved.launch.app, resolved.launch.timeoutMs);
     abort?.();
-    const landed = launched.tree ?? (await dumpTree(client));
-    if (landed.pkg !== launched.pkg) {
-      throw new ApiError(`launch landed on ${landed.pkg}, expected ${launched.pkg}`, "not_found");
-    }
+    await assertLaunchedPkg(client, launched, (message) => new FlowAbort(message, "landed_other_pkg"));
     return { pkg: launched.pkg };
   }
   if (resolved.waitFor) {
@@ -816,6 +813,18 @@ function stepTarget(step: FlowStep): string | undefined {
   return step.id ?? actionKey(step);
 }
 
+/** Verifies a launch only bound to the package the launcher reported. */
+async function assertLaunchedPkg(
+  client: BridgeClient,
+  launched: LaunchResult,
+  fail: (message: string) => Error,
+): Promise<void> {
+  const landed = launched.tree ?? (await dumpTree(client));
+  if (landed.pkg !== "" && landed.pkg !== launched.pkg) {
+    throw fail(`launch landed on ${landed.pkg}, expected ${launched.pkg}`);
+  }
+}
+
 function stepExitCode(err: unknown): number {
   if (err instanceof AmbiguousError || err instanceof ExhaustedError) return 1;
   if (err instanceof RecoveryTimeoutError) return 4;
@@ -911,14 +920,14 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   const hud = opts.hud === true
     ? new HudSession(client, { lock: opts.lock === true, signals: opts.hudSignals === true })
     : null;
-  const abortedResult = (warnings: string[] = []): number => {
-    process.stderr.write("aborted by user\n");
+  const abortedResult = (warnings: string[] = [], code = "aborted", message = "aborted by user"): number => {
+    process.stderr.write(`${message}\n`);
     for (const warning of warnings) process.stderr.write(`  warning: ${warning}\n`);
     if (opts.json === true) {
       process.stdout.write(
         JSON.stringify({
           ok: false,
-          code: "aborted",
+          code,
           ...(warnings.length > 0 ? { warnings } : {}),
         }) + "\n",
       );
@@ -1001,7 +1010,8 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     const candidates = [flow.app, ...completed.map((entry) => entry.launch?.app)];
     const app = candidates.find((value): value is string => typeof value === "string" && value !== "");
     if (!app) throw new FlowError("relaunch needs a flow-level app or a launch step");
-    await launchWithWait(app, launchTimeout());
+    const launched = await launchWithWait(app, launchTimeout());
+    await assertLaunchedPkg(client, launched, (message) => new OpError("landed_other_pkg", message));
     checkDeadline();
     for (const entry of completed) {
       const key = actionKey(entry);
@@ -1015,7 +1025,8 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   try {
     if (Date.now() >= deadline) return timeoutResult();
     if (opts.app !== undefined) {
-      await launchWithWait(opts.app, launchTimeout());
+      const launched = await launchWithWait(opts.app, launchTimeout());
+      await assertLaunchedPkg(client, launched, (message) => new OpError("landed_other_pkg", message));
     }
     if (hud !== null) {
       await hud.start(opts.app === undefined ? "flow" : `app: ${opts.app}`);
@@ -1098,7 +1109,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
         completed.push(step);
       } catch (err) {
         const stepWarnings = takeWarnings();
-        if (err instanceof FlowAbort) return abortedResult(stepWarnings);
+        if (err instanceof FlowAbort) return abortedResult(stepWarnings, err.code, err.message);
         if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(stepWarnings);
         const ms = Date.now() - started;
         const message = errorText(err);
