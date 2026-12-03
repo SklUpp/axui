@@ -12,6 +12,7 @@ import {
   analyzeTree,
   resolveTarget,
   type AnalyzeResult,
+  type MatchInfo,
   type PlanAction,
   type ResolvedTarget,
 } from "./analyze.ts";
@@ -76,13 +77,35 @@ export function resolveTargetCached(
   matchKey: string,
   action: ResolveOptions["action"],
   cache: Map<string, ResolvedTarget | null> | undefined,
+  match?: MatchInfo,
 ): ResolvedTarget | null {
   // "wait" has no PlanAction equivalent; resolveTarget handles it via its default branch.
   const planAction = action as PlanAction;
-  if (!cache) return resolveTarget(tree, matchKey, planAction);
   const id = `${action}:${matchKey}`;
-  if (!cache.has(id)) cache.set(id, resolveTarget(tree, matchKey, planAction));
-  return cache.get(id) ?? null;
+  if (cache?.has(id)) return cache.get(id) ?? null;
+  const resolved =
+    match !== undefined && match.actionHint === planAction
+      ? resolveTargetFromMatch(tree, match)
+      : resolveTarget(tree, matchKey, planAction);
+  cache?.set(id, resolved);
+  return resolved;
+}
+
+/** Rebuilds a target resolution from analysis the caller already paid for. */
+function resolveTargetFromMatch(tree: TreeInfo, match: MatchInfo): ResolvedTarget | null {
+  if (!match.recommended || !match.recommendedKind) return null;
+  const node = findByKey(tree.root, match.targetKey);
+  if (!node) return null;
+  const chosen = match.candidates.find((entry) => entry.kind === match.recommendedKind);
+  return {
+    key: node.key,
+    node,
+    selector: match.recommended,
+    kind: match.recommendedKind,
+    unique: chosen?.unique ?? false,
+    candidates: match.candidates,
+    warnings: match.warnings,
+  };
 }
 
 export interface ResolvedCandidate {
@@ -697,6 +720,10 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
     };
   }
 
+  if (within !== null && AxSelect.first(tree.root, within) === null) {
+    return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
+  }
+
   const seen = new Set<string>();
   const candidates: ResolvedCandidate[] = [];
   const push = (candidate: ResolvedCandidate | null): void => {
@@ -709,7 +736,7 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
   if (opts.query !== undefined && opts.query !== "") {
     const analysis = opts.analysis ?? analyzeTree(tree, { query: opts.query });
     for (const match of analysis.matches) {
-      const resolved = resolveTargetCached(tree, match.key, opts.action, opts.targets);
+      const resolved = resolveTargetCached(tree, match.key, opts.action, opts.targets, match);
       if (!resolved) continue;
       if (opts.action === "click" && !resolved.node.clickable) continue;
       if (opts.action === "long" && !resolved.node.clickable && !resolved.node.longClickable) continue;
@@ -734,9 +761,6 @@ export function resolveCandidates(tree: TreeInfo, opts: ResolveOptions): Resolve
   const structuralOnly = opts.selector !== undefined && !labelSelector(opts.selector);
   if (structuralOnly) candidates.sort(compareKeyOrder);
   else candidates.sort(sortCandidates);
-  if (within !== null && AxSelect.first(tree.root, within) === null) {
-    return { candidate: null, candidates: [], ambiguous: false, scopeMissing: true, observed };
-  }
   const pool = within === null ? candidates : candidates.filter((candidate) => candidate.inScope);
   // Goal text ("click Wi-Fi") is exact by intent: if exactly one candidate
   // matches its label exactly, substring neighbours are not ambiguity.
