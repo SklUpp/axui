@@ -1545,9 +1545,9 @@ describe("flow graph edge accuracy and privacy", () => {
 
   test("records the relocated source screen after a stale_key click", async () => {
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-flow-relocate-"));
-    const go = () => graphNode({ cls: "android.widget.Button", text: "Go", id: "go", gid: "gid-go", clickable: true, bounds: [0, 0, 100, 100] });
-    const first = graphTree("s1", [go()]);
-    const relocated = graphTree("s2", [graphNode({ cls: "android.widget.TextView", text: "Moved", id: "moved", bounds: [0, 0, 100, 100] }), go()]);
+    const go = (gid: string) => graphNode({ cls: "android.widget.Button", text: "Go", id: "go", gid, clickable: true, bounds: [0, 0, 100, 100] });
+    const first = graphTree("s1", [go("gid-before")]);
+    const relocated = graphTree("s2", [graphNode({ cls: "android.widget.TextView", text: "Moved", id: "moved", bounds: [0, 0, 100, 100] }), go("gid-relocated")]);
     const after = graphTree("s3", [graphNode({ cls: "android.widget.TextView", text: "Done", id: "done", bounds: [0, 0, 100, 100] })]);
     class RelocatedClickClient extends BridgeClient {
       dumps = 0;
@@ -1583,6 +1583,97 @@ describe("flow graph edge accuracy and privacy", () => {
       expect(clickEdge?.from).toBe(graphScreenIdOf(relocated));
       expect(clickEdge?.to).toBe(graphScreenIdOf(after));
       expect(clickEdge?.from).not.toBe(graphScreenIdOf(first));
+      expect(clickEdge?.action).toEqual({ kind: "click", gid: "gid-relocated" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("a failed verified click with onFail continue records no edge", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-flow-failed-click-"));
+    const screen = graphTree("f1", [
+      graphNode(
+        { cls: "android.widget.FrameLayout", id: "panel", bounds: [0, 0, 200, 200] },
+        [graphNode({ cls: "android.widget.Button", text: "Go", id: "go", gid: "gid-go", clickable: true, bounds: [0, 0, 100, 100] })],
+      ),
+    ]);
+    class VerifyFailClient extends BridgeClient {
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "launch") return { ok: true, value: { pkg: PKG, ms: 1 }, ms: 1 };
+        if (op === "idle") return { ok: true, value: { stable: true, hash: screen.hash, waitedMs: 0 }, ms: 1 };
+        if (op === "tree") return { ok: true, value: screen, ms: 1 };
+        if (op === "click") return { ok: true, value: { clicked: { key: "0.0", text: "Go", bounds: [0, 0, 100, 100], byCoord: false } }, ms: 1 };
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const result = await withStdout(() =>
+        runFlow(
+          new VerifyFailClient(),
+          writeFlow({
+            app: PKG,
+            steps: [
+              { launch: { app: PKG } },
+              {
+                click: {
+                  sel: [{ text: "Go" }],
+                  verifyText: "Missing",
+                  timeoutMs: 20,
+                },
+                onFail: "continue",
+                recover: false,
+              },
+              { waitFor: { sel: [{ text: "Go" }], timeoutMs: 200 } },
+            ],
+          }),
+          { graphDir: dir, within: [{ id: "panel" }] },
+        ),
+      );
+      expect(result.result).toBe(5);
+      const graph = JSON.parse(readFileSync(listGraphs(dir)[0]!.path, "utf8")) as GraphFile;
+      expect(graph.edges).toEqual([]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("sleep between a click and an assert prevents a stale edge", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-flow-sleep-barrier-"));
+    const screen = graphTree("b1", [graphNode({ cls: "android.widget.Button", text: "Go", id: "go", gid: "gid-go", clickable: true, bounds: [0, 0, 100, 100] })]);
+    class SleepBarrierClient extends BridgeClient {
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "launch") return { ok: true, value: { pkg: PKG, ms: 1 }, ms: 1 };
+        if (op === "idle") return { ok: true, value: { stable: true, hash: screen.hash, waitedMs: 0 }, ms: 1 };
+        if (op === "tree") return { ok: true, value: screen, ms: 1 };
+        if (op === "click") return { ok: true, value: { clicked: { key: "0.0", text: "Go", bounds: [0, 0, 100, 100], byCoord: false } }, ms: 1 };
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const result = await withStdout(() =>
+        runFlow(
+          new SleepBarrierClient(),
+          writeFlow({
+            app: PKG,
+            steps: [
+              { launch: { app: PKG } },
+              { click: { sel: [{ text: "Go" }] } },
+              { sleep: 10 },
+              { assert: { sel: [{ text: "Go" }], exists: true, timeoutMs: 200 } },
+            ],
+          }),
+          { graphDir: dir },
+        ),
+      );
+      expect(result.result).toBe(0);
+      const graph = JSON.parse(readFileSync(listGraphs(dir)[0]!.path, "utf8")) as GraphFile;
+      expect(graph.edges.some((edge) => edge.action.kind === "click")).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

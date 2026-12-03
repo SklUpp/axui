@@ -644,12 +644,16 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
     last = tree;
   };
   const action = (step: GraphTransitionStep): void => {
-    if (last === null) return;
+    if (last === null) {
+      pending = null;
+      return;
+    }
     pending = { beforeTree: last, step };
     last = null;
   };
   const forget = (): void => {
     last = null;
+    pending = null;
   };
   const screen = (tree: TreeInfo | null | undefined): void => {
     if (!tree) return;
@@ -795,16 +799,17 @@ async function executeStep(
       step.onAmbiguous,
       within,
     );
-    const clickStep: GraphTransitionStep = {
+    // Relocation inside NodeHandle rewrites `found.node`, so read the gid when staging.
+    const clickStep = (): GraphTransitionStep => ({
       action: click.long === true ? "long" : "click",
       selector: click.sel,
       target: stepTarget(resolved),
       gid: found.node.gid,
-    };
+    });
     if (!verifyRequested) {
       const clicked = await found.click(click.long === true);
       graph.observe(found.tree);
-      graph.action(clickStep);
+      graph.action(clickStep());
       return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
     }
     // The bridge caps verification near 55 s; clamp so callers can pass big numbers.
@@ -823,7 +828,6 @@ async function executeStep(
     if (scopedText && click.verifyGone === undefined && click.verifyPkg === undefined) {
       const clicked = await found.click(click.long === true);
       graph.observe(found.tree);
-      graph.action(clickStep);
       try {
         const landed = await waitScoped(
           client,
@@ -838,6 +842,8 @@ async function executeStep(
           true,
           abort,
         );
+        // Stage the edge only after verification passes, then close it on the landed tree.
+        graph.action(clickStep());
         if (landed) graph.observe(landed.tree);
       } catch (err) {
         if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
@@ -854,10 +860,10 @@ async function executeStep(
     });
     abort?.();
     if (!result.verified) throw new AssertionError("verification failed");
-    graph.action(clickStep);
+    let landed: NodeHandle | null = null;
     if (scopedText) {
       try {
-        const landed = await waitScoped(
+        landed = await waitScoped(
           client,
           [
             { textContains: click.verifyText },
@@ -870,12 +876,14 @@ async function executeStep(
           true,
           abort,
         );
-        if (landed) graph.observe(landed.tree);
       } catch (err) {
         if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
         throw err;
       }
     }
+    // Stage only after every verification passed, then close on the verified tree.
+    graph.action(clickStep());
+    if (landed !== null) graph.observe(landed.tree);
     return {
       key: result.acted.key,
       text: result.acted.text,
