@@ -47,6 +47,7 @@ import {
   loadGraphByKeys,
   resolveAppVersion,
   resolveDeviceKey,
+  screenFingerprint,
   shortestPath,
 } from "./graph.ts";
 import { destructiveIn, sanitizeDeviceText } from "./safety.ts";
@@ -2753,9 +2754,32 @@ async function callTool(
       }
       const lookupDevice = rawDevice ?? (await resolveDeviceKey(client));
       const device = sanitizeDeviceText(lookupDevice);
-      const fromScreenId = requestedFrom ?? graphScreenIdOf(await dumpTree(client));
       const appVersion = await resolveAppVersion(client, pkg, { timeoutMs: 1000 }).catch(() => undefined);
       const graph = loadGraphByKeys(lookupDevice, pkg, { appVersion });
+      let fromScreenId: string;
+      if (requestedFrom !== undefined) {
+        fromScreenId = requestedFrom;
+      } else {
+        const liveTree = await dumpTree(client);
+        const structId = graphScreenIdOf(liveTree, false);
+        const labelId = graphScreenIdOf(liveTree, true);
+        if (graph.screens.some((screen) => screen.id === structId)) {
+          fromScreenId = structId;
+        } else if (graph.screens.some((screen) => screen.id === labelId)) {
+          fromScreenId = labelId;
+        } else {
+          const fp0 = screenFingerprint(liveTree, false);
+          const fp1 = screenFingerprint(liveTree, true);
+          const variant = graph.screens.find(
+            (screen) =>
+              screen.fingerprint === fp0 ||
+              screen.fingerprint === fp1 ||
+              screen.variants?.includes(fp0) === true ||
+              screen.variants?.includes(fp1) === true,
+          );
+          fromScreenId = variant?.id ?? structId;
+        }
+      }
       const steps = shortestPath(graph, fromScreenId, {
         ...(toScreenId === undefined ? {} : { toScreenId }),
         ...(query === undefined ? {} : { query }),
@@ -2867,7 +2891,8 @@ async function handleRequest(
       if (structured) response.structuredContent = structured;
       return { jsonrpc: "2.0", id, result: response };
     } catch (err) {
-      const code = err instanceof OpError || err instanceof BridgeError ? err.code : "internal";
+      const rawCode = err instanceof OpError || err instanceof BridgeError ? err.code : "internal";
+      const code = /^[a-z][a-z0-9_]*$/.test(rawCode) ? rawCode : "bridge_error";
       const message = err instanceof Error ? err.message : String(err);
       process.stderr.write(`ax mcp: ${name} failed: ${code}: ${sanitizeDeviceText(message)}\n`);
       const errorValue: Record<string, unknown> = {

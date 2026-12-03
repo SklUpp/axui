@@ -6,7 +6,7 @@ import { PKG, SETTINGS, URI_PKG, buildTree, createFakeState, startFakeBridge, ty
 import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
 import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
-import { graphScreenIdOf, saveGraph } from "../src/graph.ts";
+import { graphScreenIdOf, recordScreen, saveGraph } from "../src/graph.ts";
 import type { GraphFile } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -1702,13 +1702,44 @@ describe("ax_graph_path", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 
-  test("defaults fromScreenId to graphScreenIdOf(tree)", async () => {
+  test("defaults fromScreenId with structural, label-aware, and variant resolution", async () => {
     const fake = await bridge();
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
-    const liveId = graphScreenIdOf(buildTree(fake.state));
-    const graph = graphFixture("device-1", PKG);
-    graph.screens[0].id = liveId;
-    graph.edges[0].from = liveId;
+    const liveTree = buildTree(fake.state);
+    const graph: GraphFile = {
+      schema: 1,
+      device: "device-1",
+      pkg: PKG,
+      appVersion: ":",
+      updatedAt: Date.now(),
+      screens: [],
+      edges: [],
+    };
+    const stored = recordScreen(graph, liveTree, { persistLabels: true });
+    if (stored === undefined) throw new Error("live screen was not recorded");
+    const structId = graphScreenIdOf(liveTree, false);
+    const labelId = graphScreenIdOf(liveTree, true);
+    expect(labelId).not.toBe(structId);
+    expect(stored.id).toBe(labelId);
+    graph.screens.push({
+      id: "screen-b",
+      fingerprint: "fp-b",
+      pkg: PKG,
+      activity: liveTree.activity,
+      windowType: 0,
+      labels: [],
+      nodes: [],
+      seen: 1,
+      lastSeen: Date.now(),
+    });
+    graph.edges.push({
+      from: stored.id,
+      to: "screen-b",
+      action: { kind: "click", gid: "abc123" },
+      seen: 1,
+      ok: 1,
+      lastSeen: Date.now(),
+    });
     saveGraph(graph, { dir, persistLabels: true });
     const session = await initialized(fake, { AX_GRAPH_DIR: dir });
 
@@ -1719,10 +1750,10 @@ describe("ax_graph_path", () => {
     });
     expect(result.isError).toBe(false);
     const value = obj(result.structuredContent);
-    expect(value.fromScreenId).toBe(liveId);
+    expect(value.fromScreenId).toBe(labelId);
     expect(value.found).toBe(true);
     const steps = list(value.steps).map(obj);
-    expect(steps[0]).toMatchObject({ from: liveId, to: "screen-b" });
+    expect(steps[0]).toMatchObject({ from: labelId, to: "screen-b" });
     expect(await session.end()).toBe(0);
     rmSync(dir, { recursive: true, force: true });
   }, 20000);
