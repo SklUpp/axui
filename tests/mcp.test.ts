@@ -6,7 +6,7 @@ import { PKG, SETTINGS, URI_PKG, buildTree, createFakeState, startFakeBridge, ty
 import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
 import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
-import { saveGraph } from "../src/graph.ts";
+import { graphScreenIdOf, saveGraph } from "../src/graph.ts";
 import type { GraphFile } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
@@ -161,6 +161,7 @@ function graphFixture(device: string, pkg: string): GraphFile {
     schema: 1,
     device,
     pkg,
+    appVersion: ":",
     updatedAt: now,
     screens: [
       {
@@ -1584,7 +1585,14 @@ describe("ax_graph_path", () => {
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
     saveGraph(graphFixture("device-1", PKG), { dir, persistLabels: true });
     const session = await initialized(fake, { AX_GRAPH_DIR: dir });
-    const result = await session.callTool(1, "ax_graph_path", {
+    const listed = await session.request(1, "tools/list");
+    const schemas = new Map(
+      list(obj(listed.result).tools).map((entry) => {
+        const tool = obj(entry);
+        return [String(tool.name), obj(tool.outputSchema)] as const;
+      }),
+    );
+    const result = await session.callTool(2, "ax_graph_path", {
       app: PKG,
       device: "device-1",
       fromScreenId: "screen-a",
@@ -1592,6 +1600,8 @@ describe("ax_graph_path", () => {
     });
     expect(result.isError).toBe(false);
     const value = obj(result.structuredContent);
+    const schema = obj(schemas.get("ax_graph_path"));
+    expect(validateAgainst(value, schema, schema)).toBeNull();
     expect(value).toMatchObject({
       ok: true,
       pkg: PKG,
@@ -1628,7 +1638,18 @@ describe("ax_graph_path", () => {
     expect(hitValue.toScreenId).toBeUndefined();
     expect(list(hitValue.steps)).toHaveLength(1);
 
-    const miss = await session.callTool(2, "ax_graph_path", {
+    const unknownApp = await session.callTool(2, "ax_graph_path", {
+      app: "NoSuchAppLabel",
+      device: "device-1",
+      toScreenId: "screen-b",
+    });
+    expect(unknownApp.isError).toBe(true);
+    const unknownValue = obj(unknownApp.structuredContent);
+    expect(unknownValue.code).toBe("not_found");
+    expect(obj(unknownValue.untrusted).provenance).toBe("device-ui");
+    expect(list(obj(unknownValue.untrusted).fields)).toContain("suggestions");
+
+    const miss = await session.callTool(3, "ax_graph_path", {
       app: PKG,
       device: "device-1",
       fromScreenId: "screen-a",
@@ -1636,6 +1657,26 @@ describe("ax_graph_path", () => {
     });
     expect(miss.isError).toBe(false);
     expect(obj(miss.structuredContent)).toMatchObject({ found: false, steps: [] });
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
+  test("uses the raw device key for lookup and sanitizes only the response", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    saveGraph(graphFixture("dev\nice", PKG), { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+
+    const result = await session.callTool(1, "ax_graph_path", {
+      app: PKG,
+      device: "dev\nice",
+      fromScreenId: "screen-a",
+      toScreenId: "screen-b",
+    });
+    expect(result.isError).toBe(false);
+    const value = obj(result.structuredContent);
+    expect(value.device).toBe("dev ice");
+    expect(value.found).toBe(true);
     expect(await session.end()).toBe(0);
     rmSync(dir, { recursive: true, force: true });
   }, 20000);
@@ -1659,6 +1700,89 @@ describe("ax_graph_path", () => {
     expect(empty.isError).toBe(true);
     expect(errorBody(empty).code).toBe("bad_request");
     expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("defaults fromScreenId to graphScreenIdOf(tree)", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    const liveId = graphScreenIdOf(buildTree(fake.state));
+    const graph = graphFixture("device-1", PKG);
+    graph.screens[0].id = liveId;
+    graph.edges[0].from = liveId;
+    saveGraph(graph, { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+
+    const result = await session.callTool(1, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      toScreenId: "screen-b",
+    });
+    expect(result.isError).toBe(false);
+    const value = obj(result.structuredContent);
+    expect(value.fromScreenId).toBe(liveId);
+    expect(value.found).toBe(true);
+    const steps = list(value.steps).map(obj);
+    expect(steps[0]).toMatchObject({ from: liveId, to: "screen-b" });
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
+  test("reports found:true with no steps when already at the target", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    saveGraph(graphFixture("device-1", PKG), { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+
+    const result = await session.callTool(1, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      fromScreenId: "screen-b",
+      toScreenId: "screen-b",
+    });
+    expect(result.isError).toBe(false);
+    expect(obj(result.structuredContent)).toMatchObject({ found: true, steps: [] });
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
+  test("rejects wrong-typed and oversized string arguments", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const base = { app: PKG, fromScreenId: "screen-a", toScreenId: "screen-b" };
+    const bad = [{ app: 1 }, { device: true }, { fromScreenId: {} }, { toScreenId: 42 }, { query: null }];
+    let id = 1;
+    for (const extra of bad) {
+      const result = await session.callTool(id++, "ax_graph_path", { ...base, ...extra });
+      expect(result.isError).toBe(true);
+      expect(errorBody(result).code).toBe("bad_request");
+    }
+    const longApp = await session.callTool(id, "ax_graph_path", {
+      app: "x".repeat(257),
+      toScreenId: "screen-b",
+    });
+    expect(longApp.isError).toBe(true);
+    expect(errorBody(longApp).code).toBe("bad_request");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("invalidates a graph recorded for another app version", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    const graph = graphFixture("device-1", PKG);
+    graph.appVersion = "stale";
+    saveGraph(graph, { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+
+    const result = await session.callTool(1, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      fromScreenId: "screen-a",
+      toScreenId: "screen-b",
+    });
+    expect(result.isError).toBe(false);
+    expect(obj(result.structuredContent)).toMatchObject({ found: false, steps: [] });
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
   }, 20000);
 
   test("ax_auto and ax_flow declare and accept graph/persistLabels", async () => {

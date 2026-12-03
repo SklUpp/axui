@@ -222,19 +222,29 @@ labels (never editable/secret fields). Recording is best effort and never fails 
 
 ### `ax_graph_path`
 
-Read-only: no device action is performed, but the current app is read when `app` is
-omitted and the tree is dumped when `fromScreenId` is omitted. Accepts `toScreenId` or
-`query` (at least one; both may be combined), optional `app` (package or case-insensitive
-label; defaults to the foreground app), optional `device` (device key; defaults to the
-connected device key), and optional `fromScreenId`.
+Read-only local graph query: it never changes device or screen state. To resolve defaults
+and staleness it may make read-only bridge calls: `currentApp` when `app` is omitted,
+`tree` when `fromScreenId` is omitted, `health` for the default device key, and `apps` for
+a label or the current app version. Accepts `toScreenId` or `query` (at least one; both
+may be combined), optional `app` (package or case-insensitive label; defaults to the
+foreground app), optional `device` (raw device key; defaults to the connected device key),
+and optional `fromScreenId`. All supplied string arguments must be non-empty strings;
+`app` is capped at 256 characters.
 
 Returns `{ok, pkg, device, fromScreenId, toScreenId?, query?, found, steps, untrusted}`.
-`fromScreenId` defaults to the advisory `screenId` of the current dump. `steps` is the
-shortest path over verified edges, each `{from, to, action, guards, delta?}`;
-`found:false` with `steps:[]` means the graph has no verified route yet (or is empty).
-`pkg`, `device`, and non-empty `steps` are device-derived and listed under
-`untrusted.fields`. The tool is idempotent and declared open-world because it may read
-the device, but it never changes screen state.
+`fromScreenId` defaults to `graphScreenIdOf(currentTree)` — the stored graph screen
+identity (`sha1(pkg|activity|fingerprint)`), not the advisory `ax_inspect.screenId`. Use
+IDs from `ax graph screens` or `ax graph show`. `steps` is the shortest path over verified
+edges, each `{from, to, action, guards, delta?}`. `found` is `true` whenever a path
+result exists, including `steps:[]` when already at the target; `found:false` with
+`steps:[]` means the start screen is unknown, no verified route exists, or the stored
+graph is empty/stale. The app version is fetched (best effort, 1 s) so a graph recorded
+for another version is invalidated instead of returned. `pkg`, `device`, and non-empty
+`steps` are device-derived and listed under `untrusted.fields`. Argument failures are
+`bad_request`; a failed app-label lookup returns a structured `{ok:false, code, error,
+suggestions, untrusted}` result. The tool is idempotent
+and declared open-world because it may read the device, but it never changes screen
+state.
 
 ### `ax_service`
 

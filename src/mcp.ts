@@ -30,6 +30,7 @@ import {
   treeQuery,
   typeText,
   waitForSelector,
+  type AppResolution,
   type CropRect,
   type TypedResult,
 } from "./ops.ts";
@@ -40,9 +41,17 @@ import { doPublic, parseGoal, runDo, summarizeDo, type DoOptions, type DoResult,
 import { AmbiguousError, candidateViews, failureShotFile, findByKey, resolveCandidates, type ResolveOptions } from "./recover.ts";
 import { exitCodeFor } from "./schema.ts";
 import { UsageError } from "./args.ts";
-import { buildScreen, screenIdOf, type BriefNode } from "./screen.ts";
-import { loadGraphByKeys, resolveDeviceKey, shortestPath } from "./graph.ts";
-import { destructiveIn } from "./safety.ts";
+import { buildScreen, type BriefNode } from "./screen.ts";
+import {
+  graphScreenIdOf,
+  loadGraphByKeys,
+  resolveAppVersion,
+  resolveDeviceKey,
+  shortestPath,
+} from "./graph.ts";
+import { destructiveIn, sanitizeDeviceText } from "./safety.ts";
+
+export { sanitizeDeviceText };
 import type {
   ActAction,
   ActArgs,
@@ -516,8 +525,8 @@ const GRAPH_ACTION_SCHEMA = {
       ["kind", "name"],
     ),
     objectSchema(
-      { kind: { type: "string", enum: ["type"] }, gid: STRING, valueHash: STRING },
-      ["kind", "gid", "valueHash"],
+      { kind: { type: "string", enum: ["type"] }, gid: STRING },
+      ["kind", "gid"],
     ),
   ],
 } as const;
@@ -543,6 +552,10 @@ const GRAPH_PATH_SCHEMA = objectSchema(
     query: STRING,
     found: BOOLEAN,
     steps: { type: "array", items: GRAPH_PATH_STEP_SCHEMA },
+    code: STRING,
+    exitCode: INTEGER,
+    error: STRING,
+    suggestions: { type: "array", items: STRING },
     untrusted: UNTRUSTED_SCHEMA,
   },
   ["ok", "pkg", "device", "fromScreenId", "found", "steps"],
@@ -908,19 +921,9 @@ function outcome(value: unknown): ToolOutcome {
 }
 
 // --- device text safety -----------------------------------------------------
-// Device strings are untrusted data: they may contain control/zero-width/bidi
-// characters or be arbitrarily long. Sanitize before they reach the model.
-const MAX_DEVICE_TEXT = 512;
-
-/** Strips C0/C1 controls and zero-width/bidi marks, collapses whitespace, caps length. */
-export function sanitizeDeviceText(raw: string): string {
-  const cleaned = raw
-    .replace(/[\u0000-\u001f\u007f-\u009f]/g, " ")
-    .replace(/[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\u{e0000}-\u{e007f}]/gu, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned.length > MAX_DEVICE_TEXT ? cleaned.slice(0, MAX_DEVICE_TEXT) : cleaned;
-}
+// Device strings are untrusted data. `sanitizeDeviceText` (safety.ts) strips
+// control/zero-width/bidi characters, collapses whitespace, and caps length;
+// it is re-exported here for MCP test/caller compatibility.
 
 /** Deep-sanitizes every string in a JSON-like value (keys are kept verbatim). */
 function sanitizeStrings(value: unknown): unknown {
@@ -2690,52 +2693,74 @@ async function callTool(
       };
     }
     case "ax_graph_path": {
+      for (const name of ["app", "device", "fromScreenId", "toScreenId", "query"] as const) {
+        if (!Object.prototype.hasOwnProperty.call(args, name)) continue;
+        const value = args[name];
+        if (typeof value !== "string" || value.trim() === "") {
+          throw new OpError("bad_request", `${name} must be a non-empty string`);
+        }
+      }
+      const app = strArg(args, "app");
+      const rawDevice = strArg(args, "device");
+      const requestedFrom = strArg(args, "fromScreenId");
       const toScreenId = strArg(args, "toScreenId");
       const query = strArg(args, "query");
-      if (toScreenId !== undefined && toScreenId.trim() === "") {
-        throw new OpError("bad_request", "toScreenId must not be empty");
-      }
-      if (query !== undefined && query.trim() === "") {
-        throw new OpError("bad_request", "query must not be empty");
+      if (app !== undefined && app.length > 256) {
+        throw new OpError("bad_request", "app must be at most 256 characters");
       }
       if (toScreenId === undefined && query === undefined) {
         throw new OpError("bad_request", "ax_graph_path needs toScreenId or query");
       }
-      const app = strArg(args, "app");
-      if (app !== undefined && app.trim() === "") throw new OpError("bad_request", "app must not be empty");
       let pkg: string;
       if (app === undefined) {
         pkg = (await currentApp(client)).pkg;
       } else if (PACKAGE_RE.test(app)) {
         pkg = app;
       } else {
-        const resolved = await resolveAppPackage(client, app);
+        let resolved: AppResolution;
+        try {
+          resolved = await resolveAppPackage(client, app);
+        } catch (err) {
+          if (err instanceof OpError || err instanceof BridgeError) {
+            throw new OpError(sanitizeDeviceText(err.code), sanitizeDeviceText(err.message));
+          }
+          throw err;
+        }
         if (!resolved.ok) {
-          const detail = resolved.code === "ambiguous"
-            ? `app is ambiguous: ${resolved.candidates.map((entry) => sanitizeDeviceText(entry.pkg)).join(", ")}`
-            : `app not found: ${resolved.suggestions.map(sanitizeDeviceText).join(", ")}`;
-          throw new OpError(resolved.code, detail);
+          const code = sanitizeDeviceText(resolved.code);
+          const suggestions = resolved.code === "ambiguous"
+            ? resolved.candidates.map((entry) => sanitizeDeviceText(entry.pkg))
+            : resolved.suggestions.map((entry) => sanitizeDeviceText(entry));
+          const error = `app ${code}: ${suggestions.join(", ")}`;
+          const value: Record<string, unknown> = {
+            ok: false,
+            pkg: "",
+            device: sanitizeDeviceText(rawDevice ?? ""),
+            fromScreenId: "",
+            found: false,
+            steps: [],
+            code,
+            exitCode: 1,
+            error,
+            suggestions,
+          };
+          return {
+            value: markUntrusted(value, suggestions.length > 0 ? ["error", "suggestions"] : ["error"]),
+            isError: true,
+          };
         }
         pkg = resolved.pkg;
       }
-      const requestedDevice = strArg(args, "device");
-      if (requestedDevice !== undefined && requestedDevice.trim() === "") {
-        throw new OpError("bad_request", "device must not be empty");
-      }
-      const device = sanitizeDeviceText(requestedDevice ?? (await resolveDeviceKey(client)));
-      let requestedFrom = strArg(args, "fromScreenId");
-      if (requestedFrom !== undefined && requestedFrom.trim() === "") {
-        throw new OpError("bad_request", "fromScreenId must not be empty");
-      }
-      if (requestedFrom === undefined) {
-        requestedFrom = screenIdOf(await dumpTree(client));
-      }
-      const fromScreenId = requestedFrom;
-      const graph = loadGraphByKeys(device, pkg);
+      const lookupDevice = rawDevice ?? (await resolveDeviceKey(client));
+      const device = sanitizeDeviceText(lookupDevice);
+      const fromScreenId = requestedFrom ?? graphScreenIdOf(await dumpTree(client));
+      const appVersion = await resolveAppVersion(client, pkg, { timeoutMs: 1000 }).catch(() => undefined);
+      const graph = loadGraphByKeys(lookupDevice, pkg, { appVersion });
       const steps = shortestPath(graph, fromScreenId, {
         ...(toScreenId === undefined ? {} : { toScreenId }),
         ...(query === undefined ? {} : { query }),
-      }) ?? [];
+      });
+      const path = steps ?? [];
       const value: Record<string, unknown> = {
         ok: true,
         pkg: sanitizeDeviceText(pkg),
@@ -2743,13 +2768,13 @@ async function callTool(
         fromScreenId: sanitizeDeviceText(fromScreenId),
         ...(toScreenId === undefined ? {} : { toScreenId: sanitizeDeviceText(toScreenId) }),
         ...(query === undefined ? {} : { query: sanitizeDeviceText(query) }),
-        found: steps.length > 0,
-        steps: sanitizeStrings(steps) as Record<string, unknown>[],
+        found: steps !== null,
+        steps: sanitizeStrings(path) as Record<string, unknown>[],
       };
       return outcome(markUntrusted(value, [
         "pkg",
         "device",
-        ...(steps.length > 0 ? ["steps"] : []),
+        ...(path.length > 0 ? ["steps"] : []),
       ]));
     }
     default:

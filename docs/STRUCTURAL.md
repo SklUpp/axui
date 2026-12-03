@@ -148,7 +148,11 @@ dependency.
   default; disable with `--no-graph` or `AX_GRAPH=0` (`--graph` remains accepted). Structure
   is stored without labels; `--persist-labels` opts into vetted static labels.
 - `ax graph` provides `screens|show|find|path|build|prune`; MCP exposes the read-only
-  `ax_graph_path`.
+  `ax_graph_path`. That tool reads the local graph only, but may make read-only
+  `currentApp`/`tree`/`health`/`apps` lookups when `app`/`fromScreenId`/`device` are
+  omitted or the app version is checked. A missing `fromScreenId` defaults to
+  `graphScreenIdOf(tree)`, and `found:true` with `steps:[]` means the current screen is
+  already the target.
 - Existing `sid`-based actions keep working; `gid` is additive.
 
 ## Determinism and limits
