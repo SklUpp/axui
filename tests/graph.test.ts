@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { BridgeClient } from "../src/client.ts";
@@ -297,7 +297,7 @@ describe("graph storage", () => {
 describe("graph queries", () => {
   test("records screens, sorts screens, finds text, and builds shortest paths", () => {
     const graph = emptyGraph();
-    const a = tree([node({ key: "0.0", gid: "wifi", cls: "android.widget.TextView", text: "Wi-Fi" })], "hash-a");
+    const a = tree([node({ key: "0.0", gid: "wifi", cls: "android.widget.TextView", text: "Wi-Fi", clickable: true })], "hash-a");
     const b = tree(
       [node({ key: "0.0", gid: "detail", cls: "android.widget.Button", id: "detail_button", text: "Details", clickable: true })],
       "hash-b",
@@ -583,7 +583,7 @@ describe("graph crawler", () => {
     });
     expect(result.screens).toBe(1);
     expect(result.failures.some((failure) => failure.reason.includes("left the target app"))).toBe(true);
-    expect(client.stats.backs).toBe(3);
+    expect(client.stats.backs).toBe(1);
     expect(result.saved).toBe(true);
   });
 });
@@ -598,7 +598,7 @@ describe("privacy", () => {
         node({ key: "0.1", gid: "mail", cls: "android.widget.TextView", text: "alice@example.com" }),
         node({ key: "0.2", gid: "code", cls: "android.widget.TextView", text: "code 123456" }),
         node({ key: "0.3", gid: "long", cls: "android.widget.TextView", text: "x".repeat(70) }),
-        node({ key: "0.4", gid: "safe", cls: "android.widget.TextView", text: "Wi-Fi" }),
+        node({ key: "0.4", gid: "safe", cls: "android.widget.TextView", text: "Wi-Fi", clickable: true }),
       ],
       "privacy",
     );
@@ -620,6 +620,57 @@ describe("privacy", () => {
     for (const value of ["hunter2", "alice@example.com", "code 123456", "x".repeat(70)]) {
       expect(raw).not.toContain(value);
     }
+  });
+
+  test("keeps only static control labels and allowlisted dismiss guards", async () => {
+    const dir = tempDir();
+    const graph = emptyGraph();
+    const secret = tree(
+      [
+        node({ key: "0.0", gid: "title", cls: "android.widget.TextView", text: "Settings" }),
+        node({
+          key: "0.1",
+          gid: "wifi",
+          cls: "android.widget.Button",
+          text: "Wi-Fi",
+          desc: "Open network alice@example.com",
+          clickable: true,
+        }),
+        node(
+          { key: "0.2", gid: "dialog", cls: "android.app.AlertDialog", text: "Sign in with code 123456" },
+          [
+            node({ key: "0.2.0", gid: "ok", cls: "android.widget.Button", text: "OK", clickable: true }),
+            node({ key: "0.2.1", gid: "body", cls: "android.widget.TextView", text: "Enter password for alice@example.com" }),
+          ],
+        ),
+      ],
+      "labels",
+    );
+    const stored = recordScreen(graph, secret)!;
+    const byGid = new Map(stored.nodes.map((entry) => [entry.gid, entry]));
+    expect(byGid.get("title")?.label).toBeUndefined();
+    expect(byGid.get("wifi")?.label).toBe("Wi-Fi");
+    expect(byGid.get("wifi")?.desc).toBeUndefined();
+    expect(byGid.get("body")?.label).toBeUndefined();
+    expect(stored.labels).toEqual(["OK", "Wi-Fi"]);
+
+    const before = tree([node({ key: "0.0", gid: "open", cls: "android.widget.Button", text: "Open", clickable: true })], "before");
+    const after = tree(
+      [
+        node({ key: "0.0", gid: "open", cls: "android.widget.Button", text: "Open", clickable: true }),
+        node(
+          { key: "0.1", gid: "dialog", cls: "android.app.AlertDialog", text: "Enter password for alice@example.com" },
+          [node({ key: "0.1.0", gid: "ok", cls: "android.widget.Button", text: "OK", clickable: true })],
+        ),
+      ],
+      "after",
+    );
+    const recorder = createGraphRecorder(countingClient(["com.example.app"]), { dir, deviceKey: "test-device" });
+    await recorder.recordTransition(before, after, { action: "click", gid: "open" });
+    const persisted = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(persisted.edges[0]?.guards).toEqual(["OK"]);
+    expect(JSON.stringify(persisted)).not.toContain("alice@example.com");
+    expect(JSON.stringify(persisted)).not.toContain("password");
   });
 
   test("omits sensitive dialog guard labels", async () => {
@@ -711,6 +762,30 @@ describe("storage hardening", () => {
     expect(path?.map((step) => step.to)).toEqual(["B", "T"]);
   });
 });
+
+  test("rejects a world-writable graph directory", () => {
+    const dir = tempDir();
+    saveGraph(emptyGraph(), { dir });
+    chmodSync(dir, 0o777);
+    try {
+      expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(0);
+      expect(listGraphs(dir)).toHaveLength(0);
+      expect(() => saveGraph(emptyGraph(), { dir })).toThrow();
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  test("prune ignores files whose stored identity does not match their name", () => {
+    const dir = tempDir();
+    const graph = emptyGraph();
+    graph.screens.push(screen("stale", 1));
+    const wrong = join(dir, "mismatch.json");
+    writeFileSync(wrong, JSON.stringify(graph), { mode: 0o600 });
+    const result = pruneGraphs({ dir, olderThanMs: 10 });
+    expect(result.removedScreens).toBe(0);
+    expect(readdirSync(dir)).toContain("mismatch.json");
+  });
 
 describe("crawler safety", () => {
   test("rejects a container whose descendant label is destructive", async () => {
@@ -865,6 +940,31 @@ describe("crawler safety", () => {
       timeoutMs: 5000,
     });
     expect(result.saved).toBe(false);
+  });
+
+  test("resolves app labels and refuses blocked packages before launch", async () => {
+    const dir = tempDir();
+    const calls: string[] = [];
+    const client = {
+      async health() {
+        return { agent: { brand: "Test", model: "Phone", sdk: 34 } };
+      },
+      async call(op: string) {
+        calls.push(op);
+        if (op === "apps") {
+          return {
+            ok: true,
+            value: { apps: [{ pkg: "com.android.permissioncontroller", label: "Permission", versionCode: 1 }] },
+            ms: 0,
+          };
+        }
+        return { ok: false, code: "unexpected", error: op, ms: 0 };
+      },
+    } as unknown as BridgeClient;
+    const result = await buildGraph(client, { app: "Permission", dir, deviceKey: "test-device", timeoutMs: 5000 });
+    expect(calls).toContain("apps");
+    expect(calls).not.toContain("launch");
+    expect(result.failures.some((failure) => failure.reason.includes("system package"))).toBe(true);
   });
 
   test("refuses permission/package hosts before launch", async () => {

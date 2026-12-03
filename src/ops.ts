@@ -387,8 +387,11 @@ export type AppResolution =
   | { ok: false; code: "not_found"; suggestions: string[] };
 
 /** Lists launchable apps through the bridge `apps` op. */
-export async function listApps(client: BridgeClient): Promise<AppInfo[]> {
-  const res = await client.call("apps", {});
+export async function listApps(
+  client: BridgeClient,
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<AppInfo[]> {
+  const res = await client.call("apps", {}, opts.timeoutMs, opts.signal === undefined ? {} : { signal: opts.signal });
   checkResult(res);
   return appsFromValue(res.value);
 }

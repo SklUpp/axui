@@ -12,14 +12,14 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync,
+  readSync,
   readdirSync,
   renameSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve as resolvePath } from "node:path";
 import type { BridgeClient } from "./client.ts";
 import {
   checkResult,
@@ -30,7 +30,6 @@ import {
   idle,
   launchApp,
   listApps,
-  pressKey,
   resolveAppPackage,
   sleep,
 } from "./ops.ts";
@@ -95,17 +94,48 @@ function emptyGraph(device: string, pkg: string, appVersion?: string): GraphFile
   return graph;
 }
 
-function ensureDir(dir: string): void {
+function dirIsSafe(dir: string): boolean {
   try {
     const entry = lstatSync(dir);
-    if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${dir}`);
-  } catch (err) {
-    if ((err as { code?: string }).code !== "ENOENT") throw err;
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (entry.isSymbolicLink() || !entry.isDirectory()) return false;
+    const uid = process.getuid?.();
+    if (uid !== undefined && entry.uid !== uid) return false;
+    return (entry.mode & 0o002) === 0;
+  } catch {
+    return false;
   }
+}
+
+function assertOwnedDir(dir: string): void {
   const entry = lstatSync(dir);
+  const uid = process.getuid?.();
   if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${dir}`);
-  // Refuse an unsafe root: chmod failures and symlinks are not best-effort.
+  if (uid !== undefined && entry.uid !== uid) throw new Error(`graph directory not owned by user: ${dir}`);
+  if ((entry.mode & 0o002) !== 0) throw new Error(`graph directory is world-writable: ${dir}`);
+}
+
+/** Creates missing components 0700 and verifies every newly created ancestor. */
+function ensureDir(dir: string): void {
+  const missing: string[] = [];
+  let cursor = dir;
+  for (;;) {
+    try {
+      const entry = lstatSync(cursor);
+      if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${cursor}`);
+      break;
+    } catch (err) {
+      if ((err as { code?: string }).code !== "ENOENT") throw err;
+      missing.push(cursor);
+      const parent = dirname(cursor);
+      if (parent === cursor) throw err;
+      cursor = parent;
+    }
+  }
+  for (const created of missing.reverse()) {
+    mkdirSync(created, { mode: 0o700 });
+    assertOwnedDir(created);
+  }
+  assertOwnedDir(dir);
   chmodSync(dir, 0o700);
 }
 
@@ -256,43 +286,30 @@ export interface GraphFileLoadOptions {
  * Reads one graph file. Missing/corrupt/old-schema files and a changed
  * non-empty appVersion yield an empty graph instead of failing automation.
  */
-function unsafeDir(dir: string): boolean {
-  try {
-    const entry = lstatSync(dir);
-    return entry.isSymbolicLink() || !entry.isDirectory();
-  } catch {
-    return true;
-  }
-}
-
-function readGraphFile(path: string, opts: GraphFileLoadOptions): GraphFile {
-  const fallback = (): GraphFile => emptyGraph(opts.deviceKey ?? "", opts.pkg ?? "", opts.appVersion);
-  if (unsafeDir(dirname(path))) return fallback();
-  let text: string | undefined;
+/** Single hardened descriptor read used by load, list, and prune. */
+function readSafeGraphFile(filePath: string, dir: string): string | undefined {
+  if (!dirIsSafe(dir)) return undefined;
   let fd: number | undefined;
   try {
-    const entry = lstatSync(path);
-    if (entry.isSymbolicLink() || !entry.isFile()) {
-      opts.onWarn?.(`refusing unsafe graph file ${path}`);
-      return fallback();
-    }
-    fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    fd = openSync(
+      filePath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
     const stat = fstatSync(fd);
-    if (!stat.isFile()) {
-      opts.onWarn?.(`refusing non-file graph ${path}`);
-      return fallback();
+    if (!stat.isFile() || stat.size > MAX_BYTES) return undefined;
+    const chunks: Buffer[] = [];
+    const chunk = Buffer.allocUnsafe(64 * 1024);
+    let total = 0;
+    for (;;) {
+      const read = readSync(fd, chunk, 0, chunk.length, null);
+      if (read <= 0) break;
+      total += read;
+      if (total > MAX_BYTES) return undefined;
+      chunks.push(Buffer.from(chunk.subarray(0, read)));
     }
-    if (stat.size > MAX_BYTES) {
-      opts.onWarn?.(`refusing oversized graph ${path}`);
-      return fallback();
-    }
-    text = readFileSync(fd, "utf8");
-  } catch (err) {
-    const code = (err as { code?: string }).code;
-    if (code !== "ENOENT" && code !== "ELOOP" && code !== "ENOTDIR") {
-      opts.onWarn?.(`cannot read graph ${path}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    return fallback();
+    return Buffer.concat(chunks, total).toString("utf8");
+  } catch {
+    return undefined;
   } finally {
     if (fd !== undefined) {
       try {
@@ -302,6 +319,11 @@ function readGraphFile(path: string, opts: GraphFileLoadOptions): GraphFile {
       }
     }
   }
+}
+
+function readGraphFile(path: string, opts: GraphFileLoadOptions, dir = dirname(path)): GraphFile {
+  const fallback = (): GraphFile => emptyGraph(opts.deviceKey ?? "", opts.pkg ?? "", opts.appVersion);
+  const text = readSafeGraphFile(path, dir);
   if (text === undefined) return fallback();
   let parsed: unknown;
   try {
@@ -341,12 +363,16 @@ export function loadGraph(
 ): GraphFile {
   if (typeof second === "string") {
     const path = graphFilePath(first, second, third.dir ?? graphDir());
-    return readGraphFile(path, {
-      deviceKey: first,
-      pkg: second,
-      appVersion: third.appVersion,
-      onWarn: third.onWarn,
-    });
+    return readGraphFile(
+      path,
+      {
+        deviceKey: first,
+        pkg: second,
+        appVersion: third.appVersion,
+        onWarn: third.onWarn,
+      },
+      third.dir ?? graphDir(),
+    );
   }
   return readGraphFile(first, second ?? {});
 }
@@ -359,8 +385,9 @@ export interface GraphLoadOptions {
 
 /** Loads the graph for a sanitized `(deviceKey, pkg)` pair. */
 export function loadGraphByKeys(deviceKey: string, pkg: string, opts: GraphLoadOptions = {}): GraphFile {
-  const path = graphFilePath(deviceKey, pkg, opts.dir ?? graphDir());
-  return loadGraph(path, { deviceKey, pkg, appVersion: opts.appVersion, onWarn: opts.onWarn });
+  const dir = opts.dir ?? graphDir();
+  const path = graphFilePath(deviceKey, pkg, dir);
+  return readGraphFile(path, { deviceKey, pkg, appVersion: opts.appVersion, onWarn: opts.onWarn }, dir);
 }
 
 function evictOldestScreen(graph: GraphFile): void {
@@ -462,6 +489,7 @@ export interface GraphListEntry {
 
 /** Lists readable graph files in `dir`. */
 export function listGraphs(dir = graphDir()): GraphListEntry[] {
+  if (!dirIsSafe(dir)) return [];
   let names: string[];
   try {
     names = readdirSync(dir);
@@ -473,9 +501,9 @@ export function listGraphs(dir = graphDir()): GraphListEntry[] {
     if (!name.endsWith(".json")) continue;
     const path = join(dir, name);
     try {
-      const info = lstatSync(path);
-      if (info.isSymbolicLink() || !info.isFile() || info.size > MAX_BYTES) continue;
-      const graph = normalizeGraph(JSON.parse(readFileSync(path, "utf8")));
+      const text = readSafeGraphFile(path, dir);
+      if (text === undefined) continue;
+      const graph = normalizeGraph(JSON.parse(text));
       if (graph === undefined) continue;
       const entry: GraphListEntry = {
         path,
@@ -494,9 +522,32 @@ export function listGraphs(dir = graphDir()): GraphListEntry[] {
   return entries.sort((a, b) => a.pkg.localeCompare(b.pkg) || a.device.localeCompare(b.device));
 }
 
-export async function resolveDeviceKey(client: BridgeClient): Promise<string> {
+function raceAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error("aborted"));
+  return new Promise<T>((resolvePromise, reject) => {
+    const abort = (): void => reject(new Error("aborted"));
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", abort);
+        resolvePromise(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", abort);
+        reject(err);
+      },
+    );
+  });
+}
+
+export async function resolveDeviceKey(
+  client: BridgeClient,
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<string> {
+  const ms = Math.max(1, Math.min(opts.timeoutMs ?? 1500, 1500));
+  const signal = opts.signal ?? AbortSignal.timeout(ms);
   try {
-    const health = await client.health(1500);
+    const health = await raceAbort(client.health(ms), signal);
     const agent = health.agent;
     const brand = typeof agent.brand === "string" && agent.brand !== "" ? agent.brand : agent.manufacturer;
     const model = typeof agent.model === "string" ? agent.model : "";
@@ -508,9 +559,15 @@ export async function resolveDeviceKey(client: BridgeClient): Promise<string> {
   }
 }
 
-export async function resolveAppVersion(client: BridgeClient, pkg: string): Promise<string | undefined> {
+export async function resolveAppVersion(
+  client: BridgeClient,
+  pkg: string,
+  opts: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<string | undefined> {
+  const ms = Math.max(1, Math.min(opts.timeoutMs ?? 15_000, 15_000));
+  const signal = opts.signal ?? AbortSignal.timeout(ms);
   try {
-    const apps = await listApps(client);
+    const apps = await listApps(client, { timeoutMs: ms, signal });
     const app = apps.find((entry) => entry.pkg === pkg);
     if (app === undefined) return undefined;
     return `${app.versionCode ?? ""}:${app.versionName ?? ""}`;
@@ -519,12 +576,12 @@ export async function resolveAppVersion(client: BridgeClient, pkg: string): Prom
   }
 }
 
-function isSkippablePkg(pkg: string | undefined): boolean {
+function isBlockedPkg(pkg: string | undefined): boolean {
   if (pkg === undefined || pkg === "") return true;
   return pkg === "com.android.systemui" || /systemui/i.test(pkg) || isPermissionPackage(pkg);
 }
 
-const MAX_STORED_LABEL = 64;
+const MAX_STORED_LABEL = 32;
 
 /** Password fields, editors, and secret-looking ids must never reach disk. */
 function isPrivateNode(node: UiNode): boolean {
@@ -532,19 +589,31 @@ function isPrivateNode(node: UiNode): boolean {
   return /password|passcode|passwd|otp|token|secret/i.test(`${node.id} ${node.cls}`);
 }
 
-/** Drop labels that look like typed text, email, or a code instead of a control name. */
-function storedLabel(value: string): string | undefined {
+function isInteractiveNode(node: UiNode): boolean {
+  return node.clickable || node.longClickable || node.checkable;
+}
+
+function isToggleNode(node: UiNode): boolean {
+  const role = roleOf(node);
+  return node.checkable || role === "switch" || role === "check" || role === "radio";
+}
+
+/** Static control names only: short, no contact/URL/code-like content. */
+function safeStaticLabel(value: string): string | undefined {
   const label = value.trim();
   if (label === "" || label.length > MAX_STORED_LABEL) return undefined;
-  if (label.includes("@") || /\d{6,}/.test(label)) return undefined;
+  if (label.includes("@") || label.includes("://") || /\d{4,}/.test(label)) return undefined;
+  if (label.split(/\s+/).filter(Boolean).length > 3) return undefined;
   return label;
 }
 
-function staticLabel(node: UiNode): string | undefined {
-  if (isPrivateNode(node)) return undefined;
-  const label = storedLabel(node.text || node.desc);
-  if (label === undefined || /\d/.test(label)) return undefined;
-  return label;
+/** Persisted labels are limited to interactive, non-secret control names. */
+function staticLabel(node: UiNode, insideScrollable: boolean): string | undefined {
+  if (!isInteractiveNode(node) || isPrivateNode(node)) return undefined;
+  const role = roleOf(node);
+  if (role === "edit") return undefined;
+  if (insideScrollable) return undefined;
+  return safeStaticLabel(node.text) ?? safeStaticLabel(node.desc);
 }
 
 interface ScreenIdentity {
@@ -557,13 +626,14 @@ interface ScreenIdentity {
 function screenIdentity(tree: TreeInfo): ScreenIdentity {
   const parts: string[] = [];
   const labels = new Set<string>();
-  const walk = (node: UiNode): void => {
+  const walk = (node: UiNode, insideScrollable: boolean): void => {
     parts.push(`${node.depth}:${roleOf(node)}:${node.id}`);
-    const label = staticLabel(node);
+    const label = staticLabel(node, insideScrollable);
     if (label !== undefined) labels.add(label);
-    for (const child of node.children) walk(child);
+    const childInside = insideScrollable || node.scrollable;
+    for (const child of node.children) walk(child, childInside);
   };
-  walk(tree.root);
+  walk(tree.root, false);
   const labelList = [...labels].sort();
   const fingerprint = sha1(`${parts.join("\u001f")}\u001e${labelList.join("\u001f")}`).slice(0, 12);
   return {
@@ -573,7 +643,7 @@ function screenIdentity(tree: TreeInfo): ScreenIdentity {
   };
 }
 
-function nodeSummary(node: UiNode): GraphNodeSummary {
+function nodeSummary(node: UiNode, insideScrollable: boolean): GraphNodeSummary {
   const summary: GraphNodeSummary = {
     gid: node.gid,
     role: roleOf(node),
@@ -585,23 +655,19 @@ function nodeSummary(node: UiNode): GraphNodeSummary {
     editable: node.editable,
     depth: node.depth,
   };
-  if (!isPrivateNode(node)) {
-    const text = storedLabel(node.text);
-    const desc = storedLabel(node.desc);
-    const label = text ?? desc;
-    if (label !== undefined) summary.label = label;
-    if (desc !== undefined) summary.desc = desc;
-  }
+  const label = staticLabel(node, insideScrollable);
+  if (label !== undefined) summary.label = label;
   return summary;
 }
 
 function summarizeTree(tree: TreeInfo): GraphNodeSummary[] {
   const nodes: GraphNodeSummary[] = [];
-  const walk = (node: UiNode): void => {
-    nodes.push(nodeSummary(node));
-    for (const child of node.children) walk(child);
+  const walk = (node: UiNode, insideScrollable: boolean): void => {
+    nodes.push(nodeSummary(node, insideScrollable));
+    const childInside = insideScrollable || node.scrollable;
+    for (const child of node.children) walk(child, childInside);
   };
-  walk(tree.root);
+  walk(tree.root, false);
   return nodes;
 }
 
@@ -618,7 +684,7 @@ function sameGids(nodes: GraphNodeSummary[], fresh: GraphNodeSummary[]): boolean
  * their gid set still matches, instead of creating a duplicate screen.
  */
 export function recordScreen(graph: GraphFile, tree: TreeInfo): GraphScreen | undefined {
-  if (tree.pkg === "" || tree.pkg !== graph.pkg || isSkippablePkg(tree.pkg)) return undefined;
+  if (tree.pkg === "" || tree.pkg !== graph.pkg || isBlockedPkg(tree.pkg)) return undefined;
   const identity = screenIdentity(tree);
   const nodes = summarizeTree(tree);
   const now = Date.now();
@@ -672,22 +738,44 @@ function deltaOf(before: TreeInfo, after: TreeInfo): GraphDelta {
   };
 }
 
-function dialogLabels(tree: TreeInfo): string[] {
+const DISMISS_LABELS = new Set([
+  "ok",
+  "okay",
+  "close",
+  "dismiss",
+  "cancel",
+  "allow",
+  "deny",
+  "got it",
+  "continue",
+  "agree",
+  "accept",
+  "хорошо",
+  "продолжить",
+  "отмена",
+  "закрыть",
+  "разрешить",
+  "запретить",
+]);
+
+/** Only short allowlisted dismiss-button labels, never dialog body text. */
+function dismissLabels(tree: TreeInfo): string[] {
   const labels = new Set<string>();
-  const walk = (node: UiNode): void => {
-    if (roleOf(node) === "dialog" && !isPrivateNode(node)) {
-      const label = storedLabel(node.text || node.desc);
-      if (label !== undefined) labels.add(label);
+  const walk = (node: UiNode, inDialog: boolean): void => {
+    const dialog = inDialog || roleOf(node) === "dialog";
+    if (dialog && node.clickable) {
+      const label = (node.text || node.desc).trim();
+      if (label.length <= 24 && DISMISS_LABELS.has(label.toLowerCase())) labels.add(label);
     }
-    for (const child of node.children) walk(child);
+    for (const child of node.children) walk(child, dialog);
   };
-  walk(tree.root);
+  walk(tree.root, false);
   return [...labels].sort().slice(0, 5);
 }
 
 function guardsOf(before: TreeInfo, after: TreeInfo): string[] {
-  const prior = new Set(dialogLabels(before));
-  return dialogLabels(after).filter((label) => !prior.has(label));
+  const prior = new Set(dismissLabels(before));
+  return dismissLabels(after).filter((label) => !prior.has(label));
 }
 
 function scrollDirection(value: string | undefined): ScrollDirection {
@@ -736,6 +824,8 @@ export interface GraphRecorderOptions {
   deviceKey?: string;
   dir?: string;
   onWarn?: (msg: string) => void;
+  /** Absolute epoch deadline; device and version lookups are capped by it. */
+  deadline?: number;
 }
 
 export interface GraphRecorder {
@@ -759,17 +849,21 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
   const warn = (err: unknown): void => {
     opts.onWarn?.(err instanceof Error ? err.message : String(err));
   };
+  const capped = (maxMs: number): { timeoutMs: number; signal: AbortSignal } => {
+    const ms = opts.deadline === undefined ? maxMs : Math.max(1, Math.min(maxMs, opts.deadline - Date.now()));
+    return { timeoutMs: ms, signal: AbortSignal.timeout(ms) };
+  };
   const deviceKey =
     opts.deviceKey !== undefined
       ? Promise.resolve(opts.deviceKey)
-      : resolveDeviceKey(client).catch(() => "default");
+      : resolveDeviceKey(client, capped(1500)).catch(() => "default");
   const versions = new Map<string, Promise<string | undefined>>();
   const graphs = new Map<string, GraphFile>();
 
   const versionOf = (pkg: string): Promise<string | undefined> => {
     let version = versions.get(pkg);
     if (version === undefined) {
-      version = resolveAppVersion(client, pkg).catch(() => undefined);
+      version = resolveAppVersion(client, pkg, capped(15_000)).catch(() => undefined);
       versions.set(pkg, version);
     }
     return version;
@@ -802,7 +896,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
 
   return {
     async recordScreen(tree) {
-      if (!enabled || isSkippablePkg(tree.pkg)) return undefined;
+      if (!enabled || isBlockedPkg(tree.pkg)) return undefined;
       try {
         const graph = await graphFor(tree.pkg);
         const screen = recordScreen(graph, tree);
@@ -818,7 +912,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
       if (!enabled) return;
       try {
         if (beforeTree.pkg === "" || afterTree.pkg === "" || beforeTree.pkg !== afterTree.pkg) return;
-        if (isSkippablePkg(beforeTree.pkg) || isSkippablePkg(afterTree.pkg)) return;
+        if (isBlockedPkg(beforeTree.pkg) || isBlockedPkg(afterTree.pkg)) return;
         const graph = await graphFor(afterTree.pkg);
         const beforeScreen = recordScreen(graph, beforeTree);
         const afterScreen = recordScreen(graph, afterTree);
@@ -1021,6 +1115,7 @@ export interface GraphPruneResult {
 }
 
 function pruneCandidates(dir: string, opts: GraphPruneOptions): string[] {
+  if (!dirIsSafe(dir)) return [];
   if (opts.deviceKey !== undefined && opts.pkg !== undefined) {
     return [graphFilePath(opts.deviceKey, opts.pkg, dir)];
   }
@@ -1039,13 +1134,17 @@ export function pruneGraphs(opts: GraphPruneOptions = {}): GraphPruneResult {
   const cutoff = opts.olderThanMs === undefined ? undefined : Date.now() - Math.max(0, opts.olderThanMs);
   const result: GraphPruneResult = { files: 0, removedScreens: 0, removedEdges: 0, removedFiles: 0 };
   for (const path of pruneCandidates(dir, opts)) {
-    let graph: GraphFile;
+    const text = readSafeGraphFile(path, dir);
+    if (text === undefined) continue;
+    let parsed: unknown;
     try {
-      graph = loadGraph(path);
+      parsed = JSON.parse(text);
     } catch {
       continue;
     }
-    if ((graph.device === "" && graph.pkg === "") || graph.schema !== GRAPH_SCHEMA) continue;
+    const graph = normalizeGraph(parsed);
+    if (graph === undefined || (graph.device === "" && graph.pkg === "")) continue;
+    if (resolvePath(path) !== resolvePath(graphFilePath(graph.device, graph.pkg, dir))) continue;
     if (opts.deviceKey !== undefined && graph.device !== opts.deviceKey) continue;
     if (opts.pkg !== undefined && graph.pkg !== opts.pkg) continue;
     const beforeScreens = graph.screens.length;
@@ -1109,44 +1208,37 @@ function uniqueSelector(tree: TreeInfo, node: UiNode): Selector | undefined {
   return undefined;
 }
 
+function isCrawlEligible(node: UiNode, allowToggles: boolean, targetPkg: string): boolean {
+  const role = roleOf(node);
+  if (node.visible === false || !node.enabled || node.editable || role === "edit") return false;
+  if (isToggleNode(node) && !allowToggles) return false;
+  if (node.pkg !== "" && node.pkg !== targetPkg) return false;
+  return !isCrawlerUnsafeSubtree(node);
+}
+
 function crawlCandidates(tree: TreeInfo, allowToggles: boolean, skip: () => void): CrawlCandidate[] {
   const candidates: CrawlCandidate[] = [];
   const walk = (node: UiNode): void => {
-    if (node.clickable && node.enabled && node.visible !== false) {
-      const label = (node.text || node.desc).trim();
-      const role = roleOf(node);
-      const toggle = node.checkable || role === "switch" || role === "check" || role === "radio";
-      if (node.editable || role === "edit") skip();
-      else if (isCrawlerUnsafeSubtree(node)) skip();
-      else if (toggle && !allowToggles) skip();
-      else if (node.pkg !== "" && tree.pkg !== "" && node.pkg !== tree.pkg) skip();
+    if (node.clickable && isCrawlEligible(node, allowToggles, tree.pkg)) {
+      const selector = uniqueSelector(tree, node);
+      const gidUnique = node.gid !== "" && findByGid(tree, node.gid).length === 1;
+      if (selector === undefined && !gidUnique) skip();
       else {
-        const selector = uniqueSelector(tree, node);
-        const gidUnique = node.gid !== "" && findByGid(tree, node.gid).length === 1;
-        if (selector === undefined && !gidUnique) skip();
-        else {
-          const candidate: CrawlCandidate = {
-            node,
-            key: node.gid !== "" ? node.gid : `${node.id}|${node.text}|${node.desc}|${node.key}`,
-            label,
-          };
-          if (selector !== undefined) candidate.selector = selector;
-          candidates.push(candidate);
-        }
+        const candidate: CrawlCandidate = {
+          node,
+          key: node.gid !== "" ? node.gid : `${node.id}|${node.text}|${node.desc}|${node.key}`,
+          label: (node.text || node.desc).trim(),
+        };
+        if (selector !== undefined) candidate.selector = selector;
+        candidates.push(candidate);
       }
+    } else if (node.clickable) {
+      skip();
     }
     for (const child of node.children) walk(child);
   };
   walk(tree.root);
   return candidates;
-}
-
-async function settle(client: BridgeClient): Promise<void> {
-  try {
-    await idle(client, { timeoutMs: 1200, quietMs: 300 });
-  } catch {
-    await sleep(300);
-  }
 }
 
 function isCrawlerUnsafeSubtree(node: UiNode): boolean {
@@ -1191,30 +1283,44 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
   let targetPkg = "";
   let tree: TreeInfo | undefined;
   try {
-    if (opts.app !== undefined && opts.app !== "" && isSkippablePkg(opts.app)) {
+    if (opts.app !== undefined && opts.app !== "" && isBlockedPkg(opts.app)) {
       result.failures.push({ reason: `refusing to crawl system package ${opts.app}` });
       result.elapsedMs = Date.now() - started;
       return result;
     }
     if (opts.app !== undefined && opts.app !== "") {
-      const launchBudget = Math.max(1, Math.min(20_000, remaining()));
-      if (opts.dryRun === true) {
-        const resolution = await withDeadline(resolveAppPackage(client, opts.app), launchBudget);
-        if (resolution === undefined || !resolution.ok) throw new Error(`cannot resolve app ${opts.app}`);
-        targetPkg = resolution.pkg;
-      } else {
-        const launched = await withDeadline(launchApp(client, opts.app, { timeoutMs: launchBudget }), launchBudget);
+      const resolveBudget = Math.max(1, Math.min(20_000, remaining()));
+      const resolution = await withDeadline(resolveAppPackage(client, opts.app), resolveBudget);
+      if (resolution === undefined || !resolution.ok) throw new Error(`cannot resolve app ${opts.app}`);
+      targetPkg = resolution.pkg;
+      result.pkg = targetPkg;
+      if (isBlockedPkg(targetPkg)) {
+        result.failures.push({ reason: `refusing to crawl system package ${targetPkg}` });
+        return result;
+      }
+      if (opts.dryRun !== true) {
+        const launchBudget = Math.max(1, Math.min(20_000, remaining()));
+        const launched = await withDeadline(launchApp(client, targetPkg, { timeoutMs: launchBudget }), launchBudget);
         if (launched === undefined) throw new Error("launch timed out");
+        if (Date.now() >= deadline) {
+          result.failures.push({ reason: "crawl budget exhausted after launch" });
+          return result;
+        }
         targetPkg = launched.pkg;
         tree = launched.tree;
+        result.pkg = targetPkg;
+        if (isBlockedPkg(targetPkg)) {
+          result.failures.push({ reason: `refusing to crawl system package ${targetPkg}` });
+          return result;
+        }
       }
     } else {
       const app = await withDeadline(currentApp(client), Math.max(1, Math.min(5_000, remaining())));
       if (app === undefined) throw new Error("cannot read the foreground app");
       targetPkg = app.pkg;
+      result.pkg = targetPkg;
     }
-    result.pkg = targetPkg;
-    if (isSkippablePkg(targetPkg)) {
+    if (isBlockedPkg(targetPkg)) {
       result.failures.push({ reason: `refusing to crawl system package ${targetPkg}` });
       return result;
     }
@@ -1223,7 +1329,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       if (dumped === undefined) throw new Error("initial tree dump timed out");
       tree = dumped;
     }
-    if (tree.pkg === "" || isSkippablePkg(tree.pkg)) {
+    if (tree.pkg === "" || isBlockedPkg(tree.pkg)) {
       result.failures.push({ reason: `refusing to crawl system window ${tree.pkg}` });
       return result;
     }
@@ -1241,6 +1347,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       deviceKey: opts.deviceKey,
       dir: opts.dir,
       onWarn,
+      deadline,
     });
     const visited = new Set<string>();
     const explored = new Map<string, Set<string>>();
@@ -1267,7 +1374,9 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
         if (actions >= maxActions || remaining() <= 0) return undefined;
         actions += 1;
         try {
-          await pressKey(client, "back");
+          const rem = Math.max(1, Math.min(15_000, remaining()));
+          const res = await client.call("key", { name: "back" }, rem, { signal: AbortSignal.timeout(rem) });
+          checkResult(res);
         } catch (err) {
           onWarn(err instanceof Error ? err.message : String(err));
           return undefined;
@@ -1279,16 +1388,12 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           onWarn(err instanceof Error ? err.message : String(err));
           return undefined;
         }
-        if (current.pkg === "" || isSkippablePkg(current.pkg) || current.pkg !== targetPkg) continue;
-        const identity = screenIdentity(current);
-        const screen = await recorder.recordScreen(current);
-        if (
-          screen?.id === screenId ||
-          identity.id === screenId ||
-          (screen?.variants?.includes(identity.fingerprint) ?? false)
-        ) {
-          return current;
+        if (current.pkg === "" || isBlockedPkg(current.pkg) || current.pkg !== targetPkg) {
+          // One BACK from a foreign app; never repeat it in the same app.
+          return undefined;
         }
+        const screen = await recorder.recordScreen(current);
+        if (screen?.id === screenId) return current;
       }
       return undefined;
     };
@@ -1297,7 +1402,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       if (stopped) throw new Error("crawl stopped");
       if (remaining() <= 0) throw new Error("crawl budget exhausted");
       const fresh = await dump();
-      if (fresh.pkg === "" || isSkippablePkg(fresh.pkg) || fresh.pkg !== targetPkg) {
+      if (fresh.pkg === "" || isBlockedPkg(fresh.pkg) || fresh.pkg !== targetPkg) {
         throw new Error("target app is no longer foreground");
       }
       const matches =
@@ -1310,11 +1415,9 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       if (candidate.node.gid !== "" && live.gid !== candidate.node.gid) {
         throw new Error("control changed before the tap");
       }
-      const role = roleOf(live);
-      const toggle = live.checkable || role === "switch" || role === "check" || role === "radio";
-      if (!live.clickable || !live.enabled || live.editable) throw new Error("control is no longer actionable");
-      if (toggle && opts.allowToggles !== true) throw new Error("toggle is not allowed");
-      if (isCrawlerUnsafeSubtree(live)) throw new Error("control is destructive or session-ending");
+      if (!live.clickable || !isCrawlEligible(live, opts.allowToggles === true, targetPkg)) {
+        throw new Error("control is no longer eligible");
+      }
       const callMs = Math.max(1, Math.min(15_000, remaining()));
       const res = await client.call(
         "click",
@@ -1356,7 +1459,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           await tap(candidate);
           await settle();
           const after = await dump();
-          if (after.pkg === "" || isSkippablePkg(after.pkg) || after.pkg !== targetPkg) {
+          if (after.pkg === "" || isBlockedPkg(after.pkg) || after.pkg !== targetPkg) {
             result.failures.push({
               screenId,
               gid: candidate.node.gid,
@@ -1409,7 +1512,18 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           if (stopped) break;
           try {
             const now = await dump();
-            if (now.pkg === "" || isSkippablePkg(now.pkg) || now.pkg !== targetPkg) {
+            if (now.pkg === "" || isBlockedPkg(now.pkg) || now.pkg !== targetPkg) {
+              const returned = await backTo(screenId);
+              if (returned === undefined) {
+                stopped = true;
+                break;
+              }
+              continue;
+            }
+            const currentIdentity = screenIdentity(now);
+            const currentScreen = await recorder.recordScreen(now);
+            const currentScreenId = currentScreen?.id ?? currentIdentity.id;
+            if (currentScreenId !== screenId) {
               const returned = await backTo(screenId);
               if (returned === undefined) {
                 stopped = true;
