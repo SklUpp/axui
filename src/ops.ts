@@ -3,6 +3,7 @@
 // caller's job so `--json` stays pure.
 import { BridgeClient } from "./client.ts";
 import { AxSelect, treeFromValue } from "./select.ts";
+import { isCrawlerUnsafeLabel } from "./safety.ts";
 import type {
   ActArgs,
   ActResult,
@@ -492,6 +493,12 @@ export interface ClickOptions {
   long?: boolean;
   timeoutMs?: number;
   expectedPkg?: string;
+  /** Reject when the selector matches more than one node in the live tree. */
+  requireUnique?: boolean;
+  /** Reject when the resolved node's sid differs from this identity. */
+  expectedSid?: string;
+  /** Reject when the resolved node's label is crawler-unsafe. */
+  rejectUnsafe?: boolean;
 }
 
 /**
@@ -513,11 +520,21 @@ export async function clickMatch(
     if (opts.expectedPkg !== undefined && tree.pkg !== opts.expectedPkg) {
       throw new OpError("landed_other_pkg", `foreground switched from ${opts.expectedPkg} to ${tree.pkg}`);
     }
-    const entry = AxSelect.first(tree.root, selector);
+    const matches = opts.requireUnique === true ? AxSelect.find(tree.root, selector, { limit: 2 }) : [];
+    const entry = matches[0] ?? AxSelect.first(tree.root, selector);
     if (!entry) {
       if (Date.now() >= deadline) throw new OpError("not_found", "no matching node");
       await sleep(120);
       continue;
+    }
+    if (opts.requireUnique === true && matches.length > 1) {
+      throw new OpError("not_unique", `selector matched ${matches.length} nodes`);
+    }
+    if (opts.expectedSid !== undefined && entry.node.sid !== opts.expectedSid) {
+      throw new OpError("stale_identity", `selector resolved sid ${JSON.stringify(entry.node.sid)}, expected ${JSON.stringify(opts.expectedSid)}`);
+    }
+    if (opts.rejectUnsafe === true && isCrawlerUnsafeLabel(entry.node.text, entry.node.desc, entry.node.id)) {
+      throw new OpError("unsafe_target", `refusing crawler-unsafe target ${JSON.stringify(entry.node.text || entry.node.desc || entry.node.id)}`);
     }
     const target = AxSelect.clickTarget(entry);
     if (!target) throw new OpError("not_found", "match has no clickable target");

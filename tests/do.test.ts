@@ -2562,6 +2562,65 @@ describe("visual diff and graph detour navigation", () => {
     expect(device.keys).not.toContain("back");
   }, 15000);
 
+  test("--explore skips a second tab that becomes ambiguous after the first switch", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 360, 180],
+    });
+    const settingsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Settings",
+      clickable: true,
+      selected: false,
+      bounds: [360, 100, 720, 180],
+    });
+    const reportsTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Reports",
+      clickable: true,
+      selected: false,
+      bounds: [720, 100, 1080, 180],
+    });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, settingsTab, reportsTab]),
+      "h-home",
+    );
+    const duplicate = uiNode({
+      cls: "android.widget.Button",
+      text: "Reports",
+      id: "com.example.app:id/logout",
+      clickable: true,
+      bounds: [100, 800, 500, 900],
+    });
+    const settingsTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+        homeTab,
+        settingsTab,
+        reportsTab,
+        duplicate,
+      ]),
+      "h-settings",
+    );
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      if (device.tree.hash === "h-home" && key === settingsTab.key) device.tree = settingsTree;
+      else if (device.tree.hash === "h-settings" && key === homeTab.key) device.tree = homeTree;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.clicks).toContain(settingsTab.key);
+    expect(device.clicks).not.toContain(reportsTab.key);
+    expect(device.clicks).not.toContain(duplicate.key);
+  }, 15000);
+
   test("follows a recorded graph click edge when target is absent on the current screen", async () => {
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-detour-"));
     const tabBtn = uiNode({

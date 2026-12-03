@@ -1060,6 +1060,9 @@ async function exploreTabs(
           opts.scrollAction();
           await clickMatch(client, originalSelector, {
             expectedPkg: tree.pkg,
+            requireUnique: true,
+            rejectUnsafe: true,
+            ...(original.sid === "" ? {} : { expectedSid: original.sid }),
             timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
           });
           return;
@@ -1099,6 +1102,9 @@ async function exploreTabs(
       try {
         await clickMatch(client, selector, {
           expectedPkg: tree.pkg,
+          requireUnique: true,
+          rejectUnsafe: true,
+          ...(candidate.node.sid === "" ? {} : { expectedSid: candidate.node.sid }),
           timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, opts.deadline - Date.now())),
         });
       } catch (err) {
