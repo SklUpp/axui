@@ -76,7 +76,12 @@ export function splitArgv(
       const body = token.slice(2);
       const eq = body.indexOf("=");
       if (eq >= 0) {
-        flags.push({ name: body.slice(0, eq), value: body.slice(eq + 1) });
+        const name = body.slice(0, eq);
+        const raw = body.slice(eq + 1);
+        if (!Object.hasOwn(valueFlags, name) && raw !== "true" && raw !== "false" && raw !== "1" && raw !== "0") {
+          throw new UsageError(`--${name} is a boolean flag and does not take "${raw}"`);
+        }
+        flags.push({ name, value: raw });
         continue;
       }
       if (Object.hasOwn(valueFlags, body)) {
@@ -119,7 +124,13 @@ export function assertFlags(flags: Flag[], allowed: readonly string[]): void {
 }
 
 export function hasFlag(flags: Flag[], name: string): boolean {
-  return flags.some((f) => f.name === name);
+  for (let i = flags.length - 1; i >= 0; i--) {
+    const flag = flags[i];
+    if (flag && flag.name === name) {
+      return flag.value === true || flag.value === "true" || flag.value === "1";
+    }
+  }
+  return false;
 }
 
 export function flagValue(flags: Flag[], name: string): string | undefined {

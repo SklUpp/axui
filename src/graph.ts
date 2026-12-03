@@ -35,7 +35,7 @@ import {
   sleep,
 } from "./ops.ts";
 import { isPermissionPackage } from "./recover.ts";
-import { isCrawlerUnsafeLabel } from "./safety.ts";
+import { isCrawlerUnsafeLabel, sanitizeDeviceText } from "./safety.ts";
 import { AxSelect } from "./select.ts";
 import { roleOf } from "./screen.ts";
 import type {
@@ -188,9 +188,10 @@ function ensureSafeGraphDir(dir: string): string {
   }
   // Never create anything until every existing ancestor is trusted.
   assertSafeAncestors(cursor);
-  for (const created of missing.reverse()) mkdirSync(created, { mode: 0o700 });
-  const leaf = lstatSync(cleanDir);
-  if ((leaf.mode & 0o077) !== 0) chmodSync(cleanDir, 0o700);
+  for (const created of missing.reverse()) {
+    mkdirSync(created, { mode: 0o700 });
+    chmodSync(created, 0o700);
+  }
   assertSafeDirChain(cleanDir);
   return cleanDir;
 }
@@ -246,9 +247,7 @@ function normalizeAction(raw: unknown): GraphAction | undefined {
     case "key":
       return { kind: "key", name: rec.name === "home" ? "home" : "back" };
     case "type":
-      return typeof rec.gid === "string" && typeof rec.valueHash === "string"
-        ? { kind: "type", gid: rec.gid, valueHash: rec.valueHash }
-        : undefined;
+      return typeof rec.gid === "string" ? { kind: "type", gid: rec.gid } : undefined;
     default:
       return undefined;
   }
@@ -683,7 +682,7 @@ function isToggleNode(node: UiNode): boolean {
 
 /** Static control names only: short, no contact/URL/code-like content. */
 function safeStaticLabel(value: string): string | undefined {
-  const label = value.trim();
+  const label = sanitizeDeviceText(value);
   if (label === "" || label.length > MAX_STORED_LABEL) return undefined;
   if (label.includes("@") || label.includes("://") || /\d{4,}/.test(label)) return undefined;
   if (label.split(/\s+/).filter(Boolean).length > 3) return undefined;
@@ -708,6 +707,11 @@ interface ScreenIdentity {
 /** Structural (or label-aware when enabled) screen fingerprint. */
 export function screenFingerprint(tree: TreeInfo, persistLabels = false): string {
   return screenIdentity(tree, persistLabels).fingerprint;
+}
+
+/** Stored graph screen identity (`sha1(pkg|activity|fingerprint)`). */
+export function graphScreenIdOf(tree: TreeInfo, persistLabels = false): string {
+  return screenIdentity(tree, persistLabels).id;
 }
 
 /** Fingerprint = ordered (depth,role,id) skeleton + sorted optional static labels. */
@@ -901,7 +905,7 @@ function actionOf(step: GraphTransitionStep, before: TreeInfo, after: TreeInfo):
     return { kind: "key", name: step.target === "home" || kind === "home" ? "home" : "back" };
   }
   if (kind === "type" || kind === "settext" || kind === "set-text") {
-    return { kind: "type", gid, valueHash: sha1(step.target ?? step.label ?? "").slice(0, 12) };
+    return { kind: "type", gid };
   }
   return { kind: "click", gid };
 }
@@ -959,14 +963,14 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
   const deviceKey =
     opts.deviceKey !== undefined
       ? Promise.resolve(opts.deviceKey)
-      : resolveDeviceKey(client, capped(1500)).catch(() => "default");
+      : resolveDeviceKey(client, capped(500)).catch(() => "default");
   const versions = new Map<string, Promise<string | undefined>>();
   const graphs = new Map<string, GraphFile>();
 
   const versionOf = (pkg: string): Promise<string | undefined> => {
     let version = versions.get(pkg);
     if (version === undefined) {
-      version = resolveAppVersion(client, pkg, capped(15_000)).catch(() => undefined);
+      version = resolveAppVersion(client, pkg, capped(800)).catch(() => undefined);
       versions.set(pkg, version);
     }
     return version;
@@ -1216,6 +1220,7 @@ export interface GraphPruneResult {
   removedScreens: number;
   removedEdges: number;
   removedFiles: number;
+  errors?: string[];
 }
 
 function pruneCandidates(cleanDir: string, opts: GraphPruneOptions): string[] {
@@ -1238,7 +1243,10 @@ export function pruneGraphs(opts: GraphPruneOptions = {}): GraphPruneResult {
   if (hasParentTraversal(rawDir)) return result;
   const dir = resolvePath(rawDir);
   if (!dirIsSafe(dir)) return result;
-  const cutoff = opts.olderThanMs === undefined ? undefined : Date.now() - Math.max(0, opts.olderThanMs);
+  if (opts.olderThanMs !== undefined && (!Number.isFinite(opts.olderThanMs) || opts.olderThanMs < 0)) {
+    return result;
+  }
+  const cutoff = opts.olderThanMs === undefined ? undefined : Date.now() - Math.min(opts.olderThanMs, Date.now());
   for (const path of pruneCandidates(dir, opts)) {
     const text = readSafeGraphFile(path, dir);
     if (text === undefined) continue;
@@ -1262,24 +1270,30 @@ export function pruneGraphs(opts: GraphPruneOptions = {}): GraphPruneResult {
     graph.screens = graph.screens.filter(
       (screen) => referenced.has(screen.id) || cutoff === undefined || screen.lastSeen >= cutoff,
     );
-    result.removedScreens += beforeScreens - graph.screens.length;
-    result.removedEdges += beforeEdges - graph.edges.length;
+    const removedScreens = beforeScreens - graph.screens.length;
+    const removedEdges = beforeEdges - graph.edges.length;
     if (graph.screens.length === 0 && graph.edges.length === 0) {
       try {
         unlinkSync(path);
+        result.removedScreens += removedScreens;
+        result.removedEdges += removedEdges;
         result.removedFiles += 1;
-      } catch {
-        // Already gone.
+      } catch (err) {
+        (result.errors ??= []).push(err instanceof Error ? err.message : String(err));
       }
       continue;
     }
-    result.files += 1;
-    if (beforeScreens !== graph.screens.length || beforeEdges !== graph.edges.length) {
+    if (removedScreens > 0 || removedEdges > 0) {
       try {
         saveGraph(graph, { dir, persistLabels: true });
-      } catch {
-        // Best effort: keep the existing file when a rewrite fails.
+        result.files += 1;
+        result.removedScreens += removedScreens;
+        result.removedEdges += removedEdges;
+      } catch (err) {
+        (result.errors ??= []).push(err instanceof Error ? err.message : String(err));
       }
+    } else {
+      result.files += 1;
     }
   }
   return result;

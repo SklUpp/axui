@@ -1234,4 +1234,25 @@ describe("crawler safety", () => {
     expect(client.stats.healthCalls).toBe(0);
     expect(client.stats.appCalls).toBe(0);
   });
+
+  test("existing non-private leaf directory is rejected without changing its permissions", () => {
+    const dir = tempDir();
+    chmodSync(dir, 0o755);
+    try {
+      expect(() => saveGraph(emptyGraph(), { dir })).toThrow(/group\/world-accessible/);
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+  });
+
+  test("type transitions store only gid (no valueHash of typed secrets)", async () => {
+    const dir = tempDir();
+    const before = tree([node({ key: "0.0", gid: "pin", cls: "android.widget.EditText", editable: true })], "a");
+    const after = tree([node({ key: "0.0", gid: "pin", cls: "android.widget.EditText", editable: true })], "b");
+    const client = machineClient({ pkg: "com.example.app", states: { a: before }, initial: "a" });
+    const rec = createGraphRecorder(client, { dir, deviceKey: "test-device" });
+    await rec.recordTransition(before, after, { action: "type", gid: "pin", target: "1234" });
+    const loaded = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(loaded.edges[0]?.action).toEqual({ kind: "type", gid: "pin" });
+  });
 });
