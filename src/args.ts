@@ -30,6 +30,7 @@ export const VALUE_FLAGS: Readonly<Record<string, true>> = {
   desc: true,
   "desc-contains": true,
   cls: true,
+  role: true,
   pkg: true,
   bounds: true,
   inside: true,

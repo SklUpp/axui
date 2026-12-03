@@ -78,6 +78,8 @@ describe("selector flags", () => {
       "avat",
       "--cls",
       "android.widget.Button",
+      "--role",
+      "button",
       "--pkg",
       "com.example.app",
       "--clickable",
@@ -106,6 +108,7 @@ describe("selector flags", () => {
       desc: "avatar",
       descContains: "avat",
       cls: "android.widget.Button",
+      role: "button",
       pkg: "com.example.app",
       clickable: true,
       scrollable: true,
@@ -118,6 +121,13 @@ describe("selector flags", () => {
       areaMax: 1000,
       depth: 2,
     });
+  });
+
+  test("role parses like the shared matcher condition", () => {
+    expect(select(["--role", "button"])).toEqual([{ role: "button" }]);
+    const buttons = AxSelect.find(tree().root, [{ role: "button" }]);
+    expect(buttons.map((entry) => entry.node.text)).toEqual(["Login"]);
+    expect(() => select(["--role"])).toThrow(UsageError);
   });
 
   test("--or starts a new OR group", () => {

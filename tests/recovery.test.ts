@@ -15,6 +15,7 @@ import {
   permissionTarget,
   resolveCandidates,
   runWithRecovery,
+  scrollOnce,
   scrollablesWithin,
   type BudgetState,
 } from "../src/recover.ts";
@@ -284,6 +285,41 @@ class ImeBridge extends BridgeClient {
 
 function unverifiedError(): Error {
   return Object.assign(new Error("action not verified"), { code: "unverified" });
+}
+
+/** Counts tree dumps so fast-path reuse is observable. */
+class TreeCountBridge extends BridgeClient {
+  treeCalls = 0;
+
+  constructor(private readonly tree: TreeInfo) {
+    super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+  }
+
+  override async call<O extends OpName>(op: O): Promise<CommandResult> {
+    if (op === "tree") {
+      this.treeCalls++;
+      return { ok: true, value: this.tree, ms: 1 };
+    }
+    return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+  }
+}
+
+/** Scroll unsupported, swipe accepted: exercises the unverified fallback. */
+class SwipeFallbackBridge extends BridgeClient {
+  swipeCalls = 0;
+
+  constructor() {
+    super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+  }
+
+  override async call<O extends OpName>(op: O): Promise<CommandResult> {
+    if (op === "act") return { ok: false, code: "unsupported", error: "scroll unavailable", ms: 0 };
+    if (op === "swipe") {
+      this.swipeCalls++;
+      return { ok: true, value: { ms: 1 }, ms: 1 };
+    }
+    return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+  }
 }
 
 test("a unique exact goal label wins over substring neighbours", () => {
@@ -1158,6 +1194,130 @@ describe("R1 recovery ladder", () => {
   });
 });
 
+describe("within on explicit targets", () => {
+  function scopedTree(): TreeInfo {
+    const target = { ...uiNode("0.0.0", "Target"), id: "target", gid: "aaaaaaaaaaaa" };
+    const scope = { ...uiNode("0.0", "Scope", false, [target]), id: "scope" };
+    const outside = { ...uiNode("0.1", "Outside"), id: "outside", gid: "aaaaaaaaaaaa" };
+    const root = { ...uiNode("0", "", false, [scope, outside]), cls: "android.widget.FrameLayout" };
+    return {
+      pkg: "com.example.app",
+      activity: ".Main",
+      screen: { width: 100, height: 100 },
+      rotation: 0,
+      density: 1,
+      ts: 1,
+      hash: "scoped-targets",
+      root,
+    };
+  }
+
+  test("--sid outside --within is rejected; an in-scope sid resolves", () => {
+    const tree = scopedTree();
+    const outside = resolveCandidates(tree, { sid: "sid-0.1", action: "click", within: [{ id: "scope" }] });
+    expect(outside.candidate).toBeNull();
+    expect(outside.candidates).toEqual([]);
+    expect(outside.scopeMissing).toBe(false);
+
+    const inside = resolveCandidates(tree, { sid: "sid-0.0.0", action: "click", within: [{ id: "scope" }] });
+    expect(inside.candidate?.key).toBe("0.0.0");
+
+    const missing = resolveCandidates(tree, { sid: "sid-0.0.0", action: "click", within: [{ id: "nope" }] });
+    expect(missing.scopeMissing).toBe(true);
+  });
+
+  test("--gid only returns matches inside --within", () => {
+    const tree = scopedTree();
+    const scoped = resolveCandidates(tree, { gid: "aaaaaaaaaaaa", action: "click", within: [{ id: "scope" }] });
+    expect(scoped.candidates.map((candidate) => candidate.key)).toEqual(["0.0.0"]);
+    expect(scoped.ambiguous).toBe(false);
+
+    const none = resolveCandidates(tree, { gid: "aaaaaaaaaaaa", action: "click", within: [{ id: "outside" }] });
+    expect(none.candidate).toBeNull();
+    expect(none.candidates).toEqual([]);
+  });
+});
+
+describe("runWithRecovery fast paths", () => {
+  function appTree(): TreeInfo {
+    return {
+      pkg: "com.example.app",
+      activity: ".Main",
+      screen: { width: 1080, height: 2400 },
+      rotation: 0,
+      density: 1,
+      ts: 1,
+      hash: "app-tree",
+      root: uiNode("0", "", false, [uiNode("0.0", "Target")]),
+    };
+  }
+
+  function budgets() {
+    return {
+      deadline: Number.POSITIVE_INFINITY,
+      maxRecover: 2,
+      maxScroll: 0,
+      maxBack: 0,
+      maxRelaunch: 0,
+      allowBack: true,
+      allowDismiss: false,
+      allowRelaunch: false,
+      state: { scrolls: 0, backs: 0, relaunches: 0 },
+    };
+  }
+
+  test("initialTree removes the first-attempt tree dump", async () => {
+    const tree = appTree();
+    const reused = new TreeCountBridge(tree);
+    const outcome = await runWithRecovery({
+      client: reused,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: budgets(),
+      initialTree: tree,
+      attempt: async () => "ok",
+    });
+    expect(outcome.attempts).toBe(1);
+    expect(reused.treeCalls).toBe(0);
+
+    const dumped = new TreeCountBridge(tree);
+    await runWithRecovery({
+      client: dumped,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: budgets(),
+      attempt: async () => "ok",
+    });
+    expect(dumped.treeCalls).toBe(1);
+  });
+
+  test("loop_detected stops the ladder immediately", async () => {
+    const bridge = new TreeCountBridge(appTree());
+    const failure = Object.assign(new Error("repeated screen state"), { code: "loop_detected" });
+    let attempts = 0;
+    let caught: unknown;
+    try {
+      await runWithRecovery({
+        client: bridge,
+        journal: new Journal(),
+        step: 1,
+        action: "click",
+        budgets: budgets(),
+        attempt: async () => {
+          attempts++;
+          throw failure;
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBe(failure);
+    expect(attempts).toBe(1);
+  });
+});
+
 describe("--allow-permissions", () => {
   test("default auto never clicks a permission dialog", async () => {
     const fake = await bridge();
@@ -1430,6 +1590,24 @@ describe("offscreen clipping, scroll scope, dialogs and IME recovery", () => {
     const far = nodeAt("0.0", [900, 900, 950, 950]);
     const tree = treeWith(nodeAt("0", [0, 0, 100, 100], { children: [far] }), 0, 0);
     expect(isOffscreenNode(tree, far)).toBe(false);
+  });
+
+  test("isOffscreenNode clips the viewport against IME bounds", () => {
+    const covered = nodeAt("0.0", [0, 180, 50, 220]);
+    const above = nodeAt("0.1", [0, 20, 50, 60]);
+    const tree = treeWith(nodeAt("0", [0, 0, 100, 240], { children: [covered, above] }), 100, 240);
+    const ime: Bounds = [0, 160, 100, 240];
+    expect(isOffscreenNode(tree, covered)).toBe(false);
+    expect(isOffscreenNode(tree, covered, ime)).toBe(true);
+    expect(isOffscreenNode(tree, above, ime)).toBe(false);
+  });
+
+  test("an unverified swipe fallback reports no scroll", async () => {
+    const client = new SwipeFallbackBridge();
+    const scrollable = nodeAt("0.0", [0, 0, 100, 100], { scrollable: true });
+    const tree = treeWith(nodeAt("0", [0, 0, 100, 200], { children: [scrollable] }), 100, 200);
+    expect(await scrollOnce(client, tree, null)).toBe(false);
+    expect(client.swipeCalls).toBe(1);
   });
 
   test("scrollablesWithin returns every scrollable in pre-order within the scope", () => {
