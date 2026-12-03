@@ -88,6 +88,10 @@ interface StubDevice {
   events?: string[];
   /** Next N clicks acknowledge without tapping anything. */
   clickFailures?: number;
+  /** Next N clicks fail with a device error. */
+  clickErrors?: number;
+  /** Runs before each injected click error, to simulate a changed screen. */
+  onClickError?: (key: string) => void;
   /** Called after each tree dump, e.g. to advance a stubbed screen. */
   onTree?: () => void;
   onClick?: (key: string) => void;
@@ -165,6 +169,11 @@ function stubClient(device: StubDevice): BridgeClient {
         case "click": {
           device.clicks.push(key);
           if (node === null) return { ok: false, code: "stale_key", error: `no node ${key}` };
+          if ((device.clickErrors ?? 0) > 0) {
+            device.clickErrors!--;
+            device.onClickError?.(key);
+            return { ok: false, code: "device_error", error: "click failed" };
+          }
           if ((device.clickFailures ?? 0) > 0) {
             device.clickFailures!--;
             return { ok: true, value: { clicked: { key, text: node.text, bounds: node.bounds } } };
@@ -1307,6 +1316,75 @@ describe("runDo task mode and viewport behavior", () => {
     expect(fired.device.treeDumps).toBe(3);
     expect(fired.device.clicks).toEqual([fired.logout.key]);
   });
+
+  test("a changed screen promotes a fallback label to its clickable row", async () => {
+    const label = uiNode({ cls: "android.widget.TextView", text: "Action", bounds: [40, 340, 500, 500] });
+    const row = uiNode(
+      { cls: "android.widget.LinearLayout", id: "row", clickable: true, bounds: [0, 300, 1080, 700] },
+      [label],
+    );
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [row])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.clickErrors = 1;
+    device.onClickError = () => {
+      device.tree.hash = "h2";
+    };
+    device.onClick = () => {
+      device.tree.hash = "h3";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Action", maxScroll: 0, maxRecover: 0 });
+    expect(result.ok).toBe(true);
+    expect(device.clicks).toEqual([row.key, row.key]);
+  }, 10000);
+
+  test("scoped revalidation skips earlier out-of-scope matches", async () => {
+    const button = uiNode({
+      cls: "android.widget.Button",
+      text: "Action",
+      clickable: true,
+      bounds: [100, 400, 500, 500],
+    });
+    const panel = uiNode(
+      { cls: "android.widget.FrameLayout", id: "panel", bounds: [0, 300, 1000, 900] },
+      [button],
+    );
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [panel])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.clickErrors = 1;
+    device.onClickError = () => {
+      const outside = (): UiNode =>
+        uiNode({
+          cls: "android.widget.Button",
+          text: "Action",
+          clickable: true,
+          bounds: [100, 400, 500, 500],
+        });
+      device.tree.root.children.unshift(outside(), outside());
+      indexKeys(device.tree.root);
+      device.tree.hash = "h2";
+    };
+    device.onClick = () => {
+      device.tree.hash = "h3";
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Action",
+      within: [{ id: "panel" }],
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(device.clicks.at(-1)).toBe(button.key);
+  }, 10000);
 
   test("a later segment's guard pass sees a dialog the first pass missed", async () => {
     const open = uiNode({

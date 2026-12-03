@@ -425,6 +425,21 @@ function assertScope(tree: TreeInfo, within: Selector | undefined): void {
   throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(within)}`, "scope_not_found");
 }
 
+/** Nearest enabled clickable ancestor for a matched node, honoring `within`. */
+function clickableTarget(
+  tree: TreeInfo,
+  entry: { node: UiNode; ancestors: UiNode[] },
+  within?: Selector,
+): UiNode | null {
+  const allowed = (node: UiNode): boolean => within === undefined || nodeInScope(tree, node, within);
+  if (entry.node.clickable && entry.node.enabled && allowed(entry.node)) return entry.node;
+  for (let i = entry.ancestors.length - 1; i >= 0; i--) {
+    const ancestor = entry.ancestors[i];
+    if (ancestor && ancestor.clickable && ancestor.enabled && allowed(ancestor)) return ancestor;
+  }
+  return null;
+}
+
 /** Vertical, larger scrollables first: horizontal strips are a last resort. */
 function preferredScrollables(tree: TreeInfo, within?: Selector): UiNode[] {
   const vertical = (node: UiNode): number => (node.bounds[3] - node.bounds[1] > node.bounds[2] - node.bounds[0] ? 1 : 0);
@@ -1552,61 +1567,62 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             { selector: primary.selector, target: primary.target },
           ];
           for (const alternative of alternatives) {
-            if (AxSelect.find(located.tree.root, alternative, { limit: 2 }).length === 1) {
-              choices.push({ selector: alternative, target: undefined });
-            }
+            choices.push({ selector: alternative, target: undefined });
           }
           let verified = false;
           const selector: Selector | undefined = primary.selector;
-          const initialTree = located.tree;
+          const locateTree = located.tree;
           let carriedTree: TreeInfo | null = null;
           for (const [attemptIndex, choice] of choices.entries()) {
             if (Date.now() >= deadline) throw new DoAbort(4, `timeout during click ${JSON.stringify(query)}`, "timeout");
-            const reused: TreeInfo | null = carriedTree;
-            const beforeTree: TreeInfo = reused ?? (await dumpTree(client));
+            const currentTree: TreeInfo = carriedTree ?? (await dumpTree(client));
             carriedTree = null;
-            let liveTarget = choice.target;
-            // A failed attempt may have moved the screen; revalidate the
-            // selector against the new tree before clicking an older plan.
-            if (reused !== null && reused.hash !== "" && reused.hash !== initialTree.hash) {
-              const matches = AxSelect.find(beforeTree.root, choice.selector, { limit: 2 }).filter(
-                (entry) => within === undefined || nodeInScope(beforeTree, entry.node, within),
+            // Revalidate every choice against the screen in front of us:
+            // unscoped matches first, then scope, uniqueness, and promotion.
+            const matches = AxSelect.find(currentTree.root, choice.selector).filter(
+              (entry) => within === undefined || nodeInScope(currentTree, entry.node, within),
+            );
+            const usable = matches.length === 1 || (matches.length > 1 && options.first === true);
+            if (!usable) {
+              stepWarnings.push(
+                `attempt ${attemptIndex + 1} skipped: selector matched ${matches.length} ${
+                  matches.length === 1 ? "node" : "nodes"
+                } in scope`,
               );
-              if (matches.length === 0 || (matches.length > 1 && options.first !== true)) {
-                stepWarnings.push(
-                  `attempt ${attemptIndex + 1} skipped: selector no longer ${
-                    matches.length === 0 ? "present" : "unique"
-                  } after the screen changed`,
-                );
-                carriedTree = beforeTree;
-                continue;
-              }
-              liveTarget = matches[0]?.node;
+              carriedTree = currentTree;
+              continue;
+            }
+            const entry = matches[0];
+            const liveTarget = entry === undefined ? null : clickableTarget(currentTree, entry, within);
+            if (liveTarget === null) {
+              stepWarnings.push(`attempt ${attemptIndex + 1} skipped: no enabled clickable target`);
+              carriedTree = currentTree;
+              continue;
+            }
+            if (
+              options.first !== true &&
+              choice.target?.gid !== undefined &&
+              choice.target.gid !== "" &&
+              currentTree.hash !== locateTree.hash &&
+              liveTarget.gid !== choice.target.gid
+            ) {
+              stepWarnings.push(`attempt ${attemptIndex + 1} skipped: the screen moved to a different node`);
+              carriedTree = currentTree;
+              continue;
             }
             countAction();
-            const before = snapshot(beforeTree);
-            const beforePresent = AxSelect.first(beforeTree.root, choice.selector) !== null;
+            const before = snapshot(currentTree);
+            const beforePresent = AxSelect.first(currentTree.root, choice.selector) !== null;
             if (options.beforeAct !== undefined) {
-              const liveNode =
-                liveTarget ??
-                (choice.selector.length === 0 ? null : AxSelect.first(beforeTree.root, choice.selector)?.node) ??
-                undefined;
               callBeforeAct({
                 action: segment.action,
                 target: query,
                 ...(choice.selector.length === 0 ? {} : { selector: choice.selector }),
-                ...(liveNode === undefined ? {} : { node: liveNode }),
+                node: liveTarget,
               });
             }
             try {
-              if (liveTarget) {
-                await clickNode(client, liveTarget, segment.action === "long", deadline);
-              } else {
-                await clickMatch(client, choice.selector, {
-                  long: segment.action === "long",
-                  timeoutMs: Math.min(4000, Math.max(1, deadline - Date.now())),
-                });
-              }
+              await clickNode(client, liveTarget, segment.action === "long", deadline);
             } catch (err) {
               if (!(err instanceof OpError)) throw err;
               stepWarnings.push(`attempt ${attemptIndex + 1} failed: ${err.message}`);

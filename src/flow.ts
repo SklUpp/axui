@@ -947,7 +947,11 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   };
   const checkAbortAsync = async (): Promise<void> => {
     checkDeadline();
-    if (hud !== null && (hud.isAborted() || (await hud.check()))) throw new FlowAbort();
+    if (hud === null) return;
+    const aborted = hud.isAborted() || (await hud.check());
+    // A slow HUD poll must not let an action run past the deadline.
+    checkDeadline();
+    if (aborted) throw new FlowAbort();
   };
 
   /** Dismissed dialogs allowed per launch; reset by each launch call. */
