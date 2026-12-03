@@ -821,8 +821,11 @@ export function hasAppContent(root: UiNode): boolean {
 }
 
 async function pollLaunchTree(client: BridgeClient, readyBy: number): Promise<TreeInfo | null> {
+  const remaining = Math.max(1, readyBy - Date.now());
   try {
-    const res = await client.call("tree", {}, Math.max(1, readyBy - Date.now()));
+    // Abort the request at the readiness deadline: the bridge client otherwise
+    // adds 2000ms and retries busy responses past the caller's budget.
+    const res = await client.call("tree", {}, remaining, { signal: AbortSignal.timeout(remaining) });
     checkResult(res);
     return treeFromValue(res.value);
   } catch {

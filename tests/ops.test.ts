@@ -294,11 +294,13 @@ describe("launch readiness", () => {
     );
     content.hash = "content";
     const pollTimeouts: number[] = [];
+    const pollSignals: unknown[] = [];
     const client = {
-      async call(op: string, _args?: unknown, timeoutMs?: number) {
+      async call(op: string, _args?: unknown, timeoutMs?: number, opts?: { signal?: AbortSignal }) {
         if (op === "launch") return { ok: true, value: { pkg: target }, ms: 1 };
         if (op === "tree") {
           pollTimeouts.push(timeoutMs ?? 0);
+          pollSignals.push(opts?.signal);
           return { ok: true, value: content, ms: 1 };
         }
         return { ok: true, value: {}, ms: 1 };
@@ -310,6 +312,33 @@ describe("launch readiness", () => {
     expect(result.tree?.hash).toBe("content");
     expect(pollTimeouts.length).toBeGreaterThan(0);
     expect(pollTimeouts.every((ms) => ms > 0 && ms <= 200)).toBe(true);
+    expect(pollSignals.every((signal) => signal instanceof AbortSignal)).toBe(true);
+  });
+
+  test("aborts a stalled readiness poll at the deadline instead of hanging", async () => {
+    let pollSignal: AbortSignal | undefined;
+    const client = {
+      async call(op: string, _args?: unknown, _timeoutMs?: number, opts?: { signal?: AbortSignal }) {
+        if (op === "launch") return { ok: true, value: { pkg: target }, ms: 1 };
+        if (op === "tree") {
+          pollSignal = opts?.signal;
+          const signal = opts?.signal;
+          if (signal === undefined) throw new Error("missing signal");
+          await new Promise<void>((_resolve, reject) => {
+            if (signal.aborted) return reject(signal.reason);
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+          });
+        }
+        return { ok: true, value: {}, ms: 1 };
+      },
+    } as unknown as BridgeClient;
+
+    const started = Date.now();
+    const result = await launchApp(client, target, { timeoutMs: 500, readyTimeoutMs: 80 });
+
+    expect(pollSignal).toBeInstanceOf(AbortSignal);
+    expect(result.tree).toBeUndefined();
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 
   test("onWait sees each foreign window once and retries after it acts", async () => {
