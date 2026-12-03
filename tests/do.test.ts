@@ -187,6 +187,10 @@ function stubClient(device: StubDevice): BridgeClient {
         case "key":
           device.keys.push(String(args.name ?? ""));
           return { ok: true, value: { name: args.name } };
+        case "apps":
+          return { ok: true, value: { apps: [{ pkg: PKG, label: "Example" }] }, ms: 1 };
+        case "launch":
+          return { ok: true, value: { pkg: PKG }, ms: 1 };
         default:
           return { ok: false, code: "bad_request", error: `unknown op ${op}` };
       }
@@ -925,6 +929,59 @@ describe("runDo task mode and viewport behavior", () => {
     expect(result.steps).toHaveLength(0);
     expect<string>(fake.state.pkg).toBe(PKG);
     expect<string>(fake.state.screen).toBe("welcome");
+  });
+
+  test("launch waits through a permission dialog and reuses the readiness tree", async () => {
+    const allow = uiNode({
+      cls: "android.widget.Button",
+      text: "Allow",
+      clickable: true,
+      bounds: [100, 400, 520, 520],
+    });
+    const deny = uiNode({
+      cls: "android.widget.Button",
+      text: "Don't allow",
+      clickable: true,
+      bounds: [560, 400, 980, 520],
+    });
+    const permission = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [allow, deny]),
+      "permission",
+    );
+    permission.pkg = "com.android.permissioncontroller";
+    const save = uiNode({
+      cls: "android.widget.Button",
+      text: "Save",
+      clickable: true,
+      bounds: [100, 600, 980, 720],
+    });
+    const app = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [save]),
+      "app",
+    );
+    const device: StubDevice = { tree: permission, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = () => {
+      if (device.tree === permission) device.tree = app;
+      else {
+        app.hash = "app-saved";
+        save.text = "Saved";
+      }
+    };
+
+    const result = await runDo(stubClient(device), {
+      app: "Example",
+      goal: "click Save",
+      maxScroll: 0,
+      allowPermissions: true,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.steps.map((step) => step.action)).toEqual(["open", "click"]);
+    expect(result.steps[0]?.verified).toBe(true);
+    expect(device.clicks).toEqual([allow.key, save.key]);
+    expect(result.warnings.join(" ")).toContain(
+      'permission: granted com.android.permissioncontroller "Allow"',
+    );
   });
 
   test("rechecks until after a guard acts", async () => {

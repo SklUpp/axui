@@ -425,7 +425,10 @@ export function appsFromValue(value: unknown): AppInfo[] {
     if (!item || typeof item !== "object") continue;
     const rec = item as Record<string, unknown>;
     if (typeof rec.pkg !== "string") continue;
-    apps.push({ pkg: rec.pkg, label: typeof rec.label === "string" ? rec.label : rec.pkg });
+    const app: AppInfo = { pkg: rec.pkg, label: typeof rec.label === "string" ? rec.label : rec.pkg };
+    if (typeof rec.versionName === "string") app.versionName = rec.versionName;
+    if (typeof rec.versionCode === "number" && Number.isFinite(rec.versionCode)) app.versionCode = rec.versionCode;
+    apps.push(app);
   }
   return apps;
 }
@@ -712,6 +715,12 @@ export async function pressKey(client: BridgeClient, name: KeyName): Promise<{ n
 
 export interface LaunchOptions {
   timeoutMs?: number;
+  /** How long to wait for the launched window to bind and render; defaults to min(4000, timeoutMs). */
+  readyTimeoutMs?: number;
+  /** Extra ms for the first content to settle; 0 skips the settle poll. Default 100. */
+  settleMs?: number;
+  /** Called once per changed foreign window during binding; return true when it acted. */
+  onWait?: (tree: TreeInfo) => Promise<boolean | void>;
   /** http(s) URI passed to the bridge launch op; `target` still resolves a package when set. */
   uri?: string;
 }
@@ -719,6 +728,8 @@ export interface LaunchOptions {
 export interface LaunchResult {
   pkg: string;
   ms: number;
+  /** Last tree observed for the launched package, when the readiness wait saw one. */
+  tree?: TreeInfo;
 }
 
 const URI_SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):/;
@@ -788,6 +799,102 @@ async function resolveLaunchPackage(client: BridgeClient, target: string): Promi
   return resolved.pkg;
 }
 
+const READY_POLL_MS = 100;
+const SPLASH_WAIT_MS = 1500;
+const SETTLE_MS = 100;
+
+function isReadyNode(node: UiNode): boolean {
+  if (!node.enabled || !node.visible) return false;
+  return node.text !== "" || node.desc !== "" || node.clickable || node.editable || node.scrollable;
+}
+
+/** True once the window shows anything past an empty splash frame. */
+export function hasAppContent(root: UiNode): boolean {
+  const queue: UiNode[] = [root];
+  while (queue.length > 0) {
+    const node = queue.pop();
+    if (node === undefined) continue;
+    if (isReadyNode(node)) return true;
+    for (const child of node.children) queue.push(child);
+  }
+  return false;
+}
+
+async function pollLaunchTree(client: BridgeClient): Promise<TreeInfo | null> {
+  try {
+    return await dumpTree(client);
+  } catch {
+    // The tree is advisory; keep the launch result and retry within the budget.
+    return null;
+  }
+}
+
+/**
+ * Waits for the launched app in three stages: the foreground package binds,
+ * the window shows content past an empty splash, then the UI settles briefly.
+ * Canvas/WebView apps that never expose content still return their last tree.
+ */
+async function waitForAppReady(
+  client: BridgeClient,
+  pkg: string,
+  readyMs: number,
+  opts: LaunchOptions,
+): Promise<TreeInfo | undefined> {
+  const deadline = Date.now() + Math.max(0, readyMs);
+  const settleMs = Math.min(opts.settleMs ?? SETTLE_MS, SETTLE_MS);
+  let lastTarget: TreeInfo | undefined;
+  let lastForeign = "";
+  let splashDeadline = 0;
+  let legacyPolls = 0;
+  while (Date.now() < deadline) {
+    const tree = await pollLaunchTree(client);
+    if (tree === null) {
+      await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
+      continue;
+    }
+    if (tree.pkg !== pkg) {
+      const key = `${tree.pkg}|${tree.hash}`;
+      if (opts.onWait !== undefined && key !== lastForeign) {
+        lastForeign = key;
+        if ((await opts.onWait(tree)) === true) continue;
+      }
+      await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
+      continue;
+    }
+    lastTarget = tree;
+    // A stub/legacy bridge can report neither a hash nor children; nothing is
+    // observable, so never spin on it.
+    if (tree.hash === "" && tree.root.children.length === 0) return tree;
+    if (!hasAppContent(tree.root)) {
+      // Without a hash there is no progress signal; poll once, then return.
+      if (tree.hash === "") {
+        if (legacyPolls++ > 0) return tree;
+        await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
+        continue;
+      }
+      if (splashDeadline === 0) splashDeadline = Date.now() + SPLASH_WAIT_MS;
+      if (Date.now() >= Math.min(splashDeadline, deadline)) return tree;
+      await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
+      continue;
+    }
+    if (tree.hash === "" || settleMs <= 0) return tree;
+    // Content is up; allow at most two short ticks for animations/inflations.
+    let current = tree;
+    for (let tick = 0; tick < 2; tick++) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(settleMs, remaining));
+      const next = await pollLaunchTree(client);
+      if (next === null || next.pkg !== pkg) break;
+      lastTarget = next;
+      if (next.hash === current.hash || next.hash === "") break;
+      current = next;
+    }
+    return lastTarget;
+  }
+  return lastTarget;
+}
+
 /**
  * Launches a package/label, an http(s) URI, or both (the URI is restricted to
  * the package). A positional scheme-looking target is treated as a URI so
@@ -823,22 +930,9 @@ export async function launchApp(
   const reportedPkg = typeof value.pkg === "string" && value.pkg !== "" ? value.pkg : undefined;
   const resolvedPkg = pkg ?? reportedPkg;
   if (resolvedPkg === undefined) throw new OpError("bad_response", "launch op returned no active package");
-  // The foreground package can switch before its window is dumpable; wait for a
-  // tree that belongs to the launched app so an immediate inspect is not empty.
-  const readyBy = Date.now() + Math.min(2000, timeoutMs);
-  while (Date.now() < readyBy) {
-    try {
-      const treeRes = await client.call("tree");
-      const tree = treeRes.value && typeof treeRes.value === "object" ? (treeRes.value as Record<string, unknown>) : {};
-      if (tree.pkg === resolvedPkg) break;
-    } catch {
-      // Keep the launch result; the tree is advisory.
-    }
-    const { promise, resolve } = Promise.withResolvers<void>();
-    setTimeout(resolve, 100);
-    await promise;
-  }
-  return { pkg: resolvedPkg, ms };
+  const readyMs = Math.min(opts.readyTimeoutMs ?? Math.min(4000, timeoutMs), 58000);
+  const tree = await waitForAppReady(client, resolvedPkg, readyMs, opts);
+  return tree === undefined ? { pkg: resolvedPkg, ms } : { pkg: resolvedPkg, ms, tree };
 }
 
 /** Crop rectangle in raw display bitmap pixels; applied before scaling. */

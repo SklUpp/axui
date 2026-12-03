@@ -37,9 +37,13 @@ import {
   Journal,
   RecoveryTimeoutError,
   candidateViews,
+  dismissDialog,
   findByKey,
+  grantPermission,
   isOffscreenNode,
+  isPermissionPackage,
   nodeInScope,
+  permissionTarget,
   resolveCandidates,
   resolveTargetCached,
   runWithRecovery,
@@ -1218,6 +1222,41 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       if (step !== undefined) step.warnings = [...(step.warnings ?? []), warning];
     }
   };
+  /** Handles a foreign window seen while a launch binds: grant or safely dismiss. */
+  const launchOnWait =
+    options.allowPermissions === true || options.explore !== false
+      ? async (tree: TreeInfo): Promise<boolean> => {
+          const permission = permissionTarget(tree);
+          if (permission !== null) {
+            if (options.allowPermissions !== true) return false;
+            try {
+              budgetState.grants.push(await grantPermission(client, tree, permission));
+              return true;
+            } catch (err) {
+              if (!(err instanceof OpError)) throw err;
+              return false;
+            }
+          }
+          // Permission packages stay fail-closed: never tap a control on them.
+          if (options.allowDismiss === false || isPermissionPackage(tree.pkg)) return false;
+          try {
+            return await dismissDialog(client, tree);
+          } catch (err) {
+            if (!(err instanceof OpError)) throw err;
+            return false;
+          }
+        }
+      : undefined;
+
+  const launchWithWait = async (pkg: string, timeoutMs: number) => {
+    const launched = await launchApp(client, pkg, {
+      timeoutMs,
+      ...(launchOnWait === undefined ? {} : { onWait: launchOnWait }),
+    });
+    recordGrants();
+    return launched;
+  };
+
   let actions = 0;
   const countAction = (): number => {
     if (actions >= maxActions) throw new DoAbort(1, `max-actions ${maxActions} reached`, "budget");
@@ -1392,8 +1431,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     if (options.app !== undefined) {
       appPkg = await resolveAppPkg(client, options.app);
       countAction();
-      await launchApp(client, appPkg, { timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
-      const tree = await dumpTree(client);
+      const launched = await launchWithWait(appPkg, Math.min(10000, Math.max(1, deadline - Date.now())));
+      const tree = launched.tree ?? (await dumpTree(client));
       const verified = tree.pkg === appPkg;
       steps.push({
         action: "open",
@@ -1439,8 +1478,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (!segment.app) throw new UsageError(`segment ${index + 1}: open needs an app`);
           countAction();
           const pkg = await resolveAppPkg(client, segment.app);
-          await launchApp(client, pkg, { timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
-          const tree = await dumpTree(client);
+          const launched = await launchWithWait(pkg, Math.min(10000, Math.max(1, deadline - Date.now())));
+          const tree = launched.tree ?? (await dumpTree(client));
           const verified = tree.pkg === pkg;
           flowSteps.push({ launch: { app: pkg } });
           steps.push({ action: "open", target: pkg, ok: verified, ms: Date.now() - started, verified, warnings: stepWarnings });
@@ -1741,7 +1780,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
 
     const replay = async (): Promise<void> => {
       if (appPkg === "") throw new DoAbort(1, "relaunch needs --app");
-      await launchApp(client, appPkg, { timeoutMs: Math.min(10000, Math.max(1, deadline - Date.now())) });
+      await launchWithWait(appPkg, Math.min(10000, Math.max(1, deadline - Date.now())));
       const replayMark = mark();
       try {
         for (const segment of completedSegments) await attemptStep(segment, 0);

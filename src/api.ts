@@ -1,5 +1,5 @@
 import { BridgeClient } from "./client.ts";
-import { expectOf, resolveAppPackage } from "./ops.ts";
+import { OpError, expectOf, launchApp } from "./ops.ts";
 import type {
   Bounds,
   Clicked,
@@ -98,24 +98,6 @@ export interface ClickValue {
 function resultValue<T>(res: CommandResult, op: string): T {
   if (!res.ok) throw new ApiError(res.error ?? `${op} failed`, res.code ?? "device_error");
   return res.value as T;
-}
-
-/**
- * `launch` accepts a package or a human label. Labels are resolved through the
- * bridge's `apps` op (case-insensitive, exact before substring).
- */
-async function resolvePackage(client: BridgeClient, app: string): Promise<string> {
-  if (app.includes(".")) return app;
-  const resolved = await resolveAppPackage(client, app);
-  if (!resolved.ok && resolved.code === "ambiguous") {
-    const names = resolved.candidates.map((entry) => entry.pkg).join(", ");
-    throw new ApiError(`app "${app}" is ambiguous: ${names}`, "ambiguous");
-  }
-  if (!resolved.ok) {
-    const hint = resolved.suggestions.length ? `; did you mean ${resolved.suggestions.join(", ")}?` : "";
-    throw new ApiError(`no app matching "${app}"${hint}`, "not_found");
-  }
-  return resolved.pkg;
 }
 
 export function sleep(ms: number): Promise<void> {
@@ -480,12 +462,13 @@ export function createApi(client: BridgeClient, options: ApiOptions = {}): Api {
     tree: () => dumpTree(client),
 
     async launch(app, timeoutMs) {
-      const pkg = await resolvePackage(client, app);
-      const waitMs = timeoutMs ?? 20000;
-      resultValue(
-        await client.call("launch", { pkg, timeoutMs: waitMs }, Math.max(15000, waitMs + 2000)),
-        "launch",
-      );
+      try {
+        await launchApp(client, app, { timeoutMs });
+      } catch (err) {
+        // Script callers get the same ApiError surface as every other op.
+        if (err instanceof OpError) throw new ApiError(err.message, err.code);
+        throw err;
+      }
     },
 
     async currentPackage() {

@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { ApiError, createApi } from "../src/api.ts";
 import type { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
-import { launchApp, resolveAppPackage, typeText } from "../src/ops.ts";
+import { appsFromValue, launchApp, resolveAppPackage, typeText } from "../src/ops.ts";
 import type { CommandResult, TreeInfo, UiNode } from "../src/types.ts";
 
 function node(p: Partial<UiNode> & { cls: string }, children: UiNode[] = []): UiNode {
@@ -182,5 +182,89 @@ describe("app resolver", () => {
       code: "not_found",
       suggestions: ["Settings", "Maps"],
     });
+  });
+
+  test("appsFromValue keeps additive version metadata", () => {
+    const apps = appsFromValue({
+      apps: [
+        { pkg: "com.one", label: "One", versionName: "1.2.3", versionCode: 42 },
+        { pkg: "com.two", label: "Two", versionName: 7, versionCode: "9" },
+      ],
+    });
+    expect(apps).toEqual([
+      { pkg: "com.one", label: "One", versionName: "1.2.3", versionCode: 42 },
+      { pkg: "com.two", label: "Two" },
+    ]);
+  });
+});
+
+describe("launch readiness", () => {
+  const target = "com.example.app";
+  const launchReply = (op: string): CommandResult | undefined =>
+    op === "launch" ? { ok: true, value: { pkg: target }, ms: 1 } : undefined;
+
+  function sequenceClient(replies: TreeInfo[]) {
+    let index = 0;
+    return stubClient(tree(node({ cls: "android.widget.FrameLayout" })), (op) => {
+      if (op !== "tree") return launchReply(op);
+      const value = replies[Math.min(index++, replies.length - 1)];
+      return value === undefined ? undefined : { ok: true, value, ms: 1 };
+    });
+  }
+
+  test("waits from an empty splash through content to a stable hash", async () => {
+    const splash = tree(
+      node({ cls: "android.widget.FrameLayout" }, [node({ cls: "android.widget.FrameLayout" })]),
+    );
+    splash.hash = "splash";
+    const content = tree(
+      node({ cls: "android.widget.FrameLayout" }, [node({ cls: "android.widget.TextView", text: "Ready" })]),
+    );
+    content.hash = "content";
+    const { client, calls } = sequenceClient([splash, splash, content, content]);
+
+    const result = await launchApp(client, target, { readyTimeoutMs: 2000, settleMs: 5 });
+
+    expect(result.pkg).toBe(target);
+    expect(result.tree?.hash).toBe("content");
+    expect(result.tree?.root.children[0]?.text).toBe("Ready");
+    expect(calls[0]?.op).toBe("launch");
+    expect(calls.filter((call) => call.op === "tree").length).toBeGreaterThanOrEqual(3);
+  });
+
+  test("returns the last target tree when an empty app never shows content", async () => {
+    const empty = tree(node({ cls: "android.widget.FrameLayout" }));
+    empty.hash = "empty";
+    const { client } = sequenceClient([empty]);
+
+    const started = Date.now();
+    const result = await launchApp(client, target, { readyTimeoutMs: 120 });
+
+    expect(result.tree?.hash).toBe("empty");
+    expect(Date.now() - started).toBeLessThan(1500);
+  });
+
+  test("onWait sees each foreign window once and retries after it acts", async () => {
+    const foreign = tree(node({ cls: "android.widget.FrameLayout" }));
+    foreign.pkg = "com.android.permissioncontroller";
+    foreign.hash = "permission";
+    const content = tree(
+      node({ cls: "android.widget.FrameLayout" }, [node({ cls: "android.widget.TextView", text: "Ready" })]),
+    );
+    content.hash = "content";
+    const seen: string[] = [];
+    const { client } = sequenceClient([foreign, foreign, content, content]);
+
+    const result = await launchApp(client, target, {
+      readyTimeoutMs: 2000,
+      settleMs: 5,
+      onWait: async (value) => {
+        seen.push(value.pkg);
+        return true;
+      },
+    });
+
+    expect(seen).toEqual(["com.android.permissioncontroller"]);
+    expect(result.tree?.hash).toBe("content");
   });
 });

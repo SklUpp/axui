@@ -375,6 +375,9 @@ export interface Clicked {
 export interface AppInfo {
   pkg: string;
   label: string;
+  /** Present when the bridge reports it (newer bridges only). */
+  versionName?: string;
+  versionCode?: number;
 }
 
 /** Raw `screenshot` op value. `screen` is the unscaled display bitmap size. */
