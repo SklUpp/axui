@@ -512,6 +512,8 @@ export interface GraphNodeSummary {
   id: string;
   /** Static label used for matching; absent when the node has none. */
   label?: string;
+  /** Accessibility description; absent when empty. */
+  desc?: string;
   clickable: boolean;
   longClickable: boolean;
   scrollable: boolean;
@@ -584,7 +586,7 @@ export interface GraphFindHit {
   screenId: string;
   /** Absent for screen-level hits (label or fingerprint match). */
   node?: GraphNodeSummary;
-  matched: "label" | "id" | "role";
+  matched: "label" | "id" | "role" | "gid";
 }
 
 /** `ax graph build` limits; every bound is optional except the app. */
