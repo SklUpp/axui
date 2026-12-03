@@ -1127,8 +1127,18 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
             }
             continue;
           }
+          const afterIdentity = screenIdentity(after);
+          if (afterIdentity.id !== screenId && !visited.has(afterIdentity.id) && visited.size >= maxScreens) {
+            result.skipped += 1;
+            const returned = await backTo(screenId);
+            if (returned === undefined) {
+              stopped = true;
+              break;
+            }
+            continue;
+          }
           const afterScreen = await recorder.recordScreen(after);
-          const afterId = afterScreen?.id ?? screenIdentity(after).id;
+          const afterId = afterScreen?.id ?? afterIdentity.id;
           await recorder.recordTransition(current, after, {
             action: "click",
             ...(candidate.selector !== undefined ? { selector: candidate.selector } : {}),
