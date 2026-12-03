@@ -1245,28 +1245,27 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         onWarn: (message) => warnings.push(message),
       })
     : null;
-  /** Bounds a recorder await so slow bridge probes never consume action budget. */
-  const boundedGraph = async (work: Promise<unknown>): Promise<void> => {
-    const ms = Math.min(300, Math.max(50, deadline - Date.now()));
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        work.catch(() => undefined),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, ms);
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+  /** Serialized best-effort graph writes; never awaited on the action hot path. */
+  let graphQueue: Promise<void> = Promise.resolve();
+  const enqueueGraph = (work: () => Promise<unknown>): void => {
+    graphQueue = graphQueue.then(work).then(
+      () => undefined,
+      (err) => {
+        warnings.push(err instanceof Error ? err.message : String(err));
+      },
+    );
   };
-  const recordScreen = async (tree: TreeInfo): Promise<void> => {
+  const recordScreen = (tree: TreeInfo): void => {
     if (recorder === null) return;
-    await boundedGraph(recorder.recordScreen(tree));
+    enqueueGraph(() => recorder.recordScreen(tree));
   };
-  const recordTransition = async (beforeTree: TreeInfo, afterTree: TreeInfo, step: Parameters<GraphRecorder["recordTransition"]>[2]): Promise<void> => {
+  const recordTransition = (
+    beforeTree: TreeInfo,
+    afterTree: TreeInfo,
+    step: Parameters<GraphRecorder["recordTransition"]>[2],
+  ): void => {
     if (recorder === null) return;
-    await boundedGraph(recorder.recordTransition(beforeTree, afterTree, step));
+    enqueueGraph(() => recorder.recordTransition(beforeTree, afterTree, step));
   };
   const failureWarnings: string[] = [];
   /** A throwing beforeAct hook must reach the caller, not the retry ladder. */
@@ -1540,7 +1539,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       if (!verified) {
         throw new DoAbort(1, `open ${JSON.stringify(options.app)} landed on ${tree.pkg}`, "landed_other_pkg");
       }
-      await recordScreen(tree);
+      recordScreen(tree);
     }
 
     if (hud !== null) {
@@ -1582,7 +1581,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (!verified) {
             throw new DoAbort(1, `open ${JSON.stringify(segment.app)} landed on ${tree.pkg}`, "landed_other_pkg");
           }
-          await recordScreen(tree);
+          recordScreen(tree);
           break;
         }
         case "sleep": {
@@ -1702,7 +1701,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             verified = outcome.changed;
             flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
             if (verified) {
-              await recordTransition(currentTree, outcome.tree, {
+              recordTransition(currentTree, outcome.tree, {
                 action: segment.action,
                 selector: choice.selector,
                 target: query,
@@ -1800,7 +1799,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             flowSteps.push({ type: { sel: choice.selector, text, clear: true } });
             if (verified) {
               const typeGid = choice.target?.gid ?? previousNode?.gid;
-              await recordTransition(beforeTree, tree, {
+              recordTransition(beforeTree, tree, {
                 action: "type",
                 ...(typeGid === undefined || typeGid === "" ? {} : { gid: typeGid }),
               });
@@ -1904,7 +1903,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               warnings: stepWarnings,
             });
             if (!verified) throw new DoAbort(1, `unverified: node scroll ${segment.target ?? ""} did not change the screen`);
-            await recordTransition(tree, outcome.tree, {
+            recordTransition(tree, outcome.tree, {
               action: "scroll",
               target: forward ? "forward" : "backward",
               gid: scrollable.gid,
@@ -1926,7 +1925,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             warnings: stepWarnings,
           });
           if (!verified) throw new DoAbort(1, `unverified: swipe ${segment.direction} did not change the screen`);
-          await recordTransition(tree, outcome.tree, { action: "swipe", target: segment.direction });
+          recordTransition(tree, outcome.tree, { action: "swipe", target: segment.direction });
           break;
         }
       }
@@ -1997,7 +1996,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       // without `until` needs no tree at all.
       const stateTree =
         maxAttempts > 1 || until !== undefined ? await dumpTree(client) : null;
-      if (stateTree !== null) await recordScreen(stateTree);
+      if (stateTree !== null) recordScreen(stateTree);
       // A satisfied goal ends the run before any action or retry.
       if (stateTree !== null && until !== undefined && untilMatches(stateTree, until)) return doneResult();
       if (attemptNo > 1) {
@@ -2134,8 +2133,26 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     }
     throw err;
   } finally {
-    if (Date.now() < deadline) {
-      if (recorder !== null) await boundedGraph(recorder.flush());
+    const remaining = deadline - Date.now();
+    if (remaining > 0 && recorder !== null) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          graphQueue
+            .then(() => recorder.flush())
+            .then(
+              () => undefined,
+              (err) => {
+                warnings.push(err instanceof Error ? err.message : String(err));
+              },
+            ),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     }
     await hud?.end();
   }

@@ -569,7 +569,7 @@ interface FlowGraph {
   /** Drops the cached pre-action screen after a step that may have changed it. */
   forget(): void;
   peek(): TreeInfo | null;
-  screen(tree: TreeInfo | null | undefined): Promise<void>;
+  screen(tree: TreeInfo | null | undefined): void;
   transition(step: GraphTransitionStep, after?: TreeInfo | null): Promise<void>;
   flush(): Promise<void>;
 }
@@ -582,7 +582,7 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
       peek() {
         return null;
       },
-      async screen() {},
+      screen() {},
       async transition() {},
       async flush() {},
     };
@@ -595,28 +595,23 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
     onWarn: (message) => process.stderr.write(`graph: ${message}\n`),
   });
   let last: TreeInfo | null = null;
-  const budget = (): number =>
-    Number.isFinite(deadline) ? Math.min(300, Math.max(50, deadline - Date.now())) : 300;
-  /** Bounds a recorder await so slow bridge probes never consume action budget. */
-  const bounded = async (work: Promise<unknown>): Promise<void> => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        work.catch(() => undefined),
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, budget());
-        }),
-      ]);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+  /** Serialized best-effort graph writes; never awaited on the action hot path. */
+  let queue: Promise<void> = Promise.resolve();
+  const enqueue = (work: () => Promise<unknown>): void => {
+    queue = queue.then(work).then(
+      () => undefined,
+      (err) => {
+        process.stderr.write(`graph: ${err instanceof Error ? err.message : String(err)}\n`);
+      },
+    );
   };
   const capture = async (): Promise<TreeInfo | null> => {
-    const capMs = Number.isFinite(deadline) ? Math.min(500, deadline - Date.now()) : 500;
-    if (capMs <= 20) {
+    const remaining = Number.isFinite(deadline) ? deadline - Date.now() : undefined;
+    if (remaining !== undefined && remaining <= 150) {
       last = null;
       return null;
     }
+    const capMs = remaining === undefined ? 400 : Math.min(400, Math.max(1, remaining - 100));
     const signal = AbortSignal.timeout(capMs);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -648,10 +643,10 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
   const forget = (): void => {
     last = null;
   };
-  const screen = async (tree: TreeInfo | null | undefined): Promise<void> => {
+  const screen = (tree: TreeInfo | null | undefined): void => {
     if (!tree) return;
     last = tree;
-    await bounded(recorder.recordScreen(tree));
+    enqueue(() => recorder.recordScreen(tree));
   };
   return {
     remember,
@@ -659,19 +654,39 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
     peek: () => last,
     screen,
     async transition(step, after) {
-      if (Number.isFinite(deadline) && Date.now() >= deadline) return;
+      if (Number.isFinite(deadline) && Date.now() >= deadline) {
+        last = null;
+        return;
+      }
+      const before = last;
       const afterTree = after ?? (await capture());
       if (!afterTree) return;
       if (Number.isFinite(deadline) && Date.now() >= deadline) {
         last = null;
         return;
       }
-      await bounded(last !== null ? recorder.recordTransition(last, afterTree, step) : recorder.recordScreen(afterTree));
+      enqueue(() => (before !== null ? recorder.recordTransition(before, afterTree, step) : recorder.recordScreen(afterTree)));
       last = afterTree;
     },
     async flush() {
-      if (Number.isFinite(deadline) && Date.now() >= deadline) return;
-      await bounded(recorder.flush());
+      const remaining = Number.isFinite(deadline) ? deadline - Date.now() : undefined;
+      if (remaining !== undefined && remaining <= 0) return;
+      const finish = queue.then(() => recorder.flush());
+      if (remaining === undefined) {
+        await finish;
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          finish,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, remaining);
+          }),
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
     },
   };
 }
@@ -719,7 +734,7 @@ async function executeStep(
     const launched = await launcher(resolved.launch.app, resolved.launch.timeoutMs);
     abort?.();
     const landed = await assertLaunchedPkg(client, launched, (message) => new FlowAbort(message, "landed_other_pkg"));
-    await graph.screen(landed);
+    graph.screen(landed);
     return { pkg: launched.pkg };
   }
   if (resolved.waitFor) {
@@ -1201,7 +1216,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     if (opts.app !== undefined) {
       const launched = await launchWithWait(opts.app, launchTimeout());
       const landed = await assertLaunchedPkg(client, launched, (message) => new OpError("landed_other_pkg", message));
-      await graph.screen(landed);
+      graph.screen(landed);
     }
     if (hud !== null) {
       await hud.start(opts.app === undefined ? "flow" : `app: ${opts.app}`);

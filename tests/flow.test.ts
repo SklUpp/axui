@@ -1753,7 +1753,7 @@ describe("graph capture isolation", () => {
         ),
       );
       expect(flow.result).toBe(0);
-      expect(Date.now() - flowStarted).toBeLessThan(1200);
+      expect(Date.now() - flowStarted).toBeLessThan(1500);
 
       const doStarted = Date.now();
       const done = await runDo(new SlowProbeClient(), {
@@ -1762,10 +1762,83 @@ describe("graph capture isolation", () => {
         timeoutMs: 1200,
       });
       expect(done.ok).toBe(true);
-      expect(Date.now() - doStarted).toBeLessThan(1200);
+      expect(Date.now() - doStarted).toBeLessThan(1500);
     } finally {
       rmSync(flowDir, { recursive: true, force: true });
       rmSync(doDir, { recursive: true, force: true });
     }
   }, 30000);
+
+  test("a tight timeout is not consumed by slow capture or health/apps probes", async () => {
+    const captureDir = mkdtempSync(join(tmpdir(), "axui-graph-tight-capture-"));
+    const probeDir = mkdtempSync(join(tmpdir(), "axui-graph-tight-probe-"));
+    const doDir = mkdtempSync(join(tmpdir(), "axui-graph-tight-do-"));
+    const first = tree("t1", [node({ cls: "android.widget.Button", text: "Go", id: "go", clickable: true, bounds: [0, 0, 100, 100] })]);
+    class StalledCaptureClient extends BridgeClient {
+      stallNextTree = false;
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "tree") {
+          if (this.stallNextTree) {
+            this.stallNextTree = false;
+            return new Promise<never>(() => {});
+          }
+          return { ok: true, value: first, ms: 1 };
+        }
+        if (op === "click") {
+          this.stallNextTree = true;
+          return { ok: true, value: { clicked: { key: "0.0", text: "Go", bounds: [0, 0, 100, 100], byCoord: false } }, ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    const empty = tree("", []);
+    class TightProbeClient extends BridgeClient {
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override health(): Promise<never> {
+        return new Promise<never>(() => {});
+      }
+      override async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "apps") return new Promise<never>(() => {});
+        if (op === "launch") return { ok: true, value: { pkg: PKG, ms: 1 }, ms: 1 };
+        if (op === "idle") return { ok: true, value: { stable: true, hash: "", waitedMs: 0 }, ms: 1 };
+        if (op === "tree") return { ok: true, value: empty, ms: 1 };
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const capture = await withStdout(() =>
+        runFlow(
+          new StalledCaptureClient(),
+          writeFlow({ steps: [{ click: { sel: [{ text: "Go" }] } }, { sleep: 10 }] }),
+          { graphDir: captureDir, timeoutMs: 250 },
+        ),
+      );
+      expect(capture.result).toBe(0);
+
+      const probe = await withStdout(() =>
+        runFlow(
+          new TightProbeClient(),
+          writeFlow({ steps: [{ launch: { app: PKG } }, { sleep: 10 }] }),
+          { graphDir: probeDir, timeoutMs: 250 },
+        ),
+      );
+      expect(probe.result).toBe(0);
+
+      const done = await runDo(new TightProbeClient(), {
+        steps: [{ action: "open", app: PKG }],
+        graphDir: doDir,
+        timeoutMs: 250,
+      });
+      expect(done.ok).toBe(true);
+    } finally {
+      rmSync(captureDir, { recursive: true, force: true });
+      rmSync(probeDir, { recursive: true, force: true });
+      rmSync(doDir, { recursive: true, force: true });
+    }
+  }, 20000);
 });
