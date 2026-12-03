@@ -99,6 +99,8 @@ interface StubDevice {
   onSwipe?: () => void;
   /** Returns whether the scroll changed the screen; mutate `tree` when true. */
   onScroll?: (key: string, direction: string) => boolean;
+  /** Makes every node scroll fail so locate falls back to gesture swipes. */
+  scrollUnsupported?: boolean;
 }
 
 function uiNode(spec: Partial<UiNode> & { cls: string; bounds: Bounds }, children: UiNode[] = []): UiNode {
@@ -150,6 +152,10 @@ function stubTree(root: UiNode, hash = "h1"): TreeInfo {
   };
 }
 
+function flowScreen(children: UiNode[], hash: string): TreeInfo {
+  return stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, children), hash);
+}
+
 /** Minimal BridgeClient stand-in so trees, viewports, and scroll clips are controllable. */
 function stubClient(device: StubDevice): BridgeClient {
   return {
@@ -183,6 +189,9 @@ function stubClient(device: StubDevice): BridgeClient {
           return { ok: true, value: { clicked: { key, text: node.text, bounds: node.bounds } } };
         }
         case "act": {
+          if (device.scrollUnsupported === true) {
+            return { ok: false, code: "bad_request", error: "scroll is not supported" };
+          }
           const direction = typeof args.direction === "string" ? args.direction : "forward";
           device.scrolls.push({ key, direction });
           device.events?.push(`scroll:${direction}`);
@@ -2722,5 +2731,612 @@ describe("visual diff and graph detour navigation", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }, 15000);
+});
+
+describe("do flow replay after scrolling", () => {
+  test("records a scrollUntil step when node scrolling reveals the target", async () => {
+    const initial = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+        ]),
+      ],
+      "h-node-scroll-start",
+    );
+    const target = uiNode({
+      cls: "android.widget.Button",
+      text: "Hidden action",
+      clickable: true,
+      bounds: [0, 1000, 1080, 1100],
+    });
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+        ]),
+        target,
+      ],
+      "h-node-scroll-revealed",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = () => {
+      if (device.tree.hash !== "h-node-scroll-start") return false;
+      device.tree = revealed;
+      return true;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-node-scroll-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      maxScroll: 3,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.flow.steps[0]).toEqual({
+      scrollUntil: { direction: "forward", maxScrolls: 5, text: "Hidden action" },
+    });
+    expect(result.flow.steps[1]).toMatchObject({ click: { sel: expect.any(Array) } });
+  }, 15000);
+
+  test("replays gesture swipes when node scrolling is unsupported", async () => {
+    const initial = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+        ]),
+      ],
+      "h-swipe-start",
+    );
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+        ]),
+        uiNode({
+          cls: "android.widget.Button",
+          text: "Hidden action",
+          clickable: true,
+          bounds: [0, 1000, 1080, 1100],
+        }),
+      ],
+      "h-swipe-revealed",
+    );
+    const device: StubDevice = {
+      tree: initial,
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+      scrollUnsupported: true,
+    };
+    device.onSwipe = () => {
+      if (device.tree.hash === "h-swipe-start") device.tree = revealed;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-swipe-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      maxScroll: 3,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.flow.steps[0]).toMatchObject({ swipe: { ms: 300 } });
+    expect(result.flow.steps[0]).not.toHaveProperty("scrollUntil");
+    expect(JSON.stringify(result.flow.steps)).not.toContain("scrollUntil");
+  }, 15000);
+
+  test("avoids a replay predicate that already exists on the initial tree", async () => {
+    const decoy = (): UiNode =>
+      uiNode({ cls: "android.widget.TextView", text: "Hidden target", bounds: [0, 500, 1080, 600] });
+    const initial = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          decoy(),
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+        ]),
+      ],
+      "h-collision-start",
+    );
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          decoy(),
+          uiNode({
+            cls: "android.widget.Button",
+            text: "Hidden target",
+            desc: "target-desc",
+            clickable: true,
+            bounds: [0, 1000, 1080, 1100],
+          }),
+        ]),
+      ],
+      "h-collision-revealed",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = () => {
+      if (device.tree.hash !== "h-collision-start") return false;
+      device.tree = revealed;
+      return true;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-collision-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click target-desc",
+      maxScroll: 3,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    const scrollStep = result.flow.steps[0] as { scrollUntil: Record<string, unknown> };
+    expect(scrollStep.scrollUntil.text).toBeUndefined();
+    expect(scrollStep.scrollUntil.desc).toBe("target-desc");
+  }, 15000);
+
+  test("an aborted graph detour does not leak partially recorded clicks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-abort-"));
+    const tabBtn = uiNode({
+      cls: "android.widget.Button",
+      id: "com.example.app:id/tab_settings",
+      gid: "gid-tab-settings",
+      text: "SettingsTab",
+      clickable: true,
+      bounds: [500, 100, 900, 200],
+    });
+    const exportBtn = uiNode({
+      cls: "android.widget.Button",
+      id: "com.example.app:id/btn_export",
+      gid: "gid-btn-export",
+      text: "ExportData",
+      clickable: true,
+      bounds: [100, 500, 500, 620],
+    });
+    const reportBtn = uiNode({
+      cls: "android.widget.Button",
+      id: "com.example.app:id/btn_report",
+      gid: "gid-btn-report",
+      text: "ReportData",
+      clickable: true,
+      bounds: [100, 700, 500, 820],
+    });
+    const homeTree = flowScreen([tabBtn], "h-abort-home");
+    const settingsTree = flowScreen([exportBtn], "h-abort-settings");
+    const exportedTree = flowScreen([reportBtn], "h-abort-exported");
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    let detour = false;
+    device.onClick = (key) => {
+      if (!detour) {
+        if (device.tree.hash === "h-abort-home" && key === tabBtn.key) device.tree = settingsTree;
+        else if (device.tree.hash === "h-abort-settings" && key === exportBtn.key) device.tree = exportedTree;
+        return;
+      }
+      // Detour: the first hop works, the second changes nothing and aborts it.
+      if (device.tree.hash === "h-abort-home" && key === tabBtn.key) device.tree = settingsTree;
+    };
+    const client = stubClient(device);
+    try {
+      const seedHome = await runDo(client, {
+        goal: "click SettingsTab",
+        graphDir: dir,
+        persistLabels: true,
+        maxScroll: 0,
+        maxRecover: 0,
+      });
+      expect(seedHome.ok).toBe(true);
+      const seedSettings = await runDo(client, {
+        goal: "click ExportData",
+        graphDir: dir,
+        persistLabels: true,
+        maxScroll: 0,
+        maxRecover: 0,
+      });
+      expect(seedSettings.ok).toBe(true);
+
+      detour = true;
+      device.tree = homeTree;
+      device.clicks.length = 0;
+      const result = await runDo(client, {
+        goal: "click ReportData",
+        graphDir: dir,
+        persistLabels: true,
+        maxScroll: 0,
+        maxRecover: 0,
+        timeoutMs: 4000,
+      });
+      expect(result.ok).toBe(false);
+      expect(device.clicks).toContain(tabBtn.key);
+      expect(JSON.stringify(result.flow.steps)).not.toContain("SettingsTab");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  test("replays ordered swipes when the scroll direction flips", async () => {
+    const initial = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+        ]),
+      ],
+      "h-flip-start",
+    );
+    const mid = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+          uiNode({ cls: "android.widget.TextView", text: "Item 2", bounds: [0, 500, 1080, 600] }),
+        ]),
+      ],
+      "h-flip-mid",
+    );
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+          uiNode({ cls: "android.widget.TextView", text: "Item 2", bounds: [0, 500, 1080, 600] }),
+        ]),
+        uiNode({
+          cls: "android.widget.Button",
+          text: "Hidden action",
+          clickable: true,
+          bounds: [0, 1000, 1080, 1100],
+        }),
+      ],
+      "h-flip-revealed",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = (_key, scrollDirection) => {
+      if (scrollDirection === "forward" && device.tree.hash === "h-flip-start") {
+        device.tree = mid;
+        return true;
+      }
+      if (scrollDirection === "backward" && device.tree.hash === "h-flip-mid") {
+        device.tree = revealed;
+        return true;
+      }
+      return false;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-flip-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      maxScroll: 5,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.flow.steps[0]).toMatchObject({ swipe: { ms: 300 } });
+    expect(result.flow.steps[1]).toMatchObject({ swipe: { ms: 300 } });
+    expect(JSON.stringify(result.flow.steps)).not.toContain("scrollUntil");
+  }, 15000);
+
+  test("retry and explore paths prepend concrete swipes, never scrollUntil", async () => {
+    const tabs = (): UiNode[] => [
+      uiNode({
+        cls: "android.widget.Button",
+        text: "Home",
+        clickable: true,
+        selected: true,
+        bounds: [0, 100, 540, 180],
+      }),
+      uiNode({
+        cls: "android.widget.Button",
+        text: "Settings",
+        clickable: true,
+        selected: false,
+        bounds: [540, 100, 1080, 180],
+      }),
+    ];
+    const list = (): UiNode =>
+      uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1000] }, [
+        uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+      ]);
+    const initial = flowScreen([...tabs(), list()], "h-explore-retry-start");
+    const second = flowScreen([...tabs(), list()], "h-explore-retry-second");
+    const exported = flowScreen(
+      [
+        ...tabs(),
+        uiNode({
+          cls: "android.widget.Button",
+          text: "Export",
+          clickable: true,
+          bounds: [100, 500, 500, 600],
+        }),
+      ],
+      "h-explore-retry-exported",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = () => {
+      if (device.tree.hash !== "h-explore-retry-start") return false;
+      device.tree = second;
+      return true;
+    };
+    device.onClick = (key) => {
+      const label = findByKey(device.tree.root, key)?.text;
+      if (device.tree.hash === "h-explore-retry-second" && label === "Settings") device.tree = exported;
+      else if (device.tree.hash === "h-explore-retry-exported" && label === "Export") {
+        device.tree = flowScreen([], "h-explore-retry-done");
+      }
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Export",
+      maxScroll: 1,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.flow.steps[0]).toMatchObject({ swipe: { ms: 300 } });
+    expect(JSON.stringify(result.flow.steps)).not.toContain("scrollUntil");
+    expect(JSON.stringify(result.flow.steps)).toContain("Settings");
+  }, 15000);
+
+  test("within a non-scrollable wrapper resolves container to the inner scrollable", async () => {
+    const initial = flowScreen(
+      [
+        uiNode({ cls: "android.widget.LinearLayout", id: "panel", bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.ListView", id: "inner-list", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+            uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+          ]),
+        ]),
+      ],
+      "h-wrap-start",
+    );
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.LinearLayout", id: "panel", bounds: [0, 300, 1080, 1200] }, [
+          uiNode({ cls: "android.widget.ListView", id: "inner-list", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+            uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+            uiNode({
+              cls: "android.widget.Button",
+              text: "Hidden action",
+              clickable: true,
+              bounds: [0, 1100, 1080, 1180],
+            }),
+          ]),
+        ]),
+      ],
+      "h-wrap-revealed",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = (key) => {
+      if (findByKey(device.tree.root, key)?.id === "inner-list" && device.tree.hash === "h-wrap-start") {
+        device.tree = revealed;
+        return true;
+      }
+      return false;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-wrap-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      within: [{ id: "panel" }],
+      maxScroll: 3,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    const scrollStep = result.flow.steps[0] as { scrollUntil?: Record<string, unknown> };
+    expect(scrollStep.scrollUntil?.container).toEqual([{ id: "inner-list" }]);
+  }, 15000);
+
+  test("opening a drawer with two scrollables attaches the scrolled list container", async () => {
+    const opener = uiNode({
+      cls: "android.widget.Button",
+      desc: "More options",
+      clickable: true,
+      bounds: [900, 50, 1050, 150],
+    });
+    const initial = flowScreen([opener], "h-drawer-list-start");
+    const drawer = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", id: "drawer-list-a", scrollable: true, bounds: [0, 300, 1080, 900] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Menu item", bounds: [0, 300, 1080, 400] }),
+        ]),
+        uiNode({ cls: "android.widget.ListView", id: "drawer-list-b", scrollable: true, bounds: [0, 900, 1080, 2100] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Drawer item", bounds: [0, 900, 1080, 1000] }),
+        ]),
+      ],
+      "h-drawer-list-open",
+    );
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", id: "drawer-list-a", scrollable: true, bounds: [0, 300, 1080, 900] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Menu item", bounds: [0, 300, 1080, 400] }),
+        ]),
+        uiNode({ cls: "android.widget.ListView", id: "drawer-list-b", scrollable: true, bounds: [0, 900, 1080, 2100] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Drawer item", bounds: [0, 900, 1080, 1000] }),
+          uiNode({
+            cls: "android.widget.Button",
+            text: "Hidden action",
+            clickable: true,
+            bounds: [0, 1900, 1080, 2000],
+          }),
+        ]),
+      ],
+      "h-drawer-list-revealed",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      const node = findByKey(device.tree.root, key);
+      if (node?.desc === "More options" && device.tree.hash === "h-drawer-list-start") {
+        device.tree = drawer;
+      } else if (node?.text === "Hidden action" && device.tree.hash === "h-drawer-list-revealed") {
+        device.tree = flowScreen([], "h-drawer-list-done");
+      }
+    };
+    device.onScroll = (key) => {
+      if (findByKey(device.tree.root, key)?.id === "drawer-list-b" && device.tree.hash === "h-drawer-list-open") {
+        device.tree = revealed;
+        return true;
+      }
+      return false;
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      maxScroll: 3,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.flow.steps[0]).toMatchObject({ click: { sel: [{ desc: "More options" }] } });
+    const scrollStep = result.flow.steps[1] as { scrollUntil?: Record<string, unknown> };
+    expect(scrollStep.scrollUntil?.container).toEqual([{ id: "drawer-list-b" }]);
+  }, 15000);
+
+  test("attaches container for the first preferred but non-first pre-order scrollable", async () => {
+    const initial = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", id: "list-a", scrollable: true, bounds: [0, 0, 1080, 300] }, [
+          uiNode({ cls: "android.widget.TextView", text: "A item", bounds: [0, 0, 1080, 100] }),
+        ]),
+        uiNode({ cls: "android.widget.ListView", id: "list-b", scrollable: true, bounds: [0, 400, 1080, 1800] }, [
+          uiNode({ cls: "android.widget.TextView", text: "B item", bounds: [0, 400, 1080, 500] }),
+        ]),
+      ],
+      "h-second-start",
+    );
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", id: "list-a", scrollable: true, bounds: [0, 0, 1080, 300] }, [
+          uiNode({ cls: "android.widget.TextView", text: "A item", bounds: [0, 0, 1080, 100] }),
+        ]),
+        uiNode({ cls: "android.widget.ListView", id: "list-b", scrollable: true, bounds: [0, 400, 1080, 1800] }, [
+          uiNode({ cls: "android.widget.TextView", text: "B item", bounds: [0, 400, 1080, 500] }),
+          uiNode({
+            cls: "android.widget.Button",
+            text: "Hidden action",
+            clickable: true,
+            bounds: [0, 1600, 1080, 1700],
+          }),
+        ]),
+      ],
+      "h-second-revealed",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = (key) => {
+      if (findByKey(device.tree.root, key)?.id === "list-b" && device.tree.hash === "h-second-start") {
+        device.tree = revealed;
+        return true;
+      }
+      return false;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-second-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      maxScroll: 3,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    const scrollStep = result.flow.steps[0] as { scrollUntil?: Record<string, unknown> };
+    expect(scrollStep.scrollUntil?.container).toEqual([{ id: "list-b" }]);
+  }, 15000);
+
+  test("more than 25 node scrolls fall back to concrete swipes", async () => {
+    let scrollCount = 0;
+    const treeAt = (count: number): TreeInfo => {
+      const target =
+        count >= 26
+          ? [
+              uiNode({
+                cls: "android.widget.Button",
+                text: "Hidden action",
+                clickable: true,
+                bounds: [0, 1000, 1080, 1100],
+              }),
+            ]
+          : [];
+      return flowScreen(
+        [
+          uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1080, 1200] }, [
+            uiNode({ cls: "android.widget.TextView", text: "Item 1", bounds: [0, 300, 1080, 400] }),
+            ...target,
+          ]),
+        ],
+        `h-long-${count}`,
+      );
+    };
+    const device: StubDevice = { tree: treeAt(0), clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = () => {
+      scrollCount++;
+      device.tree = treeAt(scrollCount);
+      return true;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-long-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      maxScroll: 30,
+      maxActions: 100,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    const swipes = result.flow.steps.filter((step) => (step as { swipe?: unknown }).swipe !== undefined);
+    expect(swipes).toHaveLength(26);
+    expect(JSON.stringify(result.flow.steps)).not.toContain("scrollUntil");
+  }, 15000);
+
+  test("attaches a within container selector for scoped scrolling", async () => {
+    const initial = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", id: "list-main", scrollable: true, bounds: [0, 300, 1080, 2000] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Main item", bounds: [0, 300, 1080, 400] }),
+        ]),
+        uiNode({ cls: "android.widget.ListView", id: "list-side", scrollable: true, bounds: [0, 2000, 1080, 2200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Side item", bounds: [0, 2000, 1080, 2050] }),
+        ]),
+      ],
+      "h-container-start",
+    );
+    const revealed = flowScreen(
+      [
+        uiNode({ cls: "android.widget.ListView", id: "list-main", scrollable: true, bounds: [0, 300, 1080, 2000] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Main item", bounds: [0, 300, 1080, 400] }),
+        ]),
+        uiNode({ cls: "android.widget.ListView", id: "list-side", scrollable: true, bounds: [0, 2000, 1080, 2200] }, [
+          uiNode({ cls: "android.widget.TextView", text: "Side item", bounds: [0, 2000, 1080, 2050] }),
+          uiNode({
+            cls: "android.widget.Button",
+            text: "Hidden action",
+            clickable: true,
+            bounds: [0, 2060, 1080, 2140],
+          }),
+        ]),
+      ],
+      "h-container-revealed",
+    );
+    const device: StubDevice = { tree: initial, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onScroll = (key) => {
+      const node = findByKey(device.tree.root, key);
+      if (node?.id === "list-side" && device.tree.hash === "h-container-start") {
+        device.tree = revealed;
+        return true;
+      }
+      return false;
+    };
+    device.onClick = () => {
+      device.tree = flowScreen([], "h-container-done");
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Hidden action",
+      within: [{ id: "list-side" }],
+      maxScroll: 5,
+      maxRecover: 0,
+      timeoutMs: 4000,
+    });
+    expect(result.ok).toBe(true);
+    const scrollStep = result.flow.steps[0] as { scrollUntil?: Record<string, unknown> };
+    expect(scrollStep.scrollUntil?.container).toEqual([{ id: "list-side" }]);
   }, 15000);
 });

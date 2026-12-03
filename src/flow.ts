@@ -15,7 +15,7 @@ import {
   WaitTimeoutError,
   type Api,
 } from "./api.ts";
-import { HudSession, OpError, act, launchApp, type LaunchResult } from "./ops.ts";
+import { HudSession, OpError, act, launchApp, scrollUntil, type LaunchResult } from "./ops.ts";
 import { createGraphRecorder, type GraphTransitionStep } from "./graph.ts";
 import { GuardRunner, isRecoverableAttemptError, scopedEntries, substitute, validateGuards } from "./guards.ts";
 import { exitCodeFor } from "./schema.ts";
@@ -45,6 +45,7 @@ import type {
   FlowStep,
   FlowVarField,
   KeyName,
+  ScrollUntilArgs,
   Selector,
   TreeInfo,
   UiNode,
@@ -91,6 +92,7 @@ const STEP_KEYS = [
   "waitGone",
   "click",
   "type",
+  "scrollUntil",
   "swipe",
   "key",
   "assert",
@@ -104,6 +106,24 @@ const STEP_KEYS = [
 ] as const;
 
 const VAR_FIELDS: readonly FlowVarField[] = ["text", "desc", "id", "cls"];
+
+const SCROLL_PREDICATES = ["text", "textContains", "desc", "descContains", "id"] as const;
+
+const SCROLL_DIRECTIONS = ["up", "down", "left", "right", "forward", "backward"] as const;
+
+/** False when substitution emptied every scrollUntil predicate. */
+function hasScrollPredicate(scroll: NonNullable<FlowStep["scrollUntil"]>): boolean {
+  for (const field of SCROLL_PREDICATES) {
+    if (scroll[field] !== undefined && scroll[field] !== "") return true;
+  }
+  const condition = scroll.sel?.[0] as Record<string, unknown> | undefined;
+  if (condition === undefined) return false;
+  for (const field of SCROLL_PREDICATES) {
+    const value = condition[field];
+    if (typeof value === "string" && value !== "") return true;
+  }
+  return false;
+}
 
 type StepKey = (typeof STEP_KEYS)[number];
 
@@ -314,6 +334,69 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
         text: requireString(body.text, `step ${index}.type.text`),
         clear: optionalBoolean(body.clear, `step ${index}.type.clear`),
       };
+      break;
+    }
+    case "scrollUntil": {
+      const body = parseObject(raw[key], `step ${index}.scrollUntil must be an object`);
+      const scroll: NonNullable<FlowStep["scrollUntil"]> = {};
+      const direction = optionalString(body.direction, `step ${index}.scrollUntil.direction`);
+      if (direction !== undefined) {
+        if (!(SCROLL_DIRECTIONS as readonly string[]).includes(direction)) {
+          throw new FlowError(
+            `step ${index}.scrollUntil.direction must be one of ${SCROLL_DIRECTIONS.join(", ")}`,
+          );
+        }
+        scroll.direction =
+          direction === "up" ? "backward" : direction === "down" ? "forward" : (direction as "left" | "right" | "forward" | "backward");
+      }
+      const maxScrolls = optionalNumber(body.maxScrolls, `step ${index}.scrollUntil.maxScrolls`);
+      if (maxScrolls !== undefined) {
+        if (!Number.isInteger(maxScrolls) || maxScrolls < 1 || maxScrolls > 25) {
+          throw new FlowError(`step ${index}.scrollUntil.maxScrolls must be an integer 1..25`);
+        }
+        scroll.maxScrolls = maxScrolls;
+      }
+      if (body.container !== undefined) {
+        scroll.container = requireSelector(body.container, `step ${index}.scrollUntil.container`);
+      }
+      let predicates = 0;
+      for (const field of SCROLL_PREDICATES) {
+        const value = optionalString(body[field], `step ${index}.scrollUntil.${field}`);
+        if (value !== undefined) {
+          scroll[field] = value;
+          predicates += 1;
+        }
+      }
+      if (body.sel !== undefined) {
+        const sel = requireSelector(body.sel, `step ${index}.scrollUntil.sel`);
+        if (sel.length !== 1) {
+          throw new FlowError(`step ${index}.scrollUntil.sel must contain exactly one condition`);
+        }
+        const condition = sel[0] as Record<string, unknown>;
+        for (const [clause, value] of Object.entries(condition)) {
+          if (!(SCROLL_PREDICATES as readonly string[]).includes(clause)) {
+            throw new FlowError(`step ${index}.scrollUntil.sel does not support "${clause}"`);
+          }
+          if (typeof value !== "string" || value === "") {
+            throw new FlowError(
+              `step ${index}.scrollUntil.sel.${clause} must be a non-empty string`,
+            );
+          }
+          if (scroll[clause as (typeof SCROLL_PREDICATES)[number]] !== undefined) {
+            throw new FlowError(
+              `step ${index}.scrollUntil.${clause} is set both directly and in sel`,
+            );
+          }
+        }
+        scroll.sel = sel;
+        predicates += Object.keys(condition).length;
+      }
+      if (predicates === 0) {
+        throw new FlowError(
+          `step ${index}.scrollUntil needs at least one predicate (${SCROLL_PREDICATES.join(", ")})`,
+        );
+      }
+      step.scrollUntil = scroll;
       break;
     }
     case "swipe": {
@@ -725,6 +808,7 @@ async function executeStep(
   graph: FlowGraph,
   within?: Selector,
   abort?: () => void,
+  deadline = Number.POSITIVE_INFINITY,
 ): Promise<unknown> {
   abort?.();
   if (guards) {
@@ -740,7 +824,7 @@ async function executeStep(
     for (let attempt = 1; attempt <= attempts; attempt++) {
       try {
         for (const nested of steps) {
-          await executeStep(client, api, nested, jsonMode, vars, guards, launcher, graph, within, abort);
+          await executeStep(client, api, nested, jsonMode, vars, guards, launcher, graph, within, abort, deadline);
         }
         return { attempts: attempt };
       } catch (err) {
@@ -752,6 +836,9 @@ async function executeStep(
     throw lastError;
   }
   const resolved = substitute(step, vars) as FlowStep;
+  if (resolved.scrollUntil !== undefined && !hasScrollPredicate(resolved.scrollUntil)) {
+    throw new ApiError("scrollUntil predicate is empty after substitution", "bad_request");
+  }
   if (resolved.launch) {
     abort?.();
     const launched = await launcher(resolved.launch.app, resolved.launch.timeoutMs);
@@ -949,6 +1036,49 @@ async function executeStep(
       if (!staged) graph.forget();
     }
   }
+  if (resolved.scrollUntil) {
+    const scroll = resolved.scrollUntil;
+    const direction =
+      scroll.direction === "up"
+        ? "backward"
+        : scroll.direction === "down"
+          ? "forward"
+          : (scroll.direction ?? "forward");
+    const args: ScrollUntilArgs = { direction };
+    if (scroll.maxScrolls !== undefined) args.maxScrolls = scroll.maxScrolls;
+    for (const field of SCROLL_PREDICATES) {
+      const value = scroll[field];
+      if (value !== undefined) args[field] = value;
+    }
+    const condition = scroll.sel?.[0] as Record<string, unknown> | undefined;
+    if (condition !== undefined) {
+      for (const field of SCROLL_PREDICATES) {
+        const value = condition[field];
+        if (typeof value === "string" && value !== "") args[field] ??= value;
+      }
+    }
+    if (scroll.container !== undefined) {
+      const container = await selectorBuilder(client, scroll.container).findOne();
+      if (container === null) {
+        throw new ApiError(
+          `scrollUntil container not found: ${JSON.stringify(scroll.container)}`,
+          "not_found",
+        );
+      }
+      args.key = container.key();
+    }
+    abort?.();
+    const timeoutMs = Math.min(30000, Math.max(1, deadline - Date.now()));
+    const res = await scrollUntil(client, args, { timeoutMs });
+    abort?.();
+    graph.forget();
+    if (!res.found) throw new ApiError("scrollUntil target not found", "not_found");
+    return {
+      found: true,
+      scrolls: res.scrolls,
+      ...(res.node ? { key: res.node.key, text: res.node.text } : {}),
+    };
+  }
   if (resolved.swipe) {
     const { x1, y1, x2, y2, ms } = resolved.swipe;
     const direction =
@@ -1069,7 +1199,14 @@ async function executeStep(
 }
 
 function stepSelector(step: FlowStep): Selector | undefined {
-  return step.click?.sel ?? step.type?.sel ?? step.waitFor?.sel ?? step.waitGone?.sel ?? step.setVar?.sel;
+  return (
+    step.click?.sel ??
+    step.type?.sel ??
+    step.waitFor?.sel ??
+    step.waitGone?.sel ??
+    step.setVar?.sel ??
+    step.scrollUntil?.sel
+  );
 }
 
 function stepTarget(step: FlowStep): string | undefined {
@@ -1291,7 +1428,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       if (key === "log" || key === "screenshot" || key === "sleep" || key === "toast" || key === "assert" || key === "assertApp") {
         continue;
       }
-      await executeStep(client, api, entry, opts.json === true, vars, guards, launchWithWait, graph, within, checkAborted);
+      await executeStep(client, api, entry, opts.json === true, vars, guards, launchWithWait, graph, within, checkAborted, deadline);
     }
   };
 
@@ -1315,7 +1452,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       }
       const started = Date.now();
       const attempt = (): Promise<unknown> =>
-        executeStep(client, api, step, opts.json === true, vars, guards, launchWithWait, graph, within, checkAborted);
+        executeStep(client, api, step, opts.json === true, vars, guards, launchWithWait, graph, within, checkAborted, deadline);
       try {
         let value: unknown;
         let attempts = 1;

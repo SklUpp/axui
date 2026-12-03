@@ -713,6 +713,88 @@ describe("ax flow", () => {
     expect(await runFlow(client, writeFlow(flow), {})).toBe(2);
   });
 
+  test("scrollUntil maps down to forward and finds a scrolled row", async () => {
+    const { client, bridge } = makeClient();
+    const flow = {
+      name: "scroll",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { scrollUntil: { direction: "down", maxScrolls: 2, text: "Hidden action" } },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(0);
+    expect(bridge.state.swipes).toBe(1);
+    expect(bridge.state.lastAction).toBe("scrollUntil:forward");
+  });
+
+  test("scrollUntil accepts sel predicates and an explicit container", async () => {
+    const { client, bridge } = makeClient();
+    const flow = {
+      name: "scroll-sel",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        {
+          scrollUntil: {
+            sel: [{ textContains: "Hidden" }],
+            container: [{ cls: "android.widget.ListView" }],
+            direction: "up",
+          },
+        },
+      ],
+    };
+    expect(await runFlow(client, writeFlow(flow), {})).toBe(0);
+    expect(bridge.state.swipes).toBe(1);
+    expect(bridge.state.lastAction).toBe("scrollUntil:backward");
+  });
+
+  test("scrollUntil fails with not_found when the target never appears", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "scroll-miss",
+      app: PKG,
+      steps: [
+        { launch: { app: PKG } },
+        { scrollUntil: { maxScrolls: 1, text: "Missing row" } },
+      ],
+    };
+    const { result, output } = await withStderr(() => runFlow(client, writeFlow(flow), {}));
+    expect(result).toBe(1);
+    expect(output).toContain("scrollUntil target not found");
+  });
+
+  test("scrollUntil rejects a predicate emptied by substitution", async () => {
+    const { client } = makeClient();
+    const flow = {
+      name: "scroll-empty",
+      app: PKG,
+      vars: { q: "" },
+      steps: [
+        { launch: { app: PKG } },
+        { scrollUntil: { text: "${q}" } },
+      ],
+    };
+    const { result, output } = await withStderr(() => runFlow(client, writeFlow(flow), {}));
+    expect(result).toBe(1);
+    expect(output).toContain("scrollUntil predicate is empty after substitution");
+  });
+
+  test("scrollUntil rejects bad directions, budgets, and selector clauses", async () => {
+    const { client } = makeClient();
+    const cases = [
+      { scrollUntil: { direction: "sideways", text: "Login" } },
+      { scrollUntil: { maxScrolls: 26, text: "Login" } },
+      { scrollUntil: { sel: [{ cls: "android.widget.ListView" }] } },
+      { scrollUntil: { sel: [{ text: "Login" }, { text: "Item 1" }] } },
+      { scrollUntil: { maxScrolls: 1 } },
+      { scrollUntil: { text: "Login", sel: [{ text: "Item 1" }] } },
+    ];
+    for (const step of cases) {
+      expect(await runFlow(client, writeFlow({ steps: [step] }), {})).toBe(2);
+    }
+  });
+
   test("scaffold prefers own text/desc/id fields and refuses unsafe overwrite", async () => {
     const tree = {
       pkg: "com.stub.app",

@@ -61,7 +61,7 @@ import {
   type CandidateView,
   type PermissionGrant,
 } from "./recover.ts";
-import type { Bounds, Condition, Flow, FlowGuard, FlowStep, GraphPathStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
+import type { Bounds, Condition, Flow, FlowGuard, FlowStep, GraphPathStep, Observed, ScrollDirection, Selector, TreeInfo, UiNode } from "./types.ts";
 
 export type DoAction = "open" | "click" | "long" | "type" | "wait" | "swipe" | "sleep";
 export type SwipeDirection = "up" | "down" | "left" | "right";
@@ -179,6 +179,10 @@ const DEFAULT_TIMEOUT_MS = 30000;
 const DEFAULT_MAX_SCROLL = 5;
 const DEFAULT_MAX_ACTIONS = 25;
 const WAIT_TIMEOUT_MS = 10000;
+
+/** Predicates a replayed `scrollUntil` step can carry (flow validation rejects the rest). */
+const SCROLL_REPLAY_PREDICATES = ["text", "textContains", "desc", "descContains", "id"] as const;
+type ScrollReplayPredicate = Pick<Condition, (typeof SCROLL_REPLAY_PREDICATES)[number]>;
 
 class DoAbort extends Error {
   constructor(
@@ -474,6 +478,26 @@ function preferredScrollables(tree: TreeInfo, within?: Selector): UiNode[] {
   return scrollablesWithin(tree, within).sort(
     (a, b) => vertical(b) - vertical(a) || boundsArea(b.bounds) - boundsArea(a.bounds),
   );
+}
+
+/** Scrollable node count; more than one means replay must name its container. */
+function countScrollables(root: UiNode): number {
+  let count = root.scrollable ? 1 : 0;
+  for (const child of root.children) count += countScrollables(child);
+  return count;
+}
+
+/** Selector that resolves back to exactly this scrollable node on `tree`. */
+function uniqueScrollableSelector(tree: TreeInfo, scrollable: UiNode): Selector | null {
+  const candidates: Selector[] = [];
+  if (scrollable.id !== "") candidates.push([{ id: scrollable.id }]);
+  if (scrollable.desc !== "") candidates.push([{ desc: scrollable.desc }]);
+  if (scrollable.cls !== "") candidates.push([{ cls: scrollable.cls, boundsInside: scrollable.bounds }]);
+  for (const selector of candidates) {
+    const found = AxSelect.find(tree.root, selector, { limit: 2 });
+    if (found.length === 1 && found[0]!.node.key === scrollable.key) return selector;
+  }
+  return null;
 }
 
 async function clickNode(client: BridgeClient, node: UiNode, long: boolean, deadline: number): Promise<void> {
@@ -813,6 +837,20 @@ interface Attempt {
   area?: number;
 }
 
+interface NodeScrollAction {
+  kind: "node";
+  direction: ScrollDirection;
+  scrollable: UiNode;
+  swipeFallback: { x1: number; y1: number; x2: number; y2: number };
+}
+
+interface SwipeScrollAction {
+  kind: "swipe";
+  step: FlowStep;
+}
+
+type ScrollAction = NodeScrollAction | SwipeScrollAction;
+
 interface Located {
   tree: TreeInfo;
   attempts: Attempt[];
@@ -935,7 +973,7 @@ async function openHiddenContainer(
   deadline: number,
   aborted?: () => void,
   onOpened?: (label: string) => void,
-): Promise<{ tree: TreeInfo; label: string } | null> {
+): Promise<{ tree: TreeInfo; label: string; selector: Selector } | null> {
   const opener = findOpenAffordance(tree.root);
   if (opener === null) return null;
   const label = (opener.desc || opener.text || "").trim();
@@ -945,7 +983,7 @@ async function openHiddenContainer(
   // Record before polling: an abort or timeout here still needs a rollback.
   onOpened?.(label);
   const outcome = await pollForChange(client, before, null, false, deadline, aborted);
-  return outcome.changed ? { tree: outcome.tree, label } : null;
+  return outcome.changed ? { tree: outcome.tree, label, selector } : null;
 }
 
 interface TabExploreOptions {
@@ -1210,7 +1248,7 @@ async function locate(
     /** Internal: one recorded-graph detour retry only. */
     graphRetry?: boolean;
     /** Optional graph-guided detour when target is absent after scrolling. */
-    graphNavigate?: (tree: TreeInfo, query: string) => Promise<TreeInfo | null>;
+    graphNavigate?: (tree: TreeInfo, query: string) => Promise<{ tree: TreeInfo; flowSteps: FlowStep[] } | null>;
     /** Caller's scope-check tree, so the first search round trip is not a second dump. */
     initialTree?: TreeInfo;
     /** Set false to skip bounded tab/segment exploration on hard not-found. */
@@ -1222,12 +1260,17 @@ async function locate(
   },
 ): Promise<Located> {
   const warnings: string[] = [];
-  let scrolls = opts.scrolls ?? 0;
+  const priorScrolls = opts.scrolls ?? 0;
+  let localScrolls = 0;
   let explored = false;
   let openedLabel: string | null = null;
+  let openedSelector: Selector | null = null;
   let containerIndex = 0;
-  let direction: "forward" | "backward" = "forward";
-  let tree = opts.initialTree ?? (await dumpTree(client));
+  let direction: ScrollDirection = "forward";
+  const scrollActions: ScrollAction[] = [];
+  const initialTree = opts.initialTree ?? (await dumpTree(client));
+  let scrollBaseTree = initialTree;
+  let tree = initialTree;
 
   const rollback = async (): Promise<void> => {
     if (openedLabel === null) return;
@@ -1243,6 +1286,76 @@ async function locate(
       warnings.push(warning);
       opts.warn?.(warning);
     }
+  };
+
+  /** First replay predicate strictly absent from the start screen, or null. */
+  const scrollPredicate = (primary: Attempt | undefined): ScrollReplayPredicate | null => {
+    const candidates: ScrollReplayPredicate[] = [];
+    const target = primary?.target;
+    if (target !== undefined) {
+      if (target.text !== "") candidates.push({ text: target.text });
+      if (target.desc !== "") candidates.push({ desc: target.desc });
+      if (target.id !== "") candidates.push({ id: target.id });
+    }
+    if (primary !== undefined) {
+      for (const group of primary.selector) {
+        const keys = Object.keys(group);
+        const key = keys[0];
+        if (keys.length !== 1 || key === undefined) continue;
+        if (!(SCROLL_REPLAY_PREDICATES as readonly string[]).includes(key)) continue;
+        const value = (group as Record<string, unknown>)[key];
+        if (typeof value !== "string" || value === "") continue;
+        candidates.push({ [key]: value } as ScrollReplayPredicate);
+      }
+    }
+    if (query !== "") candidates.push({ textContains: query });
+    return candidates.find((clause) => AxSelect.first(scrollBaseTree.root, [clause]) === null) ?? null;
+  };
+
+  /** Flow steps that reproduce locate's effective device actions from the initial screen. */
+  const replaySteps = (compact: boolean, primary?: Attempt): FlowStep[] => {
+    const steps: FlowStep[] = [];
+    if (openedSelector !== null) steps.push({ click: { sel: openedSelector } });
+    if (scrollActions.length === 0) return steps;
+    if (compact && scrollActions.length <= 25) {
+      const allNode = scrollActions.every((action): action is NodeScrollAction => action.kind === "node");
+      if (allNode) {
+        const firstNode = scrollActions[0] as NodeScrollAction;
+        const sameDirection = scrollActions.every(
+          (action) => action.kind === "node" && action.direction === firstNode.direction,
+        );
+        const sameContainer = scrollActions.every(
+          (action) =>
+            action.kind === "node" &&
+            action.scrollable.key === firstNode.scrollable.key &&
+            action.scrollable.sid === firstNode.scrollable.sid,
+        );
+        const predicate = scrollPredicate(primary);
+        const needsContainer = opts.within !== undefined || countScrollables(scrollBaseTree.root) > 1;
+        const container = needsContainer
+          ? uniqueScrollableSelector(scrollBaseTree, firstNode.scrollable)
+          : null;
+        if (sameDirection && sameContainer && predicate !== null && (container !== null || !needsContainer)) {
+          steps.push({
+            scrollUntil: {
+              direction: firstNode.direction,
+              maxScrolls: Math.min(25, Math.max(scrollActions.length + 3, 5)),
+              ...(container === null ? {} : { container }),
+              ...predicate,
+            },
+          });
+          return steps;
+        }
+      }
+    }
+    if (opts.locked === true && !warnings.includes("emit-flow: emitted swipe steps require unlocked replay")) {
+      warnings.push("emit-flow: emitted swipe steps require unlocked replay");
+    }
+    for (const action of scrollActions) {
+      if (action.kind === "swipe") steps.push(action.step);
+      else steps.push({ swipe: { ...action.swipeFallback, ms: 300 } });
+    }
+    return steps;
   };
 
   /** Cached APK translations that are actually on screen; no adb/aapt2 here. */
@@ -1262,9 +1375,17 @@ async function locate(
       const alias = aliasFor(tree);
       if (alias !== null) {
         try {
-          const retried = await locate(client, alias, action, { ...opts, apkRetry: true, scrolls, initialTree: tree });
+          const prefixSteps = replaySteps(false);
+          const retried = await locate(client, alias, action, {
+            ...opts,
+            apkRetry: true,
+            scrolls: priorScrolls + localScrolls,
+            initialTree: tree,
+          });
           retried.warnings.unshift(...warnings);
           retried.warnings.unshift(`apk alias ${JSON.stringify(query)} -> ${JSON.stringify(alias)}`);
+          const steps = [...prefixSteps, ...(retried.flowSteps ?? [])];
+          if (steps.length > 0) retried.flowSteps = steps;
           return retried;
         } catch (err) {
           await rollback();
@@ -1283,8 +1404,16 @@ async function locate(
       const landed = await opts.graphNavigate(tree, query);
       if (landed !== null) {
         try {
-          const retried = await locate(client, query, action, { ...opts, graphRetry: true, scrolls, initialTree: landed });
+          const prefixSteps = replaySteps(false);
+          const retried = await locate(client, query, action, {
+            ...opts,
+            graphRetry: true,
+            scrolls: priorScrolls + localScrolls,
+            initialTree: landed.tree,
+          });
           retried.warnings.unshift(...warnings);
+          const steps = [...prefixSteps, ...landed.flowSteps, ...(retried.flowSteps ?? [])];
+          if (steps.length > 0) retried.flowSteps = steps;
           return retried;
         } catch (err) {
           await rollback();
@@ -1319,12 +1448,14 @@ async function locate(
         warnings,
       );
       if (found !== null) {
+        const prefixSteps = replaySteps(false);
+        const steps = [...prefixSteps, ...found.flowSteps];
         return {
           tree: found.tree,
           attempts: found.attempts,
-          scrolls,
+          scrolls: priorScrolls + localScrolls,
           warnings,
-          ...(found.flowSteps.length === 0 ? {} : { flowSteps: found.flowSteps }),
+          ...(steps.length === 0 ? {} : { flowSteps: steps }),
         };
       }
     }
@@ -1394,7 +1525,14 @@ async function locate(
         if (list.length > 1) {
           warnings.push(`alternatives: ${list.slice(1).map((attempt) => JSON.stringify(attempt.selector)).join(", ")}`);
         }
-        return { tree, attempts: list, scrolls, warnings };
+        const steps = replaySteps(true, primary);
+        return {
+          tree,
+          attempts: list,
+          scrolls: priorScrolls + localScrolls,
+          warnings,
+          ...(steps.length === 0 ? {} : { flowSteps: steps }),
+        };
       };
       if (attempts.length > 0) {
         // Viewport first: an offscreen match still exists, so scroll it into view
@@ -1404,10 +1542,10 @@ async function locate(
           // Never keep blind offscreen fallbacks: scrolling or failing is safer.
           return record(visible.length === 0 ? attempts : visible);
         }
-        if (scrolls >= opts.maxScroll) {
+        if (priorScrolls + localScrolls >= opts.maxScroll) {
           return await fail(
             1,
-            `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s); match is offscreen`,
+            `not found: ${JSON.stringify(query)} after ${priorScrolls + localScrolls} scroll(s); match is offscreen`,
           );
         }
       }
@@ -1418,17 +1556,19 @@ async function locate(
         });
         if (opened !== null) {
           tree = opened.tree;
+          scrollBaseTree = opened.tree;
+          openedSelector = opened.selector;
           warnings.push(`opened hidden container ${JSON.stringify(opened.label)} to find ${JSON.stringify(query)}`);
           continue;
         }
         openedLabel = null;
       }
-      if (scrolls >= opts.maxScroll) {
+      if (priorScrolls + localScrolls >= opts.maxScroll) {
         return await fail(
           action === "wait" ? 4 : 1,
           action === "wait"
             ? `timeout: waiting for ${JSON.stringify(query)}`
-            : `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s)`,
+            : `not found: ${JSON.stringify(query)} after ${priorScrolls + localScrolls} scroll(s)`,
         );
       }
       const containers = preferredScrollables(tree, opts.within);
@@ -1447,34 +1587,49 @@ async function locate(
       }
       const before = snapshot(tree);
       opts.scrollAction();
-      let nodeScrolled = false;
+      let scrolledNow = false;
       try {
         await scroll(client, scrollable, direction);
-        nodeScrolled = true;
+        scrolledNow = true;
       } catch (err) {
         if (!(err instanceof OpError)) throw err;
       }
-      if (nodeScrolled) {
-        scrolls++;
+      if (scrolledNow) {
+        localScrolls++;
         const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
         tree = outcome.tree;
         if (outcome.changed) {
-          warnings.push(`node-scrolled ${scrolls} time(s) to find ${JSON.stringify(query)}`);
+          const swipeDirection =
+            direction === "forward"
+              ? "up"
+              : direction === "backward"
+                ? "down"
+                : direction === "left"
+                  ? "right"
+                  : "left";
+          scrollActions.push({
+            kind: "node",
+            direction,
+            scrollable,
+            swipeFallback: swipePoints(scrollable.bounds, swipeDirection, 4, 1),
+          });
+          warnings.push(`node-scrolled ${priorScrolls + localScrolls} time(s) to find ${JSON.stringify(query)}`);
           continue;
         }
       }
       // A gesture is a second action and must also fit the scroll budget.
-      if (!opts.locked && scrolls < opts.maxScroll) {
+      if (!opts.locked && priorScrolls + localScrolls < opts.maxScroll) {
         // The gesture is its own action even when the node scroll already ran.
         opts.scrollAction();
         const points = swipePoints(scrollable.bounds, direction === "forward" ? "up" : "down", 4, 1);
         await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
-        scrolls++;
+        localScrolls++;
         const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
         tree = outcome.tree;
         if (outcome.changed) {
+          scrollActions.push({ kind: "swipe", step: { swipe: { ...points, ms: 300 } } });
           warnings.push(
-            `scrolled ${direction === "forward" ? "up" : "down"} ${scrolls} time(s) to find ${JSON.stringify(query)}`,
+            `scrolled ${direction === "forward" ? "up" : "down"} ${priorScrolls + localScrolls} time(s) to find ${JSON.stringify(query)}`,
           );
           continue;
         }
@@ -1511,7 +1666,7 @@ async function locate(
           action === "wait" ? 4 : 1,
           action === "wait"
             ? `timeout: waiting for ${JSON.stringify(query)}`
-            : `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s)`,
+            : `not found: ${JSON.stringify(query)} after ${priorScrolls + localScrolls} scroll(s)`,
         );
       }
     }
@@ -1946,7 +2101,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     if (hud !== null) {
       await hud.start(appPkg === "" ? "auto" : `app: ${appPkg}`);
     }
-    const graphNavigate = async (currentTree: TreeInfo, query: string): Promise<TreeInfo | null> => {
+    const graphNavigate = async (
+      currentTree: TreeInfo,
+      query: string,
+    ): Promise<{ tree: TreeInfo; flowSteps: FlowStep[] } | null> => {
       if (recorder === null || currentTree.pkg === "") return null;
       const graph = await recorder.peekGraph(currentTree.pkg);
       if (graph === undefined || graph.screens.length === 0) return null;
@@ -1967,6 +2125,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       }
       if (path === null) return null;
       let cursor = currentTree;
+      const steps: FlowStep[] = [];
       for (const step of path) {
         if (step.action.kind !== "click" || Date.now() >= deadline) return null;
         const matches = findByGid(cursor, step.action.gid);
@@ -1990,7 +2149,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         await clickNode(client, node, false, deadline);
         const outcome = await pollForChange(client, beforeSnap, selector, true, deadline, checkAborted);
         if (!outcome.changed) return null;
-        flowSteps.push({ click: { sel: selector } });
+        steps.push({ click: { sel: selector } });
         recordTransition(cursor, outcome.tree, {
           action: "click",
           selector,
@@ -2000,7 +2159,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         warnings.push(`graph detour: clicked ${JSON.stringify(label || node.gid)}`);
         cursor = outcome.tree;
       }
-      return cursor;
+      return { tree: cursor, flowSteps: steps };
     };
 
     const executeSegment = async (segment: DoSegment, index: number): Promise<void> => {
