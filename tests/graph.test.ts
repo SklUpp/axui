@@ -13,6 +13,7 @@ import {
   graphFilePath,
   listGraphs,
   listScreens,
+  loadGraph,
   loadGraphByKeys,
   pruneGraphs,
   recordScreen,
@@ -726,6 +727,16 @@ describe("storage hardening", () => {
     expect(basename(a)).toMatch(/^[A-Za-z0-9._-]+\.json$/);
     expect(basename(a).length).toBeLessThan(255);
     expect(basename(a)).toContain("__");
+  });
+
+  test("loadGraph rejects .. after a symlinked segment", () => {
+    const base = tempDir();
+    const outside = join(base, "outside");
+    mkdirSync(outside, { mode: 0o700 });
+    writeFileSync(join(outside, "graph.json"), JSON.stringify(emptyGraph()), { mode: 0o600 });
+    symlinkSync(outside, join(base, "link"));
+    const escaped = `${join(base, "link")}/../outside/graph.json`;
+    expect(loadGraph(escaped).screens).toHaveLength(0);
   });
 
   test("rejects symlinked graph roots and files", () => {

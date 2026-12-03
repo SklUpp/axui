@@ -145,13 +145,21 @@ function assertSafeDirChain(dir: string): void {
   assertSafeAncestors(dirname(cleanDir));
 }
 
+function assertSafeExistingDir(dir: string): void {
+  assertSafeDirChain(dir);
+}
+
 function dirIsSafe(dir: string): boolean {
   try {
-    assertSafeDirChain(dir);
+    assertSafeExistingDir(dir);
     return true;
   } catch {
     return false;
   }
+}
+
+function hasParentTraversal(path: string): boolean {
+  return path.split(/[\\/]/).includes("..");
 }
 
 function assertNoParentTraversal(dir: string): void {
@@ -335,11 +343,19 @@ export interface GraphFileLoadOptions {
  */
 /** Single hardened descriptor read used by load, list, and prune. */
 function readSafeGraphFile(filePath: string, dir: string): string | undefined {
-  if (!dirIsSafe(dir)) return undefined;
+  if (hasParentTraversal(filePath) || hasParentTraversal(dir)) return undefined;
+  const cleanPath = resolvePath(filePath);
+  const cleanDir = resolvePath(dir);
+  if (dirname(cleanPath) !== cleanDir) return undefined;
+  try {
+    assertSafeExistingDir(cleanDir);
+  } catch {
+    return undefined;
+  }
   let fd: number | undefined;
   try {
     fd = openSync(
-      filePath,
+      cleanPath,
       constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
     );
     const stat = fstatSync(fd);
@@ -370,25 +386,28 @@ function readSafeGraphFile(filePath: string, dir: string): string | undefined {
 
 function readGraphFile(path: string, opts: GraphFileLoadOptions, dir = dirname(path)): GraphFile {
   const fallback = (): GraphFile => emptyGraph(opts.deviceKey ?? "", opts.pkg ?? "", opts.appVersion);
-  const text = readSafeGraphFile(path, dir);
+  if (hasParentTraversal(path) || hasParentTraversal(dir)) return fallback();
+  const cleanPath = resolvePath(path);
+  const cleanDir = resolvePath(dir);
+  const text = readSafeGraphFile(cleanPath, cleanDir);
   if (text === undefined) return fallback();
   let parsed: unknown;
   try {
     parsed = JSON.parse(text);
   } catch (err) {
-    opts.onWarn?.(`ignoring malformed graph ${path}: ${err instanceof Error ? err.message : String(err)}`);
+    opts.onWarn?.(`ignoring malformed graph ${cleanPath}: ${err instanceof Error ? err.message : String(err)}`);
     return fallback();
   }
   const graph = normalizeGraph(parsed);
   if (graph === undefined) {
-    opts.onWarn?.(`ignoring malformed graph ${path}`);
+    opts.onWarn?.(`ignoring malformed graph ${cleanPath}`);
     return fallback();
   }
   if (
     (opts.deviceKey !== undefined && graph.device !== opts.deviceKey) ||
     (opts.pkg !== undefined && graph.pkg !== opts.pkg)
   ) {
-    opts.onWarn?.(`ignoring graph with mismatched identity ${path}`);
+    opts.onWarn?.(`ignoring graph with mismatched identity ${cleanPath}`);
     return fallback();
   }
   if (opts.appVersion !== undefined && opts.appVersion !== "" && graph.appVersion !== opts.appVersion) {
@@ -550,19 +569,21 @@ export interface GraphListEntry {
 
 /** Lists readable graph files in `dir`. */
 export function listGraphs(dir = graphDir()): GraphListEntry[] {
-  if (!dirIsSafe(dir)) return [];
+  if (hasParentTraversal(dir)) return [];
+  const cleanDir = resolvePath(dir);
+  if (!dirIsSafe(cleanDir)) return [];
   let names: string[];
   try {
-    names = readdirSync(dir);
+    names = readdirSync(cleanDir);
   } catch {
     return [];
   }
   const entries: GraphListEntry[] = [];
   for (const name of names.sort()) {
     if (!name.endsWith(".json")) continue;
-    const path = join(dir, name);
+    const path = join(cleanDir, name);
     try {
-      const text = readSafeGraphFile(path, dir);
+      const text = readSafeGraphFile(path, cleanDir);
       if (text === undefined) continue;
       const graph = normalizeGraph(JSON.parse(text));
       if (graph === undefined) continue;
@@ -1196,15 +1217,14 @@ export interface GraphPruneResult {
   removedFiles: number;
 }
 
-function pruneCandidates(dir: string, opts: GraphPruneOptions): string[] {
-  if (!dirIsSafe(dir)) return [];
+function pruneCandidates(cleanDir: string, opts: GraphPruneOptions): string[] {
   if (opts.deviceKey !== undefined && opts.pkg !== undefined) {
-    return [graphFilePath(opts.deviceKey, opts.pkg, dir)];
+    return [graphFilePath(opts.deviceKey, opts.pkg, cleanDir)];
   }
   try {
-    return readdirSync(dir)
+    return readdirSync(cleanDir)
       .filter((name: string) => name.endsWith(".json"))
-      .map((name: string) => join(dir, name));
+      .map((name: string) => join(cleanDir, name));
   } catch {
     return [];
   }
@@ -1212,9 +1232,12 @@ function pruneCandidates(dir: string, opts: GraphPruneOptions): string[] {
 
 /** Drops stale edges/screens; `olderThanMs` also bounds screen recency. */
 export function pruneGraphs(opts: GraphPruneOptions = {}): GraphPruneResult {
-  const dir = opts.dir ?? graphDir();
-  const cutoff = opts.olderThanMs === undefined ? undefined : Date.now() - Math.max(0, opts.olderThanMs);
   const result: GraphPruneResult = { files: 0, removedScreens: 0, removedEdges: 0, removedFiles: 0 };
+  const rawDir = opts.dir ?? graphDir();
+  if (hasParentTraversal(rawDir)) return result;
+  const dir = resolvePath(rawDir);
+  if (!dirIsSafe(dir)) return result;
+  const cutoff = opts.olderThanMs === undefined ? undefined : Date.now() - Math.max(0, opts.olderThanMs);
   for (const path of pruneCandidates(dir, opts)) {
     const text = readSafeGraphFile(path, dir);
     if (text === undefined) continue;
