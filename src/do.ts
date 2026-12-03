@@ -23,6 +23,7 @@ import {
   waitForSelector,
 } from "./ops.ts";
 import { readApkIndex, translatePhrase } from "./apk.ts";
+import { createGraphRecorder, type GraphRecorder } from "./graph.ts";
 import { GuardRunner, isRecoverableAttemptError, validateGuards } from "./guards.ts";
 import { expectOf } from "./api.ts";
 import { AxSelect } from "./select.ts";
@@ -127,6 +128,12 @@ export interface DoOptions {
   guards?: FlowGuard[];
   /** Observes each act just before it executes; may throw to veto the action. */
   beforeAct?: (info: { action: DoAction | "guard"; target?: string; node?: UiNode; selector?: Selector }) => void;
+  /** Record observed screens and verified transitions into the structural graph (default on). */
+  graph?: boolean;
+  /** Graph storage directory; defaults to the shared graph directory. */
+  graphDir?: string;
+  /** Persist vetted static UI labels in the graph; structure only by default. */
+  persistLabels?: boolean;
 }
 
 export interface DoStepResult {
@@ -1228,6 +1235,31 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
 
   const steps: DoStepResult[] = [];
   const warnings: string[] = [];
+  const graphEnabled = !dryRun && options.graph !== false && process.env.AX_GRAPH !== "0";
+  const recorder: GraphRecorder | null = graphEnabled
+    ? createGraphRecorder(client, {
+        enabled: true,
+        dir: options.graphDir,
+        persistLabels: options.persistLabels,
+        onWarn: (message) => warnings.push(message),
+      })
+    : null;
+  const recordScreen = async (tree: TreeInfo): Promise<void> => {
+    if (recorder === null) return;
+    try {
+      await recorder.recordScreen(tree);
+    } catch (err) {
+      warnings.push(err instanceof Error ? err.message : String(err));
+    }
+  };
+  const recordTransition = async (beforeTree: TreeInfo, afterTree: TreeInfo, step: Parameters<GraphRecorder["recordTransition"]>[2]): Promise<void> => {
+    if (recorder === null) return;
+    try {
+      await recorder.recordTransition(beforeTree, afterTree, step);
+    } catch (err) {
+      warnings.push(err instanceof Error ? err.message : String(err));
+    }
+  };
   const failureWarnings: string[] = [];
   /** A throwing beforeAct hook must reach the caller, not the retry ladder. */
   let hookFailure: unknown = null;
@@ -1500,6 +1532,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       if (!verified) {
         throw new DoAbort(1, `open ${JSON.stringify(options.app)} landed on ${tree.pkg}`, "landed_other_pkg");
       }
+      await recordScreen(tree);
     }
 
     if (hud !== null) {
@@ -1541,6 +1574,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (!verified) {
             throw new DoAbort(1, `open ${JSON.stringify(segment.app)} landed on ${tree.pkg}`, "landed_other_pkg");
           }
+          await recordScreen(tree);
           break;
         }
         case "sleep": {
@@ -1659,7 +1693,15 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             const outcome = await pollForChange(client, before, choice.selector, beforePresent, deadline, checkAborted);
             verified = outcome.changed;
             flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
-            if (verified) break;
+            if (verified) {
+              await recordTransition(currentTree, outcome.tree, {
+                action: segment.action,
+                selector: choice.selector,
+                target: query,
+                gid: liveTarget.gid,
+              });
+              break;
+            }
             stepWarnings.push(`attempt ${attemptIndex + 1} did not change the screen`);
             carriedTree = outcome.tree;
           }
@@ -1748,7 +1790,15 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             verified = check.verified;
             if (check.warning) stepWarnings.push(check.warning);
             flowSteps.push({ type: { sel: choice.selector, text, clear: true } });
-            if (verified) break;
+            if (verified) {
+              await recordTransition(beforeTree, tree, {
+                action: "type",
+                selector: choice.selector,
+                target: text,
+                ...(choice.target?.gid === undefined ? {} : { gid: choice.target.gid }),
+              });
+              break;
+            }
             stepWarnings.push(`attempt ${attemptIndex + 1} did not set the expected text`);
             carriedTree = tree;
           }
@@ -1835,7 +1885,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               }
               throw err;
             }
-            const verified = (await pollForChange(client, before, null, false, deadline, checkAborted)).changed;
+            const outcome = await pollForChange(client, before, null, false, deadline, checkAborted);
+            const verified = outcome.changed;
             flowSteps.push({ log: `node scroll ${forward ? "forward" : "backward"}` });
             steps.push({
               action: "swipe",
@@ -1846,12 +1897,18 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               warnings: stepWarnings,
             });
             if (!verified) throw new DoAbort(1, `unverified: node scroll ${segment.target ?? ""} did not change the screen`);
+            await recordTransition(tree, outcome.tree, {
+              action: "scroll",
+              target: forward ? "forward" : "backward",
+              gid: scrollable.gid,
+            });
             break;
           }
           const points = swipePoints(scrollBounds(tree, within), segment.direction, 4, 1);
           const before = snapshot(tree);
           await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
-          const verified = (await pollForChange(client, before, null, false, deadline, checkAborted)).changed;
+          const outcome = await pollForChange(client, before, null, false, deadline, checkAborted);
+          const verified = outcome.changed;
           flowSteps.push({ swipe: { ...points, ms: 300 } });
           steps.push({
             action: "swipe",
@@ -1862,6 +1919,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             warnings: stepWarnings,
           });
           if (!verified) throw new DoAbort(1, `unverified: swipe ${segment.direction} did not change the screen`);
+          await recordTransition(tree, outcome.tree, { action: "swipe", target: segment.direction });
           break;
         }
       }
@@ -1932,6 +1990,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       // without `until` needs no tree at all.
       const stateTree =
         maxAttempts > 1 || until !== undefined ? await dumpTree(client) : null;
+      if (stateTree !== null) await recordScreen(stateTree);
       // A satisfied goal ends the run before any action or retry.
       if (stateTree !== null && until !== undefined && untilMatches(stateTree, until)) return doneResult();
       if (attemptNo > 1) {
@@ -2068,6 +2127,11 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     }
     throw err;
   } finally {
+    try {
+      await recorder?.flush();
+    } catch (err) {
+      warnings.push(err instanceof Error ? err.message : String(err));
+    }
     await hud?.end();
   }
 }
