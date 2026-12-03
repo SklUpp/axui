@@ -257,6 +257,12 @@ async function cmdInit(rest: string[]): Promise<number> {
 
 const MAX_GRAPH_AGE_MS = 3650 * 86_400_000;
 
+const GRAPH_FLAG_TOKENS = new Set(
+  (SCHEMA.commands.find((command) => command.name === "graph")?.flags ?? []).map((flag) => `--${flag.name}`),
+);
+GRAPH_FLAG_TOKENS.add("--help");
+GRAPH_FLAG_TOKENS.add("-h");
+
 /** `--older-than` is milliseconds bare, or suffixed Nd/Nh/Nm/Nms. */
 function graphAgeMs(raw: string): number {
   const match = /^(\d+(?:\.\d+)?)(ms|d|h|m)?$/i.exec(raw.trim());
@@ -271,31 +277,56 @@ function graphAgeMs(raw: string): number {
   return Math.round(ms);
 }
 
-/** Non-empty flag value; blank values are usage errors. */
+/** Non-empty flag value; blank values and swallowed flags are usage errors. */
 function graphFlag(parsed: ParsedArgv, name: string): string | undefined {
   const value = flagValue(parsed.flags, name);
-  if (value !== undefined && value.trim() === "") throw new UsageError(`--${name} needs a value`);
+  if (value === undefined) return undefined;
+  if (value.trim() === "" || GRAPH_FLAG_TOKENS.has(value.split("=")[0] ?? value)) {
+    throw new UsageError(`--${name} needs a value`);
+  }
   return value;
 }
 
-/** Reads a graph with a best-effort app version so upgrades invalidate the cache. */
-async function loadGraphForRead(device: string, pkg: string): Promise<GraphFile> {
+interface GraphKeys {
+  device: string;
+  pkg: string;
+  /** Device key resolved from the live bridge; only then is a version trusted. */
+  liveDevice?: string;
+}
+
+/** Reads a graph, resolving appVersion only for a device discovered live. */
+async function loadGraphForRead(keys: GraphKeys): Promise<GraphFile> {
   let appVersion: string | undefined;
-  try {
-    appVersion = await resolveAppVersion(clientFromEnv(), pkg, { timeoutMs: 600 });
-  } catch {
-    appVersion = undefined;
+  if (keys.liveDevice !== undefined && keys.liveDevice === keys.device) {
+    try {
+      appVersion = await resolveAppVersion(clientFromEnv(), keys.pkg, { timeoutMs: 600 });
+    } catch {
+      appVersion = undefined;
+    }
   }
-  return loadGraphByKeys(device, pkg, appVersion === undefined ? {} : { appVersion });
+  return loadGraphByKeys(keys.device, keys.pkg, appVersion === undefined ? {} : { appVersion });
+}
+
+/** Device key from a live bridge; auth and timeouts propagate, offline defaults. */
+async function resolveLiveGraphDevice(client: BridgeClient): Promise<string> {
+  try {
+    await client.health(1500);
+  } catch (err) {
+    const code = err instanceof BridgeError ? canonicalCode(err.code) : "";
+    if (code === "unreachable" || code === "no_bridge" || code === "unsupported") return "default";
+    throw err;
+  }
+  return resolveDeviceKey(client);
 }
 
 /**
  * Resolves `(device, pkg)` offline from flags and recorded graphs, contacting
  * the bridge only when the device or foreground app is not derivable locally.
  */
-async function resolveGraphKeys(parsed: ParsedArgv): Promise<{ device: string; pkg: string }> {
+async function resolveGraphKeys(parsed: ParsedArgv): Promise<GraphKeys> {
   const app = graphFlag(parsed, "app");
   const deviceFlag = graphFlag(parsed, "device");
+  // Both supplied: never touch the bridge, so explicit offline reads stay offline.
   if (app !== undefined && deviceFlag !== undefined) return { device: deviceFlag, pkg: app };
   const entries = listGraphs();
   if (app !== undefined) {
@@ -304,7 +335,8 @@ async function resolveGraphKeys(parsed: ParsedArgv): Promise<{ device: string; p
       .sort((a, b) => b.updatedAt - a.updatedAt)[0];
     if (latest !== undefined) return { device: latest.device, pkg: app };
     const client = clientFromEnv();
-    return { device: await resolveDeviceKey(client), pkg: app };
+    const device = await resolveLiveGraphDevice(client);
+    return { device, pkg: app, liveDevice: device };
   }
   if (deviceFlag !== undefined) {
     const forDevice = entries.filter((entry) => entry.device === deviceFlag);
@@ -313,8 +345,9 @@ async function resolveGraphKeys(parsed: ParsedArgv): Promise<{ device: string; p
   }
   const client = clientFromEnv();
   const pkg = (await currentApp(client)).pkg;
-  const device = deviceFlag ?? (await resolveDeviceKey(client));
-  return { device, pkg };
+  if (deviceFlag !== undefined) return { device: deviceFlag, pkg };
+  const device = await resolveLiveGraphDevice(client);
+  return { device, pkg, liveDevice: device };
 }
 
 async function cmdGraph(rest: string[]): Promise<number> {
@@ -338,8 +371,9 @@ async function cmdGraph(rest: string[]): Promise<number> {
   if (sub === "screens") {
     accept(READ_FLAGS);
     noExtra(0);
-    const { device, pkg } = await resolveGraphKeys(parsed);
-    const graph = await loadGraphForRead(device, pkg);
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const graph = await loadGraphForRead(keys);
     const screens = listScreens(graph);
     if (json) out(JSON.stringify({ ok: true, device, pkg, screens }) + "\n");
     else if (screens.length === 0) {
@@ -358,18 +392,20 @@ async function cmdGraph(rest: string[]): Promise<number> {
     noExtra(1);
     const screenId = parsed.positionals[1];
     if (screenId === undefined) throw new UsageError("graph show needs a screen id");
-    const { device, pkg } = await resolveGraphKeys(parsed);
-    const screen = showScreen(await loadGraphForRead(device, pkg), screenId);
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const screen = showScreen(await loadGraphForRead(keys), screenId);
     if (screen === undefined) {
       throw new OpError("not_found", `no screen ${sanitizeDeviceText(screenId)} for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
     }
     if (json) out(JSON.stringify({ ok: true, device, pkg, screen }) + "\n");
     else {
       const activity = screen.activity === "" ? "-" : sanitizeDeviceText(screen.activity);
-      log(`${sanitizeDeviceText(screen.id)}  ${activity}  fingerprint=${screen.fingerprint}`);
+      log(`${sanitizeDeviceText(screen.id)}  ${activity}  fingerprint=${sanitizeDeviceText(screen.fingerprint)}`);
       for (const node of screen.nodes) {
+        const id = node.id === "" ? "" : ` id=${sanitizeDeviceText(node.id)}`;
         const label = node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`;
-        log(`${"  ".repeat(node.depth)}${node.role} ${sanitizeDeviceText(node.gid)}${label}`);
+        log(`${"  ".repeat(node.depth)}${sanitizeDeviceText(node.role)} ${sanitizeDeviceText(node.gid)}${id}${label}`);
       }
     }
     return 0;
@@ -380,8 +416,9 @@ async function cmdGraph(rest: string[]): Promise<number> {
     noExtra(1);
     const query = parsed.positionals[1];
     if (query === undefined || query.trim() === "") throw new UsageError("graph find needs a query");
-    const { device, pkg } = await resolveGraphKeys(parsed);
-    const hits = findInGraph(await loadGraphForRead(device, pkg), query);
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const hits = findInGraph(await loadGraphForRead(keys), query);
     if (json) out(JSON.stringify({ ok: true, device, pkg, hits }) + "\n");
     else if (hits.length === 0) log(`no matches for ${JSON.stringify(query)} in ${sanitizeDeviceText(pkg)}`);
     else {
@@ -389,8 +426,8 @@ async function cmdGraph(rest: string[]): Promise<number> {
         const node = hit.node;
         const match = node === undefined
           ? "(screen)"
-          : `${node.role} ${sanitizeDeviceText(node.gid)}${node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`}`;
-        log(`${sanitizeDeviceText(hit.screenId)}  ${hit.matched}  ${match}`);
+          : `${sanitizeDeviceText(node.role)} ${sanitizeDeviceText(node.gid)}${node.id === "" ? "" : ` id=${sanitizeDeviceText(node.id)}`}${node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`}`;
+        log(`${sanitizeDeviceText(hit.screenId)}  ${sanitizeDeviceText(hit.matched)}  ${match}`);
       }
     }
     return 0;
@@ -403,8 +440,9 @@ async function cmdGraph(rest: string[]): Promise<number> {
     if (target === undefined || target.trim() === "") throw new UsageError("graph path needs a target screen id or query");
     const from = graphFlag(parsed, "from");
     if (from === undefined) throw new UsageError("graph path needs --from <screen-id>");
-    const { device, pkg } = await resolveGraphKeys(parsed);
-    const graph = await loadGraphForRead(device, pkg);
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const graph = await loadGraphForRead(keys);
     if (showScreen(graph, from) === undefined) {
       throw new OpError("not_found", `no screen ${sanitizeDeviceText(from)} for ${sanitizeDeviceText(pkg)} on ${sanitizeDeviceText(device)}`);
     }
@@ -472,6 +510,7 @@ async function cmdGraph(rest: string[]): Promise<number> {
     if (maxActions < 1) throw new UsageError("--max-actions must be >= 1");
     const timeoutMs = intFlag(parsed.flags, "timeout", 60000) ?? 60000;
     if (timeoutMs < 1) throw new UsageError("--timeout must be >= 1");
+    const warnings: string[] = [];
     const result = await buildGraph(clientFromEnv(), {
       ...(app === undefined ? {} : { app }),
       ...(deviceKey === undefined ? {} : { deviceKey }),
@@ -480,8 +519,12 @@ async function cmdGraph(rest: string[]): Promise<number> {
       timeoutMs,
       allowToggles: hasFlag(parsed.flags, "allow-toggles"),
       persistLabels: hasFlag(parsed.flags, "persist-labels"),
+      onWarn: (message) => warnings.push(message),
     });
-    if (!result.saved) result.failures.push({ reason: "graph file was not written" });
+    if (!result.saved) {
+      result.failures.push({ reason: "graph file was not written" });
+      for (const warning of warnings) result.failures.push({ reason: warning });
+    }
     if (json) out(JSON.stringify({ ok: result.saved, ...result }) + "\n");
     else {
       log(`built ${sanitizeDeviceText(result.pkg) || "(unknown)"}: ${result.screens} screens, ${result.edges} edges, ${result.skipped} skipped`);
@@ -1084,6 +1127,11 @@ function eventSignature(data: Record<string, unknown>): string {
 
 /** Flow subcommands narrow the catalog's union; each set stays a subset of it. */
 const FLOW_FLAGS = schemaFlagNames("flow");
+const FLOW_BOOLEAN_FLAGS = new Set(
+  (SCHEMA.commands.find((command) => command.name === "flow")?.flags ?? [])
+    .filter((flag) => flag.type === "boolean")
+    .map((flag) => flag.name),
+);
 const FLOW_RUN_FLAGS = FLOW_FLAGS.filter((name) => !["o", "output", "duration", "force"].includes(name));
 const FLOW_RECORD_FLAGS = FLOW_FLAGS.filter((name) => ["o", "output", "duration", "json"].includes(name));
 const FLOW_SCAFFOLD_FLAGS = FLOW_FLAGS.filter((name) => ["o", "output", "force", "json"].includes(name));
@@ -2101,6 +2149,7 @@ async function cmdFlow(rest: string[]): Promise<number> {
     for (const flag of parsed.flags) {
       if (!allowed.includes(flag.name)) continue;
       if (flag.value === true) tokens.push(`--${flag.name}`);
+      else if (FLOW_BOOLEAN_FLAGS.has(flag.name)) tokens.push(`--${flag.name}=${flag.value}`);
       else tokens.push(`--${flag.name}`, flag.value);
     }
     return tokens;

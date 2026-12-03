@@ -1903,15 +1903,29 @@ describe("ax graph", () => {
     expect(obj(JSON.parse(result.stdout)).code).toBe("unreachable");
   });
 
-  test("reads invalidate a stale app version from the bridge", async () => {
+  test("offline device keys never borrow a connected bridge version", async () => {
     const fake = await bridge();
     const { env } = graphEnv({ ...fixture(), appVersion: "stale" });
-    const result = await runCli(
-      ["graph", "screens", "--app", PKG, "--json"],
-      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    const liveEnv = { ...env, AX_URL: fake.url, AX_TOKEN: fake.token };
+
+    const explicit = await runCli(
+      ["graph", "screens", "--app", PKG, "--device", "dev-a", "--json"],
+      liveEnv,
     );
-    expect(result.code).toBe(0);
-    expect(list(obj(JSON.parse(result.stdout)).screens)).toHaveLength(0);
+    expect(explicit.code).toBe(0);
+    expect(list(obj(JSON.parse(explicit.stdout)).screens)).toHaveLength(2);
+
+    const deviceOnly = await runCli(["graph", "screens", "--device", "dev-a", "--json"], liveEnv);
+    expect(deviceOnly.code).toBe(0);
+    expect(list(obj(JSON.parse(deviceOnly.stdout)).screens)).toHaveLength(2);
+    expect(fake.state.opLog).not.toContain("apps");
+  });
+
+  test("a flag swallowed as a value is a usage error", async () => {
+    const { env } = graphEnv(fixture());
+    const result = await runCli(["graph", "screens", "--app", "--json"], env);
+    expect(result.code).toBe(2);
+    expect(result.stderr).toContain("--app needs a value");
   });
 
   test("human output strips device control characters", async () => {
@@ -1949,6 +1963,18 @@ describe("ax graph", () => {
     );
     expect(result.code).toBe(0);
     expect(readdirSync(dir)).toHaveLength(0);
+  }, 20000);
+});
+
+describe("ax flow boolean forwarding", () => {
+  test("--persist-labels=false is not forwarded as a positional", async () => {
+    const fake = await bridge();
+    const env = { ...envFor(fake), AX_GRAPH_DIR: mkdtempSync(join(tmpdir(), "axui-graph-cli-")) };
+    const file = join(mkdtempSync(join(tmpdir(), "axui-flow-")), "flow.json");
+    writeFileSync(file, JSON.stringify({ steps: [{ log: "ok" }] }));
+    const result = await runCli(["flow", "run", file, "--persist-labels=false"], env);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("unexpected argument");
   }, 20000);
 });
 
