@@ -239,7 +239,7 @@ export const SCHEMA: SchemaDoc = {
         'ax auto "<goal>" [--dry-run] [--keep] [--lock|--no-lock] [--hud|--no-hud] [--timeout 30000] [--max-scroll 5] [--max-actions 25]\n' +
         '          [--app <pkg|label>] [--within <selector>] [--strict|--first] [--max-recover 2] [--max-back 2]\n' +
         '          [--no-back] [--no-dismiss] [--allow-permissions] [--no-explore] [--until <selector|json>] [--max-attempts N]\n' +
-        '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--graph|--no-graph]\n' +
+        '          [--journal PATH] [--sid <sid>|--node <key>] [--shot-on-fail] [--visual] [--graph|--no-graph]\n' +
         '          [--persist-labels] [--json]',
       mutates: true,
       flags: [
@@ -302,6 +302,7 @@ export const SCHEMA: SchemaDoc = {
         { name: "node", type: "string", note: "explicit tree key" },
         { name: "keep", type: "boolean", note: "keep the temp audit flow" },
         { name: "shot-on-fail", type: "boolean", note: "write a temp PNG when the run fails" },
+        { name: "visual", type: "boolean", note: "compare target bounds PNG crop before/after click when tree does not change" },
         JSON_FLAG,
       ],
       output: "both",
@@ -358,7 +359,8 @@ export const SCHEMA: SchemaDoc = {
         "ax graph screens [--device KEY] [--app PKG] [--json]\n" +
         "ax graph show <screen-id> [--device KEY] [--app PKG] [--json]\n" +
         "ax graph find <query> [--device KEY] [--app PKG] [--json]\n" +
-        "ax graph path <target> [--from SCREEN] [--device KEY] [--app PKG] [--json]\n" +
+        "ax graph path <target> [--from SCREEN] [--device KEY] [--app PKG] [--emit-flow] [--json]\n" +
+        "ax graph export [--format mermaid|dot] [-o FILE] [--device KEY] [--app PKG] [--json]\n" +
         "ax graph prune [--device KEY] [--app PKG] [--older-than MS] [--json]\n" +
         "ax graph build [<pkg|label>] [--max-screens 20] [--max-actions 60] [--timeout 60000]\n" +
         "          [--allow-toggles] [--persist-labels] [--json]",
@@ -381,6 +383,10 @@ export const SCHEMA: SchemaDoc = {
           type: "boolean",
           note: "persist vetted static UI labels; default stores structure only",
         },
+        { name: "emit-flow", type: "boolean", note: "path: emit a runnable Flow JSON for the found route" },
+        { name: "format", type: "string", default: "mermaid", note: "export: mermaid or dot" },
+        { name: "o", type: "string" },
+        { name: "output", type: "string" },
         JSON_FLAG,
       ],
       output: "both",

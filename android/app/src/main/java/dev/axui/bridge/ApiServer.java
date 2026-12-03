@@ -350,9 +350,12 @@ final class ApiServer {
         JSONObject out = Json.obj();
         Json.put(out, "ok", true);
         Json.put(out, "version", AxService.VERSION);
+        if (connected && !current.appVersion().isEmpty()) {
+            Json.put(out, "appVersion", current.appVersion());
+            Json.put(out, "appVersionCode", current.appVersionCode());
+        }
         Json.put(out, "overlay", connected && current.overlayGranted());
         Json.put(out, "foreground", connected && current.inForeground());
-        Json.put(out, "notifications", service.notificationState());
         Json.put(out, "uptimeMs", connected ? Math.max(0L, now - current.startedAt()) : 0L);
         Json.put(out, "clients", clients.get());
         Json.put(out, "lastClientAt", lastClientAt);

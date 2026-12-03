@@ -10,8 +10,9 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
-import android.graphics.Rect;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Handler;
@@ -75,6 +76,8 @@ public final class AxService extends AccessibilityService {
     private volatile long lastSeen;
     private volatile long lastAccessibilityEventMs;
     private volatile boolean foreground;
+    private volatile String appVersion = "";
+    private volatile long appVersionCode;
     private long startedAt;
     /**
      * Window id -> AccessibilityWindowInfo type, so active-mask events do not
@@ -160,9 +163,9 @@ public final class AxService extends AccessibilityService {
         lastUiAt = 0L;
         lastUiSignature = "";
         lastConfigSignature = "";
+        readAppInfo();
 
         enterForeground();
-
         ApiServer previous = server;
         server = null;
         if (previous != null) {
@@ -298,7 +301,9 @@ public final class AxService extends AccessibilityService {
         if (!pkg.isEmpty()) {
             lastPkg = pkg;
         }
-        if (!cls.isEmpty()) {
+        // Only window-state transitions carry Activity/Dialog class names;
+        // scroll/click/content events carry widget classes like ListView or ViewPager.
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && !cls.isEmpty()) {
             lastClass = cls;
             lastClassPkg = pkg.isEmpty() ? lastPkg : pkg;
         }
@@ -313,10 +318,11 @@ public final class AxService extends AccessibilityService {
         if (ring == null) {
             return;
         }
+        String activeCls = activityHint(lastPkg);
         if (pkgChanged) {
             JSONObject app = Json.obj();
             Json.put(app, "pkg", lastPkg);
-            Json.put(app, "cls", lastClass);
+            Json.put(app, "cls", activeCls);
             ring.add("app", app);
         }
 
@@ -335,12 +341,12 @@ public final class AxService extends AccessibilityService {
             lastUiAt = now;
             AccessibilityNodeInfo root = UiTree.activeRoot(this);
             String hash = root == null ? "" : UiTree.visibleTextHash(root);
-            String signature = lastPkg + "|" + lastClass + "|" + hash;
+            String signature = lastPkg + "|" + activeCls + "|" + hash;
             if (!signature.equals(lastUiSignature)) {
                 lastUiSignature = signature;
                 JSONObject ui = Json.obj();
                 Json.put(ui, "pkg", lastPkg);
-                Json.put(ui, "cls", lastClass);
+                Json.put(ui, "cls", activeCls);
                 Json.put(ui, "hash", hash);
                 ring.add("ui", ui);
             }
@@ -718,6 +724,28 @@ public final class AxService extends AccessibilityService {
         return foreground;
     }
 
+    String appVersion() {
+        return appVersion;
+    }
+
+    long appVersionCode() {
+        return appVersionCode;
+    }
+
+    private void readAppInfo() {
+        try {
+            PackageInfo info = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (info != null) {
+                appVersion = info.versionName == null ? "" : info.versionName;
+                appVersionCode = Build.VERSION.SDK_INT >= 28
+                        ? info.getLongVersionCode()
+                        : info.versionCode;
+            }
+        } catch (PackageManager.NameNotFoundException | RuntimeException ignored) {
+            appVersion = "";
+            appVersionCode = 0L;
+        }
+    }
     /** One HTTP request entered a handler (streams stay counted until they close). */
     void clientRequestStarted() {
         clientRequests.incrementAndGet();

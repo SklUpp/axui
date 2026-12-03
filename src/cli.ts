@@ -58,10 +58,13 @@ import { AmbiguousError, candidateViews, failureShotFile, resolveCandidates } fr
 import { SCHEMA, canonicalCode, exitCodeFor } from "./schema.ts";
 import {
   buildGraph,
+  exportGraphDot,
+  exportGraphMermaid,
   findInGraph,
   listGraphs,
   listScreens,
   loadGraphByKeys,
+  pathToFlow,
   pruneGraphs,
   resolveAppVersion,
   shortestPath,
@@ -459,12 +462,13 @@ async function cmdGraph(rest: string[]): Promise<number> {
   }
 
   if (sub === "path") {
-    accept(["app", "device", "from", "json"]);
+    accept(["app", "device", "from", "emit-flow", "json"]);
     noExtra(1);
     const target = parsed.positionals[1];
     if (target === undefined || target.trim() === "") throw new UsageError("graph path needs a target screen id or query");
     const from = graphFlag(parsed, "from");
     if (from === undefined) throw new UsageError("graph path needs --from <screen-id>");
+    const emitFlow = hasFlag(parsed.flags, "emit-flow");
     const keys = await resolveGraphKeys(parsed);
     const { device, pkg } = keys;
     const graph = await loadGraphForRead(keys);
@@ -480,9 +484,14 @@ async function cmdGraph(rest: string[]): Promise<number> {
       }
       throw new OpError("not_found", message);
     }
-    if (json) out(JSON.stringify({ ok: true, found: true, device, pkg, from, target, steps }) + "\n");
-    else if (steps.length === 0) log(`already at ${sanitizeDeviceText(from)}`);
-    else {
+    const flow = emitFlow ? pathToFlow(graph, steps) : undefined;
+    if (json) {
+      out(JSON.stringify({ ok: true, found: true, device, pkg, from, target, steps, ...(flow ? { flow } : {}) }) + "\n");
+    } else if (emitFlow && flow) {
+      out(JSON.stringify(flow, null, 2) + "\n");
+    } else if (steps.length === 0) {
+      log(`already at ${sanitizeDeviceText(from)}`);
+    } else {
       steps.forEach((step, index) => {
         const guards = step.guards.length === 0
           ? ""
@@ -493,6 +502,25 @@ async function cmdGraph(rest: string[]): Promise<number> {
     return 0;
   }
 
+  if (sub === "export") {
+    accept(["app", "device", "format", "o", "output", "json"]);
+    noExtra(0);
+    const format = (flagValue(parsed.flags, "format") ?? "mermaid").toLowerCase();
+    if (format !== "mermaid" && format !== "dot") {
+      throw new UsageError(`--format expects mermaid or dot, got ${JSON.stringify(format)}`);
+    }
+    const outPath = flagValue(parsed.flags, "output") ?? flagValue(parsed.flags, "o");
+    if (outPath === "") throw new UsageError("--output needs a path");
+    const keys = await resolveGraphKeys(parsed);
+    const { device, pkg } = keys;
+    const graph = await loadGraphForRead(keys);
+    const content = format === "dot" ? exportGraphDot(graph) : exportGraphMermaid(graph);
+    if (outPath !== undefined) writeFileSync(outPath, content, "utf8");
+    if (json) out(JSON.stringify({ ok: true, device, pkg, format, ...(outPath ? { path: outPath } : {}), content }) + "\n");
+    else if (outPath !== undefined) log(`wrote ${outPath}`);
+    else out(content);
+    return 0;
+  }
   if (sub === "prune") {
     accept(["app", "device", "older-than", "json"]);
     noExtra(0);
@@ -562,8 +590,8 @@ async function cmdGraph(rest: string[]): Promise<number> {
     return result.saved ? 0 : 1;
   }
 
-  if (sub === undefined) throw new UsageError("graph needs screens, show, find, path, prune, or build");
-  throw new UsageError(`graph expects screens, show, find, path, prune, or build, got ${JSON.stringify(sub)}`);
+  if (sub === undefined) throw new UsageError("graph needs screens, show, find, path, export, prune, or build");
+  throw new UsageError(`graph expects screens, show, find, path, export, prune, or build, got ${JSON.stringify(sub)}`);
 }
 
 async function cmdConnect(rest: string[]): Promise<number> {
@@ -611,7 +639,8 @@ async function cmdStatus(rest: string[]): Promise<number> {
   if (parsed.positionals.length > 0) throw new UsageError("status takes no arguments");
   const health = await clientFromEnv().health();
   const agent = health.agent;
-  log(`server   ${health.version}  uptime ${Math.floor(health.uptimeMs / 1000)}s`);
+  const apkTag = typeof health.appVersion === "string" && health.appVersion !== "" ? `  apk ${health.appVersion}` : "";
+  log(`server   ${health.version}${apkTag}  uptime ${Math.floor(health.uptimeMs / 1000)}s`);
   log(`service  ${agent.connected && agent.ready ? "ready" : "not ready"}`);
   log(`package  ${agent.pkg || "(none)"}`);
   log(`device   sdk ${agent.sdk}  ${agent.model || "(unknown)"}`);
@@ -632,6 +661,8 @@ async function cmdStatus(rest: string[]): Promise<number> {
       JSON.stringify({
         ok: code === 0,
         version: health.version,
+        ...(typeof health.appVersion === "string" && health.appVersion !== "" ? { appVersion: health.appVersion } : {}),
+        ...(typeof health.appVersionCode === "number" ? { appVersionCode: health.appVersionCode } : {}),
         uptimeMs: health.uptimeMs,
         service: { connected: agent.connected, ready: agent.ready },
         package: agent.pkg,
@@ -2406,6 +2437,7 @@ async function cmdAuto(rest: string[]): Promise<number> {
     explore: !hasFlag(parsed.flags, "no-explore"),
     ...(journal === undefined ? {} : { journal }),
     shotOnFail: hasFlag(parsed.flags, "shot-on-fail"),
+    ...(hasFlag(parsed.flags, "visual") ? { visual: true } : {}),
     ...(sid === undefined ? {} : { sid }),
     ...(nodeKey === undefined ? {} : { node: nodeKey }),
     graph: graphEnabled,

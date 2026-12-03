@@ -148,7 +148,7 @@ the app and ROM, and are not used as a `waitIdle` source. The bridge does not re
 - `hash` (tree root) = first 16 hex chars of SHA-1 over the display key plus a canonical pre-order
   traversal of the **full** tree (invisible subtrees included, so a hidden change still moves the hash).
   The display key is `widthxheight@rotation:density` and is followed by one `\u0001`. Each node
-  contributes `key|cls|id|text|desc|left,top,right,bottom|clickable|editable|checked|enabled|visible|focused`;
+  contributes `key|cls|id|text|desc|left,top,right,bottom|clickable|editable|checked|selected|enabled|visible|focused`;
   consecutive node records are joined by exactly one `\u0001` (no leading/trailing separator). Booleans
   are `true`/`false`; absent strings are empty. Equal hash ⇒ the same display geometry, structure, text,
   enabled and focus state, so a rotation/resize/fold can never answer `since` with `unchanged`.
@@ -224,7 +224,7 @@ acting; mismatch → `409 {"ok":false,"code":"stale_key"}` and the client re-dum
 
 | op | args | value |
 |---|---|---|
-| `ping` | `{}` | `{ready, sdk, model, manufacturer, brand, version}` |
+| `ping` | `{}` | `{ready, sdk, model, manufacturer, brand, version, appVersion?, appVersionCode?}` |
 | `tree` | `{depth?, visibleOnly?, includeActions?, interactiveOnly?, since?, windowId?}` | `TreeInfo` (§2) or `{unchanged:true, hash}` |
 | `click` | `{key? | x?, y?, long?, expect?}` | `{clicked:{key,text,bounds,byCoord}, ms}` |
 | `setText` | `{key?, expect?, text, clear?}` | `{key, text}` |

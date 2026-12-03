@@ -11,20 +11,24 @@ import {
   checkResult,
   clickMatch,
   dumpTree,
+  findByGid,
   idle,
   inputLock,
   launchApp,
   resolveAppPackage,
   pressKey,
+  screenshot,
   scroll,
   swipe,
   swipePoints,
+  treeQuery,
   typeText,
   waitForSelector,
 } from "./ops.ts";
 import { readApkIndex, translatePhrase } from "./apk.ts";
-import { createGraphRecorder, type GraphRecorder } from "./graph.ts";
+import { createGraphRecorder, findInGraph, graphScreenIdOf, shortestPath, type GraphRecorder } from "./graph.ts";
 import { GuardRunner, isRecoverableAttemptError, validateGuards } from "./guards.ts";
+import { DESTRUCTIVE_WORDS } from "./safety.ts";
 import { expectOf } from "./api.ts";
 import { AxSelect } from "./select.ts";
 import {
@@ -56,7 +60,7 @@ import {
   type CandidateView,
   type PermissionGrant,
 } from "./recover.ts";
-import type { Bounds, Condition, Flow, FlowGuard, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
+import type { Bounds, Condition, Flow, FlowGuard, FlowStep, GraphPathStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
 
 export type DoAction = "open" | "click" | "long" | "type" | "wait" | "swipe" | "sleep";
 export type SwipeDirection = "up" | "down" | "left" | "right";
@@ -134,6 +138,8 @@ export interface DoOptions {
   graphDir?: string;
   /** Persist vetted static UI labels in the graph; structure only by default. */
   persistLabels?: boolean;
+  /** Opt-in: compare target bounds PNG crop before/after click when accessibility tree stays unchanged. */
+  visual?: boolean;
 }
 
 export interface DoStepResult {
@@ -417,12 +423,15 @@ function focusedEditableSelector(tree: TreeInfo): Selector | null {
   return [cond];
 }
 
-function scrollBounds(tree: TreeInfo, within?: Selector): Bounds {
+function scrollBounds(tree: TreeInfo, within?: Selector, direction?: SwipeDirection): Bounds {
   if (within !== undefined) {
     const scope = AxSelect.first(tree.root, within);
     if (scope) return scope.node.bounds;
   }
-  const scrollable = findScrollable(tree.root);
+  const scrollable =
+    direction === "up" || direction === "down"
+      ? (preferredScrollables(tree)[0] ?? null)
+      : findScrollable(tree.root);
   return scrollable ? scrollable.bounds : [0, 0, tree.screen.width, tree.screen.height];
 }
 
@@ -470,6 +479,17 @@ async function clickNode(client: BridgeClient, node: UiNode, long: boolean, dead
   const timeoutMs = Math.min(4000, Math.max(1, deadline - Date.now()));
   const res = await client.call("click", { key: node.key, long, expect: expectOf(node) }, timeoutMs);
   checkResult(res);
+}
+
+function visualCropFor(node: UiNode, tree: TreeInfo): { x: number; y: number; width: number; height: number } | undefined {
+  const left = Math.max(0, Math.floor(node.bounds[0]));
+  const top = Math.max(0, Math.floor(node.bounds[1]));
+  const right = Math.min(tree.screen.width, Math.ceil(node.bounds[2]));
+  const bottom = Math.min(tree.screen.height, Math.ceil(node.bounds[3]));
+  const width = right - left;
+  const height = bottom - top;
+  if (width < 1 || height < 1) return undefined;
+  return { x: left, y: top, width, height };
 }
 
 function sameSelector(a: Selector, b: Selector): boolean {
@@ -685,6 +705,8 @@ function treeChanged(before: TreeSnapshot, after: TreeSnapshot): boolean {
 
 const VERIFY_TIMEOUT_MS = 1500;
 const VERIFY_INTERVAL_MS = 175;
+const VERIFY_SETTLE_TIMEOUT_MS = 700;
+const VERIFY_SETTLE_QUIET_MS = 120;
 
 interface ChangeOutcome {
   changed: boolean;
@@ -702,11 +724,58 @@ async function pollForChange(
   aborted?: () => void,
 ): Promise<ChangeOutcome> {
   const until = Math.min(deadline, Date.now() + Math.min(VERIFY_TIMEOUT_MS, 4000));
+  const hasChanged = (tree: TreeInfo, present: boolean): boolean =>
+    treeChanged(before, snapshot(tree)) || (candidate !== null && beforePresent && !present);
+  let lastHash = before.hash;
+  let latestTree: TreeInfo | null = null;
   for (;;) {
     aborted?.();
-    const tree = await dumpTree(client);
+    const polled = lastHash !== ""
+      ? await treeQuery(client, { since: lastHash })
+      : { unchanged: false, hash: "", tree: await dumpTree(client) };
+    if (polled.unchanged || polled.tree === undefined) {
+      if (polled.hash !== "") lastHash = polled.hash;
+      const remaining = until - Date.now();
+      if (remaining <= 0) {
+        const tree = latestTree ?? (await dumpTree(client));
+        const present = candidate === null ? false : AxSelect.first(tree.root, candidate) !== null;
+        return { changed: false, tree, present };
+      }
+      await sleep(Math.min(VERIFY_INTERVAL_MS, remaining));
+      continue;
+    }
+    const tree = polled.tree;
+    latestTree = tree;
+    if (tree.hash !== "") lastHash = tree.hash;
     const present = candidate === null ? false : AxSelect.first(tree.root, candidate) !== null;
-    if (treeChanged(before, snapshot(tree)) || (candidate !== null && beforePresent && !present)) {
+    if (hasChanged(tree, present)) {
+      const remaining = until - Date.now();
+      if (remaining > 50) {
+        let settledHash = "";
+        try {
+          const settled = await idle(client, {
+            timeoutMs: Math.min(VERIFY_SETTLE_TIMEOUT_MS, remaining),
+            quietMs: Math.min(VERIFY_SETTLE_QUIET_MS, remaining),
+          });
+          settledHash = settled.hash;
+        } catch {
+          // Older bridges or minimal test stubs without idle keep the polled tree.
+        }
+        aborted?.();
+        if (settledHash !== "" && tree.hash !== "" && settledHash !== tree.hash) {
+          const settledTree = await dumpTree(client);
+          latestTree = settledTree;
+          if (settledTree.hash !== "") lastHash = settledTree.hash;
+          const settledPresent = candidate === null ? false : AxSelect.first(settledTree.root, candidate) !== null;
+          if (hasChanged(settledTree, settledPresent)) {
+            return { changed: true, tree: settledTree, present: settledPresent };
+          }
+          const afterSettle = until - Date.now();
+          if (afterSettle <= 0) return { changed: false, tree: settledTree, present: settledPresent };
+          await sleep(Math.min(VERIFY_INTERVAL_MS, afterSettle));
+          continue;
+        }
+      }
       return { changed: true, tree, present };
     }
     const remaining = until - Date.now();
@@ -880,6 +949,10 @@ async function locate(
     scrolls?: number;
     /** Internal: one cached-APK alias retry only. */
     apkRetry?: boolean;
+    /** Internal: one recorded-graph detour retry only. */
+    graphRetry?: boolean;
+    /** Optional graph-guided detour when target is absent after scrolling. */
+    graphNavigate?: (tree: TreeInfo, query: string) => Promise<TreeInfo | null>;
     /** Caller's scope-check tree, so the first search round trip is not a second dump. */
     initialTree?: TreeInfo;
   },
@@ -928,6 +1001,26 @@ async function locate(
           const retried = await locate(client, alias, action, { ...opts, apkRetry: true, scrolls, initialTree: tree });
           retried.warnings.unshift(...warnings);
           retried.warnings.unshift(`apk alias ${JSON.stringify(query)} -> ${JSON.stringify(alias)}`);
+          return retried;
+        } catch (err) {
+          await rollback();
+          throw err;
+        }
+      }
+    }
+    if (
+      opts.graphRetry !== true &&
+      opts.apkRetry !== true &&
+      action !== "wait" &&
+      opts.explore !== false &&
+      opts.within === undefined &&
+      opts.graphNavigate !== undefined
+    ) {
+      const landed = await opts.graphNavigate(tree, query);
+      if (landed !== null) {
+        try {
+          const retried = await locate(client, query, action, { ...opts, graphRetry: true, scrolls, initialTree: landed });
+          retried.warnings.unshift(...warnings);
           return retried;
         } catch (err) {
           await rollback();
@@ -1292,6 +1385,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
   const completedSegments: DoSegment[] = [];
   type FailedRun = { steps: DoStepResult[]; flow: FlowStep[]; warnings: string[] };
   let lastFailed: FailedRun | null = null;
+  let originPkg = "";
   const budgetState = { scrolls: 0, backs: 0, relaunches: 0, grants: [] as PermissionGrant[] };
   let grantCursor = 0;
   /** Surfaces every permission grant once, as a `permission:` warning. */
@@ -1545,12 +1639,69 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       if (!verified) {
         throw new DoAbort(1, `open ${JSON.stringify(options.app)} landed on ${tree.pkg}`, "landed_other_pkg");
       }
+      originPkg = appPkg;
       recordScreen(tree);
     }
 
     if (hud !== null) {
       await hud.start(appPkg === "" ? "auto" : `app: ${appPkg}`);
     }
+    const graphNavigate = async (currentTree: TreeInfo, query: string): Promise<TreeInfo | null> => {
+      if (recorder === null || currentTree.pkg === "") return null;
+      const graph = await recorder.peekGraph(currentTree.pkg);
+      if (graph === undefined || graph.screens.length === 0) return null;
+      const persistLabels = options.persistLabels === true;
+      const candidateIds = [graphScreenIdOf(currentTree, persistLabels), graphScreenIdOf(currentTree, false)];
+      const fromId = candidateIds.find((id) => graph.screens.some((screen) => screen.id === id));
+      if (fromId === undefined) return null;
+      const hits = findInGraph(graph, query);
+      if (hits.length === 0) return null;
+      let path: GraphPathStep[] | null = null;
+      for (const hit of hits) {
+        if (hit.screenId === fromId) continue;
+        const candidate = shortestPath(graph, fromId, hit.screenId, { maxSteps: 3 });
+        if (candidate !== null && candidate.length > 0 && candidate.every((step) => step.action.kind === "click")) {
+          path = candidate;
+          break;
+        }
+      }
+      if (path === null) return null;
+      let cursor = currentTree;
+      for (const step of path) {
+        if (step.action.kind !== "click" || Date.now() >= deadline) return null;
+        const matches = findByGid(cursor, step.action.gid);
+        if (matches.length !== 1 || !matches[0]!.enabled) return null;
+        const node = matches[0]!;
+        const label = `${node.text ?? ""} ${node.desc ?? ""}`.trim();
+        if (label !== "" && DESTRUCTIVE_WORDS.test(label)) return null;
+        const selector: Selector =
+          node.id !== ""
+            ? [{ id: node.id }]
+            : node.desc !== ""
+              ? [{ desc: node.desc }]
+              : node.text !== ""
+                ? [{ text: node.text }]
+                : [{ cls: node.cls, boundsInside: node.bounds }];
+        if (options.beforeAct !== undefined) {
+          callBeforeAct({ action: "click", target: label || node.gid, selector, node });
+        }
+        countAction();
+        const beforeSnap = snapshot(cursor);
+        await clickNode(client, node, false, deadline);
+        const outcome = await pollForChange(client, beforeSnap, selector, true, deadline, checkAborted);
+        if (!outcome.changed) return null;
+        flowSteps.push({ click: { sel: selector } });
+        recordTransition(cursor, outcome.tree, {
+          action: "click",
+          selector,
+          target: label || node.gid,
+          gid: node.gid,
+        });
+        warnings.push(`graph detour: clicked ${JSON.stringify(label || node.gid)}`);
+        cursor = outcome.tree;
+      }
+      return cursor;
+    };
 
     const executeSegment = async (segment: DoSegment, index: number): Promise<void> => {
       if (Date.now() >= deadline) throw new DoAbort(4, `timeout before segment ${index + 1}`, "timeout");
@@ -1568,6 +1719,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         ...(options.sid === undefined ? {} : { sid: options.sid }),
         ...(options.node === undefined ? {} : { node: options.node }),
         explore: options.explore !== false,
+        graphNavigate,
         aborted: checkAborted,
         warn: (message: string) => {
           failureWarnings.push(message);
@@ -1587,6 +1739,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (!verified) {
             throw new DoAbort(1, `open ${JSON.stringify(segment.app)} landed on ${tree.pkg}`, "landed_other_pkg");
           }
+          originPkg = pkg;
           recordScreen(tree);
           break;
         }
@@ -1687,6 +1840,9 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             countAction();
             const before = snapshot(currentTree);
             const beforePresent = AxSelect.first(currentTree.root, choice.selector) !== null;
+            if (originPkg === "" && currentTree.pkg !== "") originPkg = currentTree.pkg;
+            const visualCrop = options.visual === true ? visualCropFor(liveTarget, currentTree) : undefined;
+            const beforeShot = visualCrop ? await screenshot(client, { crop: visualCrop }).catch(() => null) : null;
             if (options.beforeAct !== undefined) {
               callBeforeAct({
                 action: segment.action,
@@ -1705,6 +1861,13 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             }
             const outcome = await pollForChange(client, before, choice.selector, beforePresent, deadline, checkAborted);
             verified = outcome.changed;
+            if (!verified && beforeShot !== null && visualCrop !== undefined) {
+              const afterShot = await screenshot(client, { crop: visualCrop }).catch(() => null);
+              if (afterShot !== null && afterShot.png !== beforeShot.png) {
+                verified = true;
+                stepWarnings.push("verified by visual bounds diff");
+              }
+            }
             flowSteps.push({ click: { sel: choice.selector, ...(segment.action === "long" ? { long: true } : {}) } });
             if (verified) {
               recordTransition(currentTree, outcome.tree, {
@@ -1917,7 +2080,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             });
             break;
           }
-          const points = swipePoints(scrollBounds(tree, within), segment.direction, 4, 1);
+          const points = swipePoints(scrollBounds(tree, within, segment.direction), segment.direction, 4, 1);
           const before = snapshot(tree);
           await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
           const outcome = await pollForChange(client, before, null, false, deadline, checkAborted);
@@ -2047,6 +2210,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               allowDismiss: options.allowDismiss !== false,
               allowPermissions: options.allowPermissions === true,
               allowRelaunch: options.app !== undefined,
+              ...(originPkg === "" ? {} : { originPkg }),
               ...(within === undefined ? {} : { within }),
               countAction,
               checkAbort: checkAborted,

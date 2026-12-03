@@ -1988,8 +1988,39 @@ describe("ax graph", () => {
     expect(result.code).toBe(0);
     expect(readdirSync(dir)).toHaveLength(0);
   }, 20000);
-});
 
+  test("export emits mermaid/dot and path --emit-flow outputs runnable Flow JSON", async () => {
+    const fake = await bridge();
+    const { env } = graphEnv(fixture());
+    const mermaid = await runCli(
+      ["graph", "export", "--device", "dev-a", "--app", PKG, "--format", "mermaid", "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(mermaid.code).toBe(0);
+    const mmdDoc = obj(JSON.parse(mermaid.stdout));
+    expect(mmdDoc.ok).toBe(true);
+    expect(mmdDoc.format).toBe("mermaid");
+    expect(String(mmdDoc.content)).toContain("flowchart LR");
+
+    const dot = await runCli(
+      ["graph", "export", "--device", "dev-a", "--app", PKG, "--format", "dot"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(dot.code).toBe(0);
+    expect(dot.stdout).toContain("digraph");
+
+    const flowRes = await runCli(
+      ["graph", "path", "Settings", "--from", "screen01", "--device", "dev-a", "--app", PKG, "--emit-flow", "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(flowRes.code).toBe(0);
+    const flowDoc = obj(JSON.parse(flowRes.stdout));
+    expect(flowDoc.ok).toBe(true);
+    const flow = obj(flowDoc.flow);
+    expect(flow.app).toBe(PKG);
+    expect(list(flow.steps)).toHaveLength(2);
+  });
+});
 describe("ax flow boolean forwarding", () => {
   test("--persist-labels=false is not forwarded as a positional", async () => {
     const fake = await bridge();

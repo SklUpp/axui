@@ -40,6 +40,8 @@ import { AxSelect } from "./select.ts";
 import { roleOf } from "./screen.ts";
 import type {
   Condition,
+  Flow,
+  FlowStep,
   GraphAction,
   GraphBuildOptions,
   GraphBuildResult,
@@ -966,6 +968,8 @@ export interface GraphRecorderOptions {
 export interface GraphRecorder {
   recordScreen(tree: TreeInfo): Promise<GraphScreen | undefined>;
   recordTransition(beforeTree: TreeInfo, afterTree: TreeInfo, step: GraphTransitionStep): Promise<void>;
+  /** Returns the cached/loaded graph for pkg without creating empty disk files. */
+  peekGraph(pkg: string): Promise<GraphFile | undefined>;
   /** Registers typed text (hashed only in RAM) so echoed controls never persist under persistLabels. */
   noteInput(text: string): void;
   /** True when every cached graph was written successfully. */
@@ -1095,6 +1099,21 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
         persist(graph);
       } catch (err) {
         warn(err);
+      }
+    },
+    async peekGraph(pkg) {
+      if (!enabled || expired() || pkg === "" || isBlockedPkg(pkg)) return undefined;
+      try {
+        const device = await deviceKey;
+        const appVersion = await versionOf(pkg);
+        const cacheKey = `${device}\u0000${pkg}`;
+        const existing = graphs.get(cacheKey);
+        if (existing !== undefined) return existing.screens.length > 0 ? existing : undefined;
+        const loaded = loadGraphByKeys(device, pkg, { dir, appVersion, onWarn: warn });
+        return loaded.screens.length > 0 ? loaded : undefined;
+      } catch (err) {
+        warn(err);
+        return undefined;
       }
     },
 
@@ -1739,4 +1758,108 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
   }
   result.elapsedMs = Date.now() - started;
   return result;
+}
+function graphNodeLabel(screen: GraphScreen): string {
+  const activity = screen.activity.includes("/") ? screen.activity.split("/").slice(1).join("/") : screen.activity;
+  const label = screen.labels[0] ?? "";
+  const parts = [screen.id];
+  if (activity !== "" && activity !== screen.pkg) parts.push(activity);
+  if (label !== "") parts.push(label);
+  return parts.join("\\n");
+}
+
+function escapeMermaid(text: string): string {
+  return text.replace(/["\r\n]/g, " ").replace(/\\n/g, "<br/>");
+}
+
+function escapeDot(text: string): string {
+  return text.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\r?\n/g, " ");
+}
+
+function edgeLabel(action: GraphAction): string {
+  switch (action.kind) {
+    case "click":
+    case "long":
+    case "type":
+      return `${action.kind}:${action.gid.slice(0, 6)}`;
+    case "scroll":
+      return `scroll:${action.dir}`;
+    case "key":
+      return `key:${action.name}`;
+    case "launch":
+      return `launch:${action.pkg}`;
+  }
+}
+
+export function exportGraphMermaid(graph: GraphFile): string {
+  const lines: string[] = ["flowchart LR"];
+  for (const screen of listScreens(graph)) {
+    const id = `s_${screen.id}`;
+    const label = escapeMermaid(graphNodeLabel(screen));
+    lines.push(`  ${id}["${label}"]`);
+  }
+  for (const edge of graph.edges) {
+    lines.push(`  s_${edge.from} -->|"${escapeMermaid(edgeLabel(edge.action))}"| s_${edge.to}`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+export function exportGraphDot(graph: GraphFile): string {
+  const lines: string[] = [`digraph ${JSON.stringify(graph.pkg)} {`, "  rankdir=LR;"];
+  for (const screen of listScreens(graph)) {
+    const label = escapeDot(graphNodeLabel(screen).replace(/\\n/g, "\n"));
+    lines.push(`  "s_${screen.id}" [label="${label}"];`);
+  }
+  for (const edge of graph.edges) {
+    lines.push(`  "s_${edge.from}" -> "s_${edge.to}" [label="${escapeDot(edgeLabel(edge.action))}"];`);
+  }
+  lines.push("}");
+  return lines.join("\n") + "\n";
+}
+
+function selectorForNode(graph: GraphFile, screenId: string, gid: string): Selector {
+  const screen = graph.screens.find((item) => item.id === screenId);
+  const node = screen?.nodes?.find((item) => item.gid === gid);
+  if (node !== undefined) {
+    if (node.id !== "") return [{ id: node.id }];
+    if (node.desc !== undefined && node.desc !== "") return [{ desc: node.desc }];
+    if (node.label !== undefined && node.label !== "") return [{ text: node.label }];
+    if (node.cls !== "") return [{ cls: node.cls }];
+  }
+  return [{ text: gid }];
+}
+
+/** Converts a verified graph path into a runnable Flow JSON; scroll/type emit placeholder logs without inventing coords/text. */
+export function pathToFlow(
+  graph: GraphFile,
+  path: GraphPathStep[],
+  opts: { name?: string } = {},
+): Flow {
+  const steps: FlowStep[] = [{ launch: { app: graph.pkg } }];
+  for (const step of path) {
+    const action = step.action;
+    if (action.kind === "click" || action.kind === "long") {
+      steps.push({
+        click: {
+          sel: selectorForNode(graph, step.from, action.gid),
+          ...(action.kind === "long" ? { long: true } : {}),
+        },
+      });
+    } else if (action.kind === "key") {
+      steps.push({ key: { name: action.name } });
+    } else if (action.kind === "launch") {
+      steps.push({ launch: { app: action.pkg } });
+    } else if (action.kind === "type") {
+      steps.push({ waitFor: { sel: selectorForNode(graph, step.from, action.gid) } });
+    } else if (action.kind === "scroll") {
+      steps.push({
+        log: `scroll ${action.dir}${action.containerGid ? ` in ${action.containerGid}` : ""} (manual step: graphs store no coordinates)`,
+      });
+    }
+  }
+  return {
+    name: opts.name ?? `graph path ${graph.pkg}`,
+    app: graph.pkg,
+    steps,
+  };
 }

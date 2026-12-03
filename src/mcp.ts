@@ -667,6 +667,7 @@ const TOOLS: ToolDef[] = [
         maxAttempts: { ...INTEGER, minimum: 1, description: "Whole-run attempts in task mode; default 1." },
         guards: { ...GUARDS_SCHEMA, description: "Trap handlers evaluated before segments; at most 8." },
         inspect: { ...BOOLEAN, description: "Append the post-run screen snapshot." },
+        visual: { ...BOOLEAN, description: "Compare target bounds PNG crop when a click causes no accessibility change." },
         graph: {
           ...BOOLEAN,
           description: "Record verified transitions into the structural graph; default true, AX_GRAPH=0 disables.",
@@ -2254,6 +2255,7 @@ async function callTool(
           keep: boolArg(args, "keep") === true,
           lock,
           allowPermissions: boolArg(args, "allowPermissions") === true,
+          ...(boolArg(args, "visual") === true ? { visual: true } : {}),
           graph: graphEnabled,
           persistLabels,
         };
@@ -2552,6 +2554,8 @@ async function callTool(
             op,
             ok: health.ok,
             version: health.version,
+            ...(typeof health.appVersion === "string" && health.appVersion !== "" ? { appVersion: health.appVersion } : {}),
+            ...(typeof health.appVersionCode === "number" ? { appVersionCode: health.appVersionCode } : {}),
             uptimeMs: health.uptimeMs,
             service: { connected: health.agent.connected, ready: health.agent.ready },
             package: sanitizeDeviceText(health.agent.pkg),

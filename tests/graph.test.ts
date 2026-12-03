@@ -8,6 +8,8 @@ import {
   MAX_SCREENS,
   buildGraph,
   createGraphRecorder,
+  exportGraphDot,
+  exportGraphMermaid,
   findInGraph,
   graphDir,
   graphFilePath,
@@ -15,6 +17,7 @@ import {
   listScreens,
   loadGraph,
   loadGraphByKeys,
+  pathToFlow,
   pruneGraphs,
   recordScreen,
   resolveAppVersion,
@@ -1274,5 +1277,85 @@ describe("crawler safety", () => {
     const screenB = loaded.screens.find((s) => s.id !== loaded.screens[0]?.id) ?? loaded.screens[1];
     expect(screenB?.labels).toEqual(["Save"]);
     expect(screenB?.nodes.find((n) => n.gid === "echo")?.label).toBeUndefined();
+  });
+});
+describe("graph export and pathToFlow", () => {
+  test("exports valid mermaid and dot diagrams and converts paths to Flow JSON", () => {
+    const graph = emptyGraph();
+    graph.screens.push(
+      {
+        id: "scr1",
+        fingerprint: "fp1",
+        pkg: "com.example.app",
+        activity: "com.example.app/.Home",
+        windowType: 0,
+        labels: ["Home"],
+        nodes: [
+          {
+            gid: "gid_open_001",
+            role: "button",
+            cls: "android.widget.Button",
+            id: "com.example.app:id/open",
+            label: "Open",
+            clickable: true,
+            longClickable: false,
+            scrollable: false,
+            editable: false,
+            depth: 1,
+          },
+        ],
+        seen: 1,
+        lastSeen: 1000,
+      },
+      {
+        id: "scr2",
+        fingerprint: "fp2",
+        pkg: "com.example.app",
+        activity: "com.example.app/.Detail",
+        windowType: 0,
+        labels: ["Detail"],
+        nodes: [],
+        seen: 1,
+        lastSeen: 1000,
+      },
+    );
+    graph.edges.push({
+      from: "scr1",
+      to: "scr2",
+      action: { kind: "click", gid: "gid_open_001" },
+      seen: 1,
+      ok: 1,
+      lastSeen: 1000,
+    });
+    const mmd = exportGraphMermaid(graph);
+    expect(mmd).toContain("flowchart LR");
+    expect(mmd).toContain("s_scr1");
+    expect(mmd).toContain("-->|\"click:gid_op\"| s_scr2");
+
+    const dot = exportGraphDot(graph);
+    expect(dot).toContain("digraph \"com.example.app\"");
+    expect(dot).toContain("\"s_scr1\" -> \"s_scr2\"");
+
+    const path = shortestPath(graph, "scr1", "scr2");
+    expect(path).not.toBeNull();
+    const flow = pathToFlow(graph, path!);
+    expect(flow.app).toBe("com.example.app");
+    expect(flow.steps).toEqual([
+      { launch: { app: "com.example.app" } },
+      { click: { sel: [{ id: "com.example.app:id/open" }] } },
+    ]);
+  });
+
+  test("peekGraph does not create empty graph files on disk", async () => {
+    const dir = tempDir();
+    const client = machineClient({
+      pkg: "com.example.app",
+      states: { a: tree([node({ key: "0.0", gid: "ok", cls: "android.widget.Button", clickable: true })], "a") },
+      initial: "a",
+    });
+    const rec = createGraphRecorder(client, { dir, deviceKey: "test-device" });
+    expect(await rec.peekGraph("com.example.app")).toBeUndefined();
+    expect(await rec.flush()).toBe(true);
+    expect(readdirSync(dir)).toHaveLength(0);
   });
 });

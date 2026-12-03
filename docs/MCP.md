@@ -31,7 +31,7 @@ not on PATH, add `$(bun pm bin -g)` or use the absolute installed path.
 
 `initialize` returns `protocolVersion: "2025-06-18"`,
 `capabilities: {tools: {listChanged: false}}`, `serverInfo: {name: "axui",
-version: "0.1.8"}`, and `instructions`. `notifications/initialized` is silent and
+version: "0.1.9"}`, and `instructions`. `notifications/initialized` is silent and
 `ping` returns `{}`. `tools/list` returns all tools in one page (no cursor).
 
 ## Tools
@@ -42,7 +42,7 @@ The surface is intentionally eight tools: inspect, act, auto, screenshot, app, s
 | ------------ | -------------------------------------------------------------- | -------------------------------- | ------------- |
 | `ax_inspect` | Screen map with keyed nodes (sid, role, flags) and optional word matches | read-only, idempotent            | `query`, `includeInvisible`, `waitIdle`, `max`, `since`, `capture` |
 | `ax_act`     | One verified action; a supplied `verify` is authoritative       | destructive, not idempotent      | `action`, `target` \| `key`, `text`, `direction`, `verify`, `captureOnFail`, `timeoutMs`, `confirm`, `inspect`, `max` |
-| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions`, `graph` (default `true`), `persistLabels` |
+| `ax_auto`      | Deterministic executor: open/click/type/wait/swipe, task mode with `until` | destructive, not idempotent      | `steps` \| `goal`, `app`, `within`, `aliases`, `explore` (default `true`), `dryRun`, `maxScroll`, `maxActions`, `timeoutMs`, `until`, `maxAttempts`, `guards`, `inspect`, `keep`, `lock`, `captureOnFail`, `confirm`, `allowPermissions`, `visual`, `graph` (default `true`), `persistLabels` |
 | `ax_screenshot`    | PNG as MCP image content with geometry; optional file save (overwrites an existing `path`) | read-only, idempotent            | `scale`, `crop`, `path` |
 | `ax_app`     | `launch` (package/label or http(s) URI), `list`, or `current`  | state-changing on launch, not idempotent | `op`, `app`, `uri`, `timeoutMs`, `inspect`, `max` |
 | `ax_service` | `status`, `lock`, `unlock`, `disable`, `hud`, `abort`            | destructive, idempotent, not open-world | `op`, `message`, `timeoutMs`, `confirm` |

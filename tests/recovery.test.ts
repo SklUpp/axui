@@ -1859,4 +1859,51 @@ describe("offscreen clipping, scroll scope, dialogs and IME recovery", () => {
     expect(err).toBeInstanceOf(OpError);
     expect((err as OpError).code).toBe("landed_other_pkg");
   });
+  test("BACK that exits originPkg triggers relaunch instead of reporting back success", async () => {
+    const inside: TreeInfo = { ...treeWith(nodeAt("0", [0, 0, 1080, 2400]), 1080, 2400), pkg: "com.example.app", hash: "in-1" };
+    const outside: TreeInfo = { ...treeWith(nodeAt("0", [0, 0, 1080, 2400]), 1080, 2400), pkg: "com.termux", hash: "out-1" };
+    let current = inside;
+    let relaunched = 0;
+    const client = {
+      async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "tree") return { ok: true, value: current, ms: 1 };
+        if (op === "key") {
+          current = outside;
+          return { ok: true, value: {}, ms: 1 };
+        }
+        return { ok: true, value: {}, ms: 1 };
+      },
+    } as unknown as BridgeClient;
+
+    let attempts = 0;
+    const outcome = await runWithRecovery({
+      client,
+      journal: new Journal(),
+      step: 1,
+      action: "click",
+      budgets: {
+        deadline: Number.POSITIVE_INFINITY,
+        maxRecover: 2,
+        maxScroll: 0,
+        maxBack: 1,
+        maxRelaunch: 1,
+        allowBack: true,
+        allowDismiss: false,
+        allowRelaunch: true,
+        originPkg: "com.example.app",
+      },
+      relaunch: async () => {
+        relaunched += 1;
+        current = inside;
+      },
+      attempt: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new OpError("unverified", "missing");
+        return "recovered";
+      },
+    });
+    expect(outcome.value).toBe("recovered");
+    expect(relaunched).toBe(1);
+    expect(outcome.strategies).toContain("back+relaunch");
+  });
 });

@@ -1774,3 +1774,212 @@ describe("focused typing graph privacy", () => {
     }
   }, 15000);
 });
+describe("transition settle and vertical scroll bounds", () => {
+  test("waits for an animating transition to settle before capturing the post-click screen", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-settle-"));
+    const tabBtn = uiNode({ cls: "android.widget.Button", text: "Finance", clickable: true, bounds: [500, 100, 900, 200] });
+    const startLabel = uiNode({ cls: "android.widget.Button", text: "Calc", clickable: true, bounds: [100, 400, 500, 500] });
+    const animLabel = uiNode({ cls: "android.widget.Button", text: "Sliding...", clickable: true, bounds: [100, 400, 500, 500] });
+    const settledLabel = uiNode({ cls: "android.widget.Button", text: "Loan", clickable: true, bounds: [100, 400, 500, 500] });
+    const initial = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [tabBtn, startLabel]), "h-start");
+    const midSlide = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [tabBtn, animLabel]), "h-anim");
+    const settled = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [tabBtn, settledLabel]), "h-settled");
+    const device: StubDevice = {
+      tree: initial,
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onClick = (key) => {
+      if (key === tabBtn.key) device.tree = midSlide;
+      else device.tree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [tabBtn]), "h-done");
+    };
+    class SettlingClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "idle") {
+          device.idleCalls = (device.idleCalls ?? 0) + 1;
+          if (device.tree.hash === midSlide.hash) device.tree = settled;
+          return { ok: true, value: { stable: true, hash: device.tree.hash, waitedMs: 120 }, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    try {
+      const result = await runDo(new SettlingClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+        goal: "click Finance; click Loan",
+        graphDir: dir,
+        persistLabels: true,
+        maxScroll: 0,
+        maxRecover: 0,
+      });
+      expect(result.ok).toBe(true);
+      expect(device.idleCalls).toBeGreaterThanOrEqual(2);
+      const entries = listGraphs(dir);
+      expect(entries).toHaveLength(1);
+      const graph = JSON.parse(readFileSync(entries[0]!.path, "utf8")) as GraphFile;
+      const labels = Object.values(graph.screens).flatMap((screen) => screen.labels);
+      expect(labels).not.toContain("Sliding...");
+      expect(labels).toContain("Loan");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+
+  test("rejects a transient flicker that settles back to the pre-click screen", async () => {
+    const btn = uiNode({ cls: "android.widget.Button", text: "Noop", clickable: true, bounds: [100, 200, 400, 300] });
+    const beforeTree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [btn]), "h1");
+    const rippleTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [
+        btn,
+        uiNode({ cls: "android.widget.TextView", text: "Ripple", bounds: [100, 400, 300, 450] }),
+      ]),
+      "h-ripple",
+    );
+    const device: StubDevice = { tree: beforeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = () => {
+      device.tree = rippleTree;
+    };
+    class BounceClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "idle") {
+          device.tree = beforeTree;
+          return { ok: true, value: { stable: true, hash: beforeTree.hash, waitedMs: 80 }, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    const result = await runDo(new BounceClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Noop",
+      timeoutMs: 6000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("exhausted");
+    expect(result.errors?.join(" ")).toContain("unverified");
+  }, 15000);
+
+  test("scroll down swipes inside the vertical scrollable instead of an earlier horizontal ViewPager", async () => {
+    const pager = uiNode({
+      cls: "androidx.viewpager.widget.ViewPager",
+      scrollable: true,
+      bounds: [0, 100, 1080, 240],
+    });
+    const list = uiNode({
+      cls: "android.widget.ScrollView",
+      scrollable: true,
+      bounds: [0, 300, 1080, 2200],
+    });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [pager, list]), "h1"),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    const swipes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    class SwipeCaptureClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "swipe") {
+          const raw = (args ?? {}) as Record<string, unknown>;
+          swipes.push({ x1: Number(raw.x1), y1: Number(raw.y1), x2: Number(raw.x2), y2: Number(raw.y2) });
+          device.tree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [pager, list]), "h2");
+          return { ok: true, value: {}, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    const result = await runDo(new SwipeCaptureClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "scroll down",
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(swipes).toHaveLength(1);
+    expect(swipes[0]!.y1).toBeGreaterThan(300);
+    expect(swipes[0]!.y2).toBeGreaterThan(300);
+  }, 15000);
+});
+describe("visual diff and graph detour navigation", () => {
+  test("--visual verifies a Canvas-style click when cropped PNG changes with no tree change", async () => {
+    const custom = uiNode({ cls: "android.view.View", desc: "Custom checkbox control", clickable: true, bounds: [100, 300, 200, 400] });
+    const tree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [custom]), "h-static");
+    const device: StubDevice = { tree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    let shotSeq = 0;
+    class VisualClient extends BridgeClient {
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "screenshot") {
+          shotSeq += 1;
+          const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, device.clicks.length]).toString("base64");
+          const raw = (args ?? {}) as Record<string, unknown>;
+          return { ok: true, value: { png, width: 100, height: 100, scale: 1, bytes: 9, seq: shotSeq, crop: raw.crop }, ms: 1 };
+        }
+        return stubClient(device).call(op, args);
+      }
+    }
+    const result = await runDo(new VisualClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" }), {
+      goal: "click Custom checkbox control",
+      visual: true,
+      timeoutMs: 4000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.steps[0]?.verified).toBe(true);
+    expect(result.steps[0]?.warnings?.some((w) => w.includes("visual bounds diff"))).toBe(true);
+  }, 15000);
+
+  test("follows a recorded graph click edge when target is absent on the current screen", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-detour-"));
+    const tabBtn = uiNode({
+      cls: "android.widget.Button",
+      id: "com.example.app:id/tab_settings",
+      gid: "gid-tab-settings",
+      text: "SettingsTab",
+      clickable: true,
+      bounds: [500, 100, 900, 200],
+    });
+    const exportBtn = uiNode({
+      cls: "android.widget.Button",
+      id: "com.example.app:id/btn_export",
+      gid: "gid-btn-export",
+      text: "ExportData",
+      clickable: true,
+      bounds: [100, 500, 500, 620],
+    });
+    const homeTree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [tabBtn]), "h-home");
+    const settingsTree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [exportBtn]), "h-settings");
+    const exportedTree = stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, []), "h-exported");
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      if (device.tree.hash === "h-home" && key === tabBtn.key) device.tree = settingsTree;
+      else if (device.tree.hash === "h-settings" && key === exportBtn.key) device.tree = exportedTree;
+    };
+    const client = stubClient(device);
+    try {
+      const seed = await runDo(client, {
+        goal: "click SettingsTab",
+        graphDir: dir,
+        persistLabels: true,
+        maxScroll: 0,
+        maxRecover: 0,
+      });
+      expect(seed.ok).toBe(true);
+      device.tree = homeTree;
+      device.clicks.length = 0;
+
+      const detour = await runDo(client, {
+        goal: "click ExportData",
+        graphDir: dir,
+        persistLabels: true,
+        maxScroll: 0,
+        maxRecover: 0,
+      });
+      expect(detour.ok).toBe(true);
+      expect(detour.warnings?.some((w) => w.includes("graph detour"))).toBe(true);
+      expect(device.clicks).toHaveLength(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15000);
+});

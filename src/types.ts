@@ -418,6 +418,8 @@ export interface NotificationStatus {
 export interface Health {
   ok: boolean;
   version: string;
+  appVersion?: string;
+  appVersionCode?: number;
   overlay: boolean;
   foreground: boolean;
   /** Absent on bridges older than this field. */
@@ -446,6 +448,8 @@ export interface PingValue {
   manufacturer: string;
   brand: string;
   version?: string;
+  appVersion?: string;
+  appVersionCode?: number;
 }
 
 export type FlowGuardAction = 'click' | 'back' | 'home';

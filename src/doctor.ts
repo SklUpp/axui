@@ -242,7 +242,8 @@ export async function runDoctor(
     state.reachable = true;
     state.overlay = typeof health.overlay === "boolean" ? health.overlay : undefined;
     state.foreground = typeof health.foreground === "boolean" ? health.foreground : undefined;
-    io.line(`ok   server  ${client.url} (version ${health.version})`);
+    const apkTag = typeof health.appVersion === "string" && health.appVersion !== "" ? `, apk ${health.appVersion}` : "";
+    io.line(`ok   server  ${client.url} (version ${health.version}${apkTag})`);
     if (!versionAtLeast(typeof health.version === "string" ? health.version : "", 0, 3)) {
       failures++;
       io.line(

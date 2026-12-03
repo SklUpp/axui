@@ -1226,8 +1226,9 @@ export interface Budgets {
   allowRelaunch: boolean;
   /** Opt-in: tap allow controls on recognized system permission dialogs. */
   allowPermissions?: boolean;
+  /** Package under test; BACK recovery must not leave it for launcher/caller. */
+  originPkg?: string;
   within?: Selector | null;
-  /** Counts a recovery action against the caller's max-actions budget. */
   countAction?: () => void;
   /** Called at recovery boundaries; throws to stop the run (user abort). */
   checkAbort?: () => void | Promise<void>;
@@ -1502,6 +1503,25 @@ export async function runWithRecovery(hooks: RecoveryHooks): Promise<RecoveryOut
         state.backs++;
         const after = await safeTree(client);
         if (before && after && before.hash !== "" && after.hash !== "" && before.hash === after.hash) continue;
+        const leftOrigin =
+          after !== null &&
+          after.pkg !== "" &&
+          ((budgets.originPkg !== undefined && budgets.originPkg !== "" && after.pkg !== budgets.originPkg) ||
+            (budgets.originPkg === undefined && before !== null && before.pkg !== "" && after.pkg !== before.pkg));
+        if (leftOrigin) {
+          if (budgets.allowRelaunch && state.relaunches < budgets.maxRelaunch && hooks.relaunch) {
+            state.relaunches++;
+            try {
+              await hooks.relaunch();
+              strategy = "back+relaunch";
+              performed = true;
+              break;
+            } catch (err) {
+              if (isFatalRecoveryError(err)) throw err;
+            }
+          }
+          continue;
+        }
         strategy = "back";
         performed = true;
         break;

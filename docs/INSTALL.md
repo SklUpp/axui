@@ -57,8 +57,8 @@ Environment variables:
 
 | Variable | Meaning |
 |---|---|
-| `AXUI_VERSION=v0.1.8` | install this tag instead of the latest release (also skips the GitHub API) |
-| `AXUI_TARBALL=/path/axui-0.1.8.tgz` | offline/local install; no network and no APK unless `AXUI_APK` is set |
+| `AXUI_VERSION=v0.1.9` | install this tag instead of the latest release (also skips the GitHub API) |
+| `AXUI_TARBALL=/path/axui-0.1.9.tgz` | offline/local install; no network and no APK unless `AXUI_APK` is set |
 | `AXUI_SHA256=<hex>` | expected SHA-256 for `AXUI_TARBALL` (local installs are otherwise unverified) |
 | `AXUI_APK=/path/axbridge-release.apk` | use a local APK in local mode |
 | `AXUI_SKIP_APK=1` | download the CLI only |
@@ -77,7 +77,7 @@ Add it to `~/.bashrc` (Termux) or `~/.zshrc`/`~/.profile` to persist it.
 ### Manual download and checksum
 
 ```sh
-TAG=v0.1.8
+TAG=v0.1.9
 VER=${TAG#v}
 BASE="https://github.com/SklUpp/axui/releases/download/$TAG"
 mkdir -p ~/.cache/axui && cd ~/.cache/axui

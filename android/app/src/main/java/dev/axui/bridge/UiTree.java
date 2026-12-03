@@ -874,6 +874,7 @@ final class UiTree {
                 .append(n.isClickable()).append('|')
                 .append(n.isEditable()).append('|')
                 .append(n.isChecked()).append('|')
+                .append(n.isSelected()).append('|')
                 .append(n.isEnabled()).append('|')
                 .append(n.isVisibleToUser()).append('|')
                 .append(n.isFocused());

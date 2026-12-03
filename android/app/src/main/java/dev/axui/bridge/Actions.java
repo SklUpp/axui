@@ -204,8 +204,9 @@ final class Actions {
 
     private JSONObject tree(int maxDepth, boolean visibleOnly, boolean interactiveOnly,
                             boolean includeActions, String knownHash, Integer windowId) {
+        String pkg = service.lastPkg();
         return UiTree.dump(service, maxDepth, visibleOnly, interactiveOnly, includeActions,
-                service.lastPkg(), service.lastEventClass(), knownHash, windowId);
+                pkg, service.activityHint(pkg), knownHash, windowId);
     }
 
     private Result ping() {
@@ -216,6 +217,10 @@ final class Actions {
         Json.put(value, "manufacturer", Build.MANUFACTURER == null ? "" : Build.MANUFACTURER);
         Json.put(value, "brand", Build.BRAND == null ? "" : Build.BRAND);
         Json.put(value, "version", AxService.VERSION);
+        if (!service.appVersion().isEmpty()) {
+            Json.put(value, "appVersion", service.appVersion());
+            Json.put(value, "appVersionCode", service.appVersionCode());
+        }
         return Result.ok(value);
     }
 
