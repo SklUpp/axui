@@ -6,17 +6,23 @@ import { PKG, SETTINGS, URI_PKG, buildTree, createFakeState, startFakeBridge, ty
 import { mcpCandidateViews, sanitizeDeviceText } from "../src/mcp.ts";
 import { BridgeClient } from "../src/client.ts";
 import { runDo } from "../src/do.ts";
+import { saveGraph } from "../src/graph.ts";
+import type { GraphFile } from "../src/types.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const PACKAGE_VERSION = (JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string }).version;
 const BASE_ENV = process.env as Record<string, string | undefined>;
 
-function envFor(bridge: FakeBridge): Record<string, string | undefined> {
+function envFor(
+  bridge: FakeBridge,
+  extra: Record<string, string | undefined> = {},
+): Record<string, string | undefined> {
   return {
     ...BASE_ENV,
     AX_URL: bridge.url,
     AX_TOKEN: bridge.token,
     AX_CONFIG_DIR: mkdtempSync(join(tmpdir(), "axui-mcp-")),
+    ...extra,
   };
 }
 
@@ -87,9 +93,12 @@ interface McpSession {
 }
 
 /** Minimal JSON-RPC driver for focused tests; responses arrive in request order. */
-function startMcp(fake: FakeBridge): McpSession {
+function startMcp(
+  fake: FakeBridge,
+  extraEnv: Record<string, string | undefined> = {},
+): McpSession {
   const proc = Bun.spawn([process.execPath, CLI, "mcp"], {
-    env: envFor(fake),
+    env: envFor(fake, extraEnv),
     stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
@@ -127,8 +136,11 @@ function startMcp(fake: FakeBridge): McpSession {
   };
 }
 
-async function initialized(fake: FakeBridge): Promise<McpSession> {
-  const session = startMcp(fake);
+async function initialized(
+  fake: FakeBridge,
+  extraEnv: Record<string, string | undefined> = {},
+): Promise<McpSession> {
+  const session = startMcp(fake, extraEnv);
   await session.request(1, "initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
@@ -140,6 +152,51 @@ async function initialized(fake: FakeBridge): Promise<McpSession> {
 
 function errorBody(result: Record<string, unknown>): Record<string, unknown> {
   return obj(JSON.parse(String(obj(list(result.content)[0]).text)));
+}
+
+/** Two-screen graph with one verified edge: screen-a -> screen-b. */
+function graphFixture(device: string, pkg: string): GraphFile {
+  const now = Date.now();
+  return {
+    schema: 1,
+    device,
+    pkg,
+    updatedAt: now,
+    screens: [
+      {
+        id: "screen-a",
+        fingerprint: "fp-a",
+        pkg,
+        activity: "com.example.app.Main",
+        windowType: 0,
+        labels: [],
+        nodes: [],
+        seen: 1,
+        lastSeen: now,
+      },
+      {
+        id: "screen-b",
+        fingerprint: "fp-b",
+        pkg,
+        activity: "com.example.app.Main",
+        windowType: 0,
+        labels: ["Advanced Wi-Fi"],
+        nodes: [],
+        seen: 1,
+        lastSeen: now,
+      },
+    ],
+    edges: [
+      {
+        from: "screen-a",
+        to: "screen-b",
+        action: { kind: "click", gid: "abc123" },
+        seen: 1,
+        ok: 1,
+        lastSeen: now,
+      },
+    ],
+  };
 }
 
 function jsonTypeOf(value: unknown): string {
@@ -225,7 +282,7 @@ function validateAgainst(
 }
 
 describe("ax mcp server", () => {
-  test("handshake, the 7 unified tools, and each tool's structured result", async () => {
+  test("handshake, the 8 unified tools, and each tool's structured result", async () => {
     const fake = await bridge();
     const proc = Bun.spawn([process.execPath, CLI, "mcp"], {
       env: envFor(fake),
@@ -333,10 +390,10 @@ describe("ax mcp server", () => {
     const tools = await request(3, "tools/list");
     const toolDefs = list(obj(tools.result).tools).map(obj);
     const names = toolDefs.map((tool) => String(tool.name));
-    expect(names).toHaveLength(7);
-    expect(new Set(names).size).toBe(7);
+    expect(names).toHaveLength(8);
+    expect(new Set(names).size).toBe(8);
     expect([...names].sort()).toEqual(
-      ["ax_act", "ax_app", "ax_auto", "ax_flow", "ax_inspect", "ax_screenshot", "ax_service"],
+      ["ax_act", "ax_app", "ax_auto", "ax_flow", "ax_graph_path", "ax_inspect", "ax_screenshot", "ax_service"],
     );
     for (const tool of toolDefs) {
       expect(typeof tool.title).toBe("string");
@@ -1518,6 +1575,116 @@ describe("gid targets, single-dump gates, and URI launch", () => {
     });
     expect(planned.flow.steps.some((step) => "type" in step)).toBe(false);
     expect(fake.state.fields.password).toBe("");
+  }, 20000);
+});
+
+describe("ax_graph_path", () => {
+  test("returns the shortest verified route by screen id", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    saveGraph(graphFixture("device-1", PKG), { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+    const result = await session.callTool(1, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      fromScreenId: "screen-a",
+      toScreenId: "screen-b",
+    });
+    expect(result.isError).toBe(false);
+    const value = obj(result.structuredContent);
+    expect(value).toMatchObject({
+      ok: true,
+      pkg: PKG,
+      device: "device-1",
+      fromScreenId: "screen-a",
+      toScreenId: "screen-b",
+      found: true,
+    });
+    const steps = list(value.steps).map(obj);
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ from: "screen-a", to: "screen-b", guards: [] });
+    expect(obj(steps[0].action)).toEqual({ kind: "click", gid: "abc123" });
+    expect(obj(value.untrusted).provenance).toBe("device-ui");
+    expect(list(obj(value.untrusted).fields)).toEqual(["pkg", "device", "steps"]);
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
+  test("resolves an app label and query, and reports found:false without a route", async () => {
+    const fake = await bridge();
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
+    saveGraph(graphFixture("device-1", PKG), { dir, persistLabels: true });
+    const session = await initialized(fake, { AX_GRAPH_DIR: dir });
+
+    const hit = await session.callTool(1, "ax_graph_path", {
+      app: "Example",
+      device: "device-1",
+      fromScreenId: "screen-a",
+      query: "wi-fi",
+    });
+    expect(hit.isError).toBe(false);
+    const hitValue = obj(hit.structuredContent);
+    expect(hitValue).toMatchObject({ pkg: PKG, query: "wi-fi", found: true });
+    expect(hitValue.toScreenId).toBeUndefined();
+    expect(list(hitValue.steps)).toHaveLength(1);
+
+    const miss = await session.callTool(2, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      fromScreenId: "screen-a",
+      query: "no-such-control",
+    });
+    expect(miss.isError).toBe(false);
+    expect(obj(miss.structuredContent)).toMatchObject({ found: false, steps: [] });
+    expect(await session.end()).toBe(0);
+    rmSync(dir, { recursive: true, force: true });
+  }, 20000);
+
+  test("requires toScreenId or query", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const missing = await session.callTool(1, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      fromScreenId: "screen-a",
+    });
+    expect(missing.isError).toBe(true);
+    expect(errorBody(missing).code).toBe("bad_request");
+
+    const empty = await session.callTool(2, "ax_graph_path", {
+      app: PKG,
+      device: "device-1",
+      query: "   ",
+    });
+    expect(empty.isError).toBe(true);
+    expect(errorBody(empty).code).toBe("bad_request");
+    expect(await session.end()).toBe(0);
+  }, 20000);
+
+  test("ax_auto and ax_flow declare and accept graph/persistLabels", async () => {
+    const fake = await bridge();
+    const session = await initialized(fake);
+    const listed = await session.request(1, "tools/list");
+    const tools = new Map(
+      list(obj(listed.result).tools).map((entry) => {
+        const tool = obj(entry);
+        return [String(tool.name), tool] as const;
+      }),
+    );
+    for (const name of ["ax_auto", "ax_flow"]) {
+      const props = obj(obj(tools.get(name)?.inputSchema).properties);
+      expect(obj(props.graph).type).toBe("boolean");
+      expect(obj(props.persistLabels).type).toBe("boolean");
+    }
+
+    const plan = await session.callTool(2, "ax_auto", {
+      goal: "click Login",
+      dryRun: true,
+      graph: false,
+      persistLabels: true,
+    });
+    expect(plan.isError).toBe(false);
+    expect(await session.end()).toBe(0);
   }, 20000);
 });
 
