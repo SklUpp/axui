@@ -124,10 +124,10 @@ function topLevelInteractiveGids(root: UiNode): string[] {
     for (const child of node.children) walk(child, interactiveAncestor || self);
   };
   walk(root, false);
-  return gids.sort();
+  return Array.from(new Set(gids)).sort();
 }
 
-function screenIdOf(tree: TreeInfo): string {
+export function screenIdOf(tree: TreeInfo): string {
   const gids = topLevelInteractiveGids(tree.root);
   return createHash("sha1")
     .update(`${tree.pkg}|${tree.activity}|${gids.join(",")}`)

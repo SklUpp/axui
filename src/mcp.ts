@@ -41,6 +41,7 @@ import { AmbiguousError, candidateViews, failureShotFile, findByKey, resolveCand
 import { exitCodeFor } from "./schema.ts";
 import { UsageError } from "./args.ts";
 import { buildScreen, type BriefNode } from "./screen.ts";
+import { destructiveIn } from "./safety.ts";
 import type {
   ActAction,
   ActArgs,
@@ -887,18 +888,6 @@ function treeChanges(raw: unknown): Record<string, unknown> {
     return sanitizeDeviceText(sid);
   });
   return { prevHash: sanitizeDeviceText(delta.prevHash), added, removed };
-}
-
-// Heuristic destructive-intent gate. Matches the words listed in docs/MCP.md.
-// Unicode lookarounds keep Cyrillic labels whole (\b is ASCII-only in JS).
-const DESTRUCTIVE_WORDS =
-  /(?<![\p{L}\p{M}\p{N}_])(?:delete|remove|uninstall|pay|send|transfer|format|reset|erase|wipe|purchase|buy|удалить|удаление|удали|стереть|очистить|сброс|сбросить|форматировать|оплатить|оплата|купить|перевести|перевод|отправить|отправка|деинсталлировать)(?![\p{L}\p{M}\p{N}_])/iu;
-
-function destructiveIn(...texts: (string | undefined)[]): string | undefined {
-  for (const text of texts) {
-    if (text !== undefined && DESTRUCTIVE_WORDS.test(text)) return text;
-  }
-  return undefined;
 }
 
 /** Raised when destructive intent needs explicit user confirmation. */

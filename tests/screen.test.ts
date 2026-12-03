@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildScreen, renderScreen, toBriefNode } from "../src/screen.ts";
+import { buildScreen, renderScreen, screenIdOf, toBriefNode } from "../src/screen.ts";
 import type { TreeInfo, UiNode } from "../src/types.ts";
 
 function node(p: Partial<UiNode> & { cls: string; key: string }, children: UiNode[] = []): UiNode {
@@ -97,6 +97,27 @@ describe("screenId", () => {
       node({ key: "0.1", gid: "b2", cls: "android.widget.ListView", scrollable: true }),
     ]);
     expect(buildScreen(tree(moved)).screenId).not.toBe(baseId);
+  });
+
+  test("repeating list rows preserve screenId across scroll", () => {
+    const rows = Array.from({ length: 4 }, (_, i) =>
+      node({
+        key: `0.1.${i}`,
+        gid: "row",
+        cls: "android.widget.LinearLayout",
+        clickable: true,
+        text: `Row ${i}`,
+        bounds: [0, i * 100, 1000, i * 100 + 90],
+      }),
+    );
+    const before = tree(rootWith([
+      node({ key: "0.1", gid: "list", cls: "android.widget.ListView", scrollable: true, bounds: [0, 0, 1000, 2000] }, rows),
+    ]));
+    const after = tree(rootWith([
+      node({ key: "0.1", gid: "list", cls: "android.widget.ListView", scrollable: true, bounds: [0, 0, 1000, 2000] }, rows.slice(1)),
+    ]));
+    expect(screenIdOf(after)).toBe(screenIdOf(before));
+    expect(buildScreen(after).screenId).toBe(buildScreen(before).screenId);
   });
 });
 
