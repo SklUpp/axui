@@ -999,6 +999,47 @@ describe("flow allowPermissions", () => {
     expect(blocked.result).toBe(1);
     expect(kept.dismissed).toBe(false);
   });
+
+  test("launch onWait stops before tapping when the HUD aborts", async () => {
+    class AbortedForeignClient extends BridgeClient {
+      taps = 0;
+
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+
+      override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+        if (op === "abort") return { ok: true, value: { aborted: true }, ms: 1 };
+        if (op === "hud") return { ok: true, value: { shown: true, expiresAt: Date.now() + 60_000 }, ms: 1 };
+        if (op === "launch") return { ok: true, value: { pkg: "com.termux", ms: 1 }, ms: 1 };
+        if (op === "tree") return { ok: true, value: permissionDialogTree(), ms: 1 };
+        if (op === "click") {
+          this.taps++;
+          const key = String((args as Record<string, unknown> | undefined)?.key ?? "");
+          return {
+            ok: true,
+            value: { clicked: { key, text: "Allow", bounds: [0, 0, 10, 10], byCoord: false } },
+            ms: 1,
+          };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    const client = new AbortedForeignClient();
+    const file = writeFlow({
+      steps: [
+        { launch: { app: "com.termux" } },
+        { log: "after" },
+      ],
+    });
+    const { result, output } = await withStdout(() =>
+      runFlow(client, file, { json: true, hud: true, allowPermissions: true }),
+    );
+    expect(result).toBe(1);
+    expect(client.taps).toBe(0);
+    const doc = JSON.parse(output.trim().split("\n").pop() ?? "{}") as Record<string, unknown>;
+    expect(doc.code).toBe("aborted");
+  });
 });
 
 test("guard failures surface as step warnings", async () => {
@@ -1052,6 +1093,27 @@ test("retry does not retry an AssertionError", async () => {
   const { result } = await withStdout(() => runFlow(client, file, { json: true }));
   expect(result).toBe(5);
   expect(client.calls).toBe(1);
+});
+
+test("flow launch clamps its step timeout to the whole-run deadline", async () => {
+  const seen: number[] = [];
+  class RecordingLaunchClient extends BridgeClient {
+    override async call<O extends OpName>(op: O, args?: OpArgs[O]): Promise<CommandResult> {
+      if (op === "launch") {
+        const timeout = (args as Record<string, unknown> | undefined)?.timeoutMs;
+        seen.push(typeof timeout === "number" ? timeout : -1);
+        return { ok: false, code: "timeout", error: "stop", ms: 1 };
+      }
+      return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+    }
+  }
+  const client = new RecordingLaunchClient({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+  const file = writeFlow({ steps: [{ launch: { app: "com.termux", timeoutMs: 58_000 } }] });
+  const { result } = await withStdout(() => runFlow(client, file, { json: true, timeoutMs: 100 }));
+  expect(result).toBe(4);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]).toBeGreaterThan(0);
+  expect(seen[0]).toBeLessThanOrEqual(100);
 });
 
 test("whole-run timeout aborts with exit 4 and cleans up", async () => {

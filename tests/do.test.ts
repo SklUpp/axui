@@ -1308,6 +1308,44 @@ describe("runDo task mode and viewport behavior", () => {
     expect(fired.device.clicks).toEqual([fired.logout.key]);
   });
 
+  test("a later segment's guard pass sees a dialog the first pass missed", async () => {
+    const open = uiNode({
+      cls: "android.widget.Button",
+      text: "Open dialog",
+      clickable: true,
+      bounds: [100, 200, 500, 300],
+    });
+    const allow = uiNode({
+      cls: "android.widget.Button",
+      text: "Allow",
+      clickable: true,
+      bounds: [100, 400, 500, 500],
+    });
+    let dialogOpen = false;
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [open])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onClick = (key) => {
+      if (key !== open.key || dialogOpen) return;
+      dialogOpen = true;
+      device.tree.root.children.push(allow);
+      indexKeys(device.tree.root);
+      device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Open dialog; wait 10",
+      guards: [{ sel: [{ text: "Allow" }], action: "click" }],
+      maxScroll: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(device.clicks).toEqual([open.key, allow.key]);
+    expect(result.warnings).toContain('guard: click "Allow"');
+  });
+
   test("scroll fallback prefers a vertical container over a horizontal strip", async () => {
     const horizontal = uiNode({
       cls: "android.widget.HorizontalScrollView",

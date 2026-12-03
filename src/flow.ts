@@ -906,43 +906,6 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   };
   /** Guard failures surface once, alongside permission grants. */
   const takeWarnings = (): string[] => [...guardWarnings.splice(0), ...recordGrants()];
-  /** Dismissed dialogs allowed per launch; reset by each launch call. */
-  let launchDismissals = 0;
-  const launchOnWait =
-    opts.allowPermissions === true || opts.allowDismiss !== false
-      ? async (tree: TreeInfo): Promise<boolean> => {
-          const permission = permissionTarget(tree);
-          if (permission !== null) {
-            if (opts.allowPermissions !== true) return false;
-            try {
-              const grant = await grantPermission(client, tree, permission);
-              (budgetState.grants ??= []).push(grant);
-              return true;
-            } catch (err) {
-              if (!(err instanceof OpError)) throw err;
-              return false;
-            }
-          }
-          if (opts.allowDismiss === false || isPermissionPackage(tree.pkg) || launchDismissals >= launchDismissCap) {
-            return false;
-          }
-          try {
-            return await dismissDialog(client, tree, () => {
-              launchDismissals++;
-            });
-          } catch (err) {
-            if (!(err instanceof OpError)) throw err;
-            return false;
-          }
-        }
-      : undefined;
-  const launchWithWait = (app: string, stepTimeoutMs?: number): Promise<LaunchResult> => {
-    launchDismissals = 0;
-    return launchApp(client, app, {
-      ...(stepTimeoutMs === undefined ? {} : { timeoutMs: stepTimeoutMs }),
-      ...(launchOnWait === undefined ? {} : { onWait: launchOnWait }),
-    });
-  };
   const completed: FlowStep[] = [];
   let exitCode = 0;
   const hud = opts.hud === true
@@ -987,6 +950,48 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     if (hud !== null && (hud.isAborted() || (await hud.check()))) throw new FlowAbort();
   };
 
+  /** Dismissed dialogs allowed per launch; reset by each launch call. */
+  let launchDismissals = 0;
+  const launchOnWait =
+    opts.allowPermissions === true || opts.allowDismiss !== false
+      ? async (tree: TreeInfo): Promise<boolean> => {
+          // A cancelled run must not keep tapping dialogs.
+          await checkAbortAsync();
+          const permission = permissionTarget(tree);
+          if (permission !== null) {
+            if (opts.allowPermissions !== true) return false;
+            try {
+              const grant = await grantPermission(client, tree, permission);
+              (budgetState.grants ??= []).push(grant);
+              return true;
+            } catch (err) {
+              if (!(err instanceof OpError)) throw err;
+              return false;
+            }
+          }
+          if (opts.allowDismiss === false || isPermissionPackage(tree.pkg) || launchDismissals >= launchDismissCap) {
+            return false;
+          }
+          try {
+            return await dismissDialog(client, tree, () => {
+              launchDismissals++;
+            });
+          } catch (err) {
+            if (!(err instanceof OpError)) throw err;
+            return false;
+          }
+        }
+      : undefined;
+  const launchWithWait = (app: string, stepTimeoutMs?: number): Promise<LaunchResult> => {
+    launchDismissals = 0;
+    const remaining = deadline === Number.POSITIVE_INFINITY ? undefined : Math.max(1, deadline - Date.now());
+    const launchTimeoutMs =
+      remaining === undefined ? stepTimeoutMs : Math.min(stepTimeoutMs ?? remaining, remaining);
+    return launchApp(client, app, {
+      ...(launchTimeoutMs === undefined ? {} : { timeoutMs: launchTimeoutMs }),
+      ...(launchOnWait === undefined ? {} : { onWait: launchOnWait }),
+    });
+  };
   const replay = async (): Promise<void> => {
     checkAborted();
     const candidates = [flow.app, ...completed.map((entry) => entry.launch?.app)];

@@ -122,7 +122,6 @@ export class GuardRunner {
   private readonly lastRun: (number | undefined)[];
   private readonly lookup: "tree" | "server";
   private readonly deadline: number;
-  private tree: TreeInfo | null = null;
 
   constructor(private readonly opts: GuardRunnerOptions) {
     this.lastRun = opts.guards.map(() => undefined);
@@ -144,18 +143,18 @@ export class GuardRunner {
     return this.opts.label ? this.opts.label(label) : JSON.stringify(label);
   }
 
-  private async find(guard: FlowGuard): Promise<NodeHandle | null> {
-    if (this.lookup === "server") {
-      if (this.opts.within !== undefined) {
-        return (await scopedEntries(this.opts.client, guard.sel, this.opts.within))[0] ?? null;
-      }
-      return selectorBuilder(this.opts.client, guard.sel).findOne();
-    }
-    const tree = (this.tree = this.tree ?? (await dumpTree(this.opts.client)));
+  private localMatch(tree: TreeInfo, guard: FlowGuard): NodeHandle | null {
     const within = this.opts.within;
     const entries = AxSelect.find(tree.root, guard.sel, { limit: 200 });
     const entry = within === undefined ? entries[0] : entries.find((hit) => nodeInScope(tree, hit.node, within));
     return entry === undefined ? null : new NodeHandle(this.opts.client, tree, entry.node);
+  }
+
+  private async serverMatch(guard: FlowGuard): Promise<NodeHandle | null> {
+    if (this.opts.within !== undefined) {
+      return (await scopedEntries(this.opts.client, guard.sel, this.opts.within))[0] ?? null;
+    }
+    return selectorBuilder(this.opts.client, guard.sel).findOne();
   }
 
   private async act(guard: FlowGuard, node: NodeHandle): Promise<void> {
@@ -176,6 +175,8 @@ export class GuardRunner {
 
   async run(): Promise<boolean> {
     const { guards, vars = {}, cooldownMs = 1000, fatal } = this.opts;
+    // Per-pass cache: every run() starts fresh, and a fired guard invalidates it.
+    let tree: TreeInfo | undefined;
     for (let i = 0; i < guards.length; i++) {
       this.checkDeadline();
       const guard = substitute(guards[i], vars) as FlowGuard;
@@ -185,7 +186,12 @@ export class GuardRunner {
 
       let found: NodeHandle | null;
       try {
-        found = await this.find(guard);
+        if (this.lookup === "tree") {
+          tree ??= await dumpTree(this.opts.client);
+          found = this.localMatch(tree, guard);
+        } else {
+          found = await this.serverMatch(guard);
+        }
       } catch (err) {
         if (err instanceof ApiError && err.code === "scope_not_found") throw err;
         if (this.lookup === "tree" || (fatal?.(err) ?? false)) throw err;
@@ -210,7 +216,7 @@ export class GuardRunner {
         this.opts.warn?.(`guard: ${guard.action} ${label} failed: ${err instanceof Error ? err.message : String(err)}`);
       }
       // A guard changed the screen: the next guard needs a fresh tree.
-      this.tree = null;
+      tree = undefined;
       if (this.opts.until !== undefined && (await this.opts.until())) return true;
     }
     return false;

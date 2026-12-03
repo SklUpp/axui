@@ -1558,17 +1558,37 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           }
           let verified = false;
           const selector: Selector | undefined = primary.selector;
+          const initialTree = located.tree;
           let carriedTree: TreeInfo | null = null;
           for (const [attemptIndex, choice] of choices.entries()) {
             if (Date.now() >= deadline) throw new DoAbort(4, `timeout during click ${JSON.stringify(query)}`, "timeout");
-            countAction();
-            const beforeTree = carriedTree ?? (await dumpTree(client));
+            const reused: TreeInfo | null = carriedTree;
+            const beforeTree: TreeInfo = reused ?? (await dumpTree(client));
             carriedTree = null;
+            let liveTarget = choice.target;
+            // A failed attempt may have moved the screen; revalidate the
+            // selector against the new tree before clicking an older plan.
+            if (reused !== null && reused.hash !== "" && reused.hash !== initialTree.hash) {
+              const matches = AxSelect.find(beforeTree.root, choice.selector, { limit: 2 }).filter(
+                (entry) => within === undefined || nodeInScope(beforeTree, entry.node, within),
+              );
+              if (matches.length === 0 || (matches.length > 1 && options.first !== true)) {
+                stepWarnings.push(
+                  `attempt ${attemptIndex + 1} skipped: selector no longer ${
+                    matches.length === 0 ? "present" : "unique"
+                  } after the screen changed`,
+                );
+                carriedTree = beforeTree;
+                continue;
+              }
+              liveTarget = matches[0]?.node;
+            }
+            countAction();
             const before = snapshot(beforeTree);
             const beforePresent = AxSelect.first(beforeTree.root, choice.selector) !== null;
             if (options.beforeAct !== undefined) {
               const liveNode =
-                (choice.target !== undefined ? findByKey(beforeTree.root, choice.target.key) : null) ??
+                liveTarget ??
                 (choice.selector.length === 0 ? null : AxSelect.first(beforeTree.root, choice.selector)?.node) ??
                 undefined;
               callBeforeAct({
@@ -1579,8 +1599,8 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
               });
             }
             try {
-              if (choice.target) {
-                await clickNode(client, choice.target, segment.action === "long", deadline);
+              if (liveTarget) {
+                await clickNode(client, liveTarget, segment.action === "long", deadline);
               } else {
                 await clickMatch(client, choice.selector, {
                   long: segment.action === "long",
