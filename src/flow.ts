@@ -565,53 +565,56 @@ function findFocusedEditable(node: UiNode): UiNode | null {
 
 /** Best-effort structural graph writer for flow steps; disabled means every method is a no-op. */
 interface FlowGraph {
-  remember(tree: TreeInfo | null | undefined): void;
-  /** Drops the cached pre-action screen after a step that may have changed it. */
+  /** Natural tree observed by the engine; resolves a pending action edge. */
+  observe(tree: TreeInfo | null | undefined): void;
+  /** Marks a successful action as awaiting its destination tree. */
+  action(step: GraphTransitionStep): void;
+  /** Drops the cached screen after a step that may have changed it without a tree. */
   forget(): void;
   peek(): TreeInfo | null;
   screen(tree: TreeInfo | null | undefined): void;
-  transition(step: GraphTransitionStep, after?: TreeInfo | null): Promise<void>;
-  flush(): Promise<void>;
+  flush(failed: boolean): Promise<void>;
 }
 
 function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: number): FlowGraph {
   if (opts.graph === false || process.env.AX_GRAPH === "0") {
     return {
-      remember() {},
+      observe() {},
+      action() {},
       forget() {},
       peek() {
         return null;
       },
       screen() {},
-      async transition() {},
       async flush() {},
     };
   }
+  const finite = Number.isFinite(deadline);
   const recorder = createGraphRecorder(client, {
     enabled: true,
     dir: opts.graphDir,
     persistLabels: opts.persistLabels,
-    ...(Number.isFinite(deadline) ? { deadline } : {}),
+    ...(finite ? { deadline } : {}),
     onWarn: (message) => process.stderr.write(`graph: ${message}\n`),
   });
   let last: TreeInfo | null = null;
+  let pending: { beforeTree: TreeInfo; step: GraphTransitionStep } | null = null;
   /** Serialized best-effort graph writes; never awaited on the action hot path. */
   let queue: Promise<void> = Promise.resolve();
   const enqueue = (work: () => Promise<unknown>): void => {
-    queue = queue.then(work).then(
-      () => undefined,
-      (err) => {
-        process.stderr.write(`graph: ${err instanceof Error ? err.message : String(err)}\n`);
-      },
-    );
+    queue = queue
+      .then(async () => {
+        if (finite && Date.now() >= deadline) return;
+        await work();
+      })
+      .then(
+        () => undefined,
+        (err) => {
+          process.stderr.write(`graph: ${err instanceof Error ? err.message : String(err)}\n`);
+        },
+      );
   };
-  const capture = async (): Promise<TreeInfo | null> => {
-    const remaining = Number.isFinite(deadline) ? deadline - Date.now() : undefined;
-    if (remaining !== undefined && remaining <= 150) {
-      last = null;
-      return null;
-    }
-    const capMs = remaining === undefined ? 400 : Math.min(400, Math.max(1, remaining - 100));
+  const captureWithin = async (capMs: number): Promise<TreeInfo | null> => {
     const signal = AbortSignal.timeout(capMs);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -621,57 +624,69 @@ function createFlowGraph(client: BridgeClient, opts: FlowOptions, deadline: numb
           timer = setTimeout(() => resolve(null), capMs);
         }),
       ]);
-      if (res === null || !res.ok) {
-        last = null;
-        return null;
-      }
-      if (Number.isFinite(deadline) && Date.now() >= deadline) {
-        last = null;
-        return null;
-      }
+      if (res === null || !res.ok) return null;
+      if (finite && Date.now() >= deadline) return null;
       return treeFromValue(res.value);
     } catch {
-      last = null;
       return null;
     } finally {
       if (timer !== undefined) clearTimeout(timer);
     }
   };
-  const remember = (tree: TreeInfo | null | undefined): void => {
-    if (tree) last = tree;
+  const observe = (tree: TreeInfo | null | undefined): void => {
+    if (!tree) {
+      last = null;
+      return;
+    }
+    const waiting = pending;
+    pending = null;
+    if (waiting !== null) enqueue(() => recorder.recordTransition(waiting.beforeTree, tree, waiting.step));
+    last = tree;
+  };
+  const action = (step: GraphTransitionStep): void => {
+    if (last === null) return;
+    pending = { beforeTree: last, step };
+    last = null;
   };
   const forget = (): void => {
     last = null;
   };
   const screen = (tree: TreeInfo | null | undefined): void => {
     if (!tree) return;
-    last = tree;
+    observe(tree);
     enqueue(() => recorder.recordScreen(tree));
   };
   return {
-    remember,
+    observe,
+    action,
     forget,
     peek: () => last,
     screen,
-    async transition(step, after) {
-      if (Number.isFinite(deadline) && Date.now() >= deadline) {
-        last = null;
+    async flush(failed) {
+      const before = finite ? deadline - Date.now() : undefined;
+      if (before !== undefined && before <= 0) {
+        pending = null;
         return;
       }
-      const before = last;
-      const afterTree = after ?? (await capture());
-      if (!afterTree) return;
-      if (Number.isFinite(deadline) && Date.now() >= deadline) {
-        last = null;
-        return;
+      if (pending !== null) {
+        if (!failed && (before === undefined || before > 400)) {
+          const capMs = before === undefined ? 300 : Math.min(300, before - 150);
+          const tree = await captureWithin(capMs);
+          if (tree !== null) observe(tree);
+          else {
+            pending = null;
+            last = null;
+          }
+        } else {
+          pending = null;
+        }
       }
-      enqueue(() => (before !== null ? recorder.recordTransition(before, afterTree, step) : recorder.recordScreen(afterTree)));
-      last = afterTree;
-    },
-    async flush() {
-      const remaining = Number.isFinite(deadline) ? deadline - Date.now() : undefined;
+      const remaining = finite ? deadline - Date.now() : undefined;
       if (remaining !== undefined && remaining <= 0) return;
-      const finish = queue.then(() => recorder.flush());
+      const finish = queue.then(async () => {
+        if (finite && Date.now() >= deadline) return;
+        await recorder.flush();
+      });
       if (remaining === undefined) {
         await finish;
         return;
@@ -742,11 +757,11 @@ async function executeStep(
     if (within !== undefined) {
       const found = await waitScoped(client, resolved.waitFor.sel, within, timeoutMs, true, abort);
       if (!found) throw new WaitTimeoutError(resolved.waitFor.sel, timeoutMs);
-      graph.remember(found.tree);
+      graph.observe(found.tree);
       return { key: found.key(), text: found.text() };
     }
     const found = await waitPresent(client, resolved.waitFor.sel, timeoutMs, abort);
-    graph.remember(found.tree);
+    graph.observe(found.tree);
     return { key: found.key(), text: found.text() };
   }
   if (resolved.waitGone) {
@@ -780,17 +795,16 @@ async function executeStep(
       step.onAmbiguous,
       within,
     );
-    const recordClick = (): Promise<void> =>
-      graph.transition({
-        action: click.long === true ? "long" : "click",
-        selector: click.sel,
-        target: stepTarget(resolved),
-        gid: found.node.gid,
-      });
+    const clickStep: GraphTransitionStep = {
+      action: click.long === true ? "long" : "click",
+      selector: click.sel,
+      target: stepTarget(resolved),
+      gid: found.node.gid,
+    };
     if (!verifyRequested) {
       const clicked = await found.click(click.long === true);
-      graph.remember(found.tree);
-      await recordClick();
+      graph.observe(found.tree);
+      graph.action(clickStep);
       return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
     }
     // The bridge caps verification near 55 s; clamp so callers can pass big numbers.
@@ -808,9 +822,10 @@ async function executeStep(
     if (click.verifyPkg !== undefined) verify.pkg = click.verifyPkg;
     if (scopedText && click.verifyGone === undefined && click.verifyPkg === undefined) {
       const clicked = await found.click(click.long === true);
-      graph.remember(found.tree);
+      graph.observe(found.tree);
+      graph.action(clickStep);
       try {
-        await waitScoped(
+        const landed = await waitScoped(
           client,
           [
             { textContains: click.verifyText },
@@ -823,14 +838,14 @@ async function executeStep(
           true,
           abort,
         );
+        if (landed) graph.observe(landed.tree);
       } catch (err) {
         if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
         throw err;
       }
-      await recordClick();
       return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord, verified: true };
     }
-    graph.remember(found.tree);
+    graph.observe(found.tree);
     const result = await act(client, {
       action: click.long === true ? "longClick" : "click",
       key: found.key(),
@@ -839,9 +854,10 @@ async function executeStep(
     });
     abort?.();
     if (!result.verified) throw new AssertionError("verification failed");
+    graph.action(clickStep);
     if (scopedText) {
       try {
-        await waitScoped(
+        const landed = await waitScoped(
           client,
           [
             { textContains: click.verifyText },
@@ -854,12 +870,12 @@ async function executeStep(
           true,
           abort,
         );
+        if (landed) graph.observe(landed.tree);
       } catch (err) {
         if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
         throw err;
       }
     }
-    await recordClick();
     return {
       key: result.acted.key,
       text: result.acted.text,
@@ -873,17 +889,19 @@ async function executeStep(
     const focusedTree = found === null ? graph.peek() : null;
     const focusedGid = focusedTree === null ? undefined : findFocusedEditable(focusedTree.root)?.gid;
     // Typed text is never passed to the graph: the action stores only the target gid.
-    const recordType = (gid: string | undefined): Promise<void> =>
-      graph.transition({ action: "type", ...(gid === undefined || gid === "" ? {} : { gid }) });
+    const typeStep = (gid: string | undefined): GraphTransitionStep => ({
+      action: "type",
+      ...(gid === undefined || gid === "" ? {} : { gid }),
+    });
     if (found) {
       await found.setText(resolved.type.text, resolved.type.clear === true);
-      graph.remember(found.tree);
-      await recordType(found.node.gid);
+      graph.observe(found.tree);
+      graph.action(typeStep(found.node.gid));
       return { key: found.key(), text: resolved.type.text };
     }
     const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
     if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
-    await recordType(focusedGid);
+    graph.action(typeStep(focusedGid));
     return { text: resolved.type.text };
   }
   if (resolved.swipe) {
@@ -891,13 +909,13 @@ async function executeStep(
     await api.swipe(x1, y1, x2, y2, ms);
     const direction =
       Math.abs(x2 - x1) > Math.abs(y2 - y1) ? (x2 < x1 ? "left" : "right") : y2 < y1 ? "forward" : "backward";
-    await graph.transition({ action: "swipe", target: direction });
+    graph.action({ action: "swipe", target: direction });
     return undefined;
   }
   if (resolved.key) {
     await api.key(resolved.key.name);
     if (resolved.key.name === "back" || resolved.key.name === "home") {
-      await graph.transition({ action: "key", target: resolved.key.name });
+      graph.action({ action: "key", target: resolved.key.name });
     } else {
       graph.forget();
     }
@@ -932,8 +950,14 @@ async function executeStep(
         } else await waitAbsent(client, assertion.sel, timeoutMs, abort);
       } else {
         try {
-          if (within !== undefined) await waitScoped(client, assertion.sel, within, timeoutMs, true, abort);
-          else await waitPresent(client, assertion.sel, timeoutMs, abort);
+          if (within !== undefined) {
+            const landed = await waitScoped(client, assertion.sel, within, timeoutMs, true, abort);
+            if (landed) graph.observe(landed.tree);
+            else graph.forget();
+          } else {
+            const landed = await waitPresent(client, assertion.sel, timeoutMs, abort);
+            graph.observe(landed.tree);
+          }
         } catch (err) {
           if (err instanceof WaitTimeoutError || (err instanceof ApiError && err.code === "timeout")) {
             throw new AssertionError(`expected node missing: ${JSON.stringify(assertion.sel)}`);
@@ -942,7 +966,6 @@ async function executeStep(
         }
       }
     }
-    graph.forget();
     return {
       ...(assertion.sel === undefined ? {} : { exists: assertion.gone !== true && assertion.exists !== false }),
       ...(assertion.pkg === undefined ? {} : { pkg: assertion.pkg }),
@@ -956,6 +979,7 @@ async function executeStep(
     }
     const sel = setVar.sel as Selector;
     const found = await resolveNode(client, sel, "wait", step.onAmbiguous, within);
+    graph.observe(found.tree);
     const field: FlowVarField = setVar.field ?? "text";
     const value =
       field === "text" ? found.text() : field === "desc" ? found.desc() : field === "id" ? found.id() : found.cls();
@@ -1106,10 +1130,12 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   const takeWarnings = (): string[] => [...guardWarnings.splice(0), ...recordGrants()];
   const completed: FlowStep[] = [];
   let exitCode = 0;
+  let failed = false;
   const hud = opts.hud === true
     ? new HudSession(client, { lock: opts.lock === true, signals: opts.hudSignals === true })
     : null;
   const abortedResult = (warnings: string[] = [], code = "aborted", message = "aborted by user"): number => {
+    failed = true;
     process.stderr.write(`${message}\n`);
     for (const warning of warnings) process.stderr.write(`  warning: ${warning}\n`);
     if (opts.json === true) {
@@ -1124,6 +1150,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     return 1;
   };
   const timeoutResult = (): number => {
+    failed = true;
     const message = `flow timed out after ${timeoutMs ?? 0}ms`;
     process.stderr.write(`timeout: ${message}\n`);
     if (opts.json === true) {
@@ -1346,6 +1373,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
           }
         }
         const code = stepExitCode(err);
+        failed = true;
         if (exitCode === 0) exitCode = code;
         if (step.onFail !== "continue" || (err instanceof OpError && err.code === "landed_other_pkg")) return exitCode;
       }
@@ -1353,8 +1381,11 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(takeWarnings());
     if (Date.now() >= deadline && exitCode === 0) return timeoutResult();
     return exitCode;
+  } catch (err) {
+    failed = true;
+    throw err;
   } finally {
-    await graph.flush();
+    await graph.flush(failed);
     await hud?.end();
   }
 }

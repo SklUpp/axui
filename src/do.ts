@@ -1257,7 +1257,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
   };
   const recordScreen = (tree: TreeInfo): void => {
     if (recorder === null) return;
-    enqueueGraph(() => recorder.recordScreen(tree));
+    enqueueGraph(() => {
+      if (Date.now() >= deadline) return Promise.resolve();
+      return recorder.recordScreen(tree);
+    });
   };
   const recordTransition = (
     beforeTree: TreeInfo,
@@ -1265,7 +1268,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
     step: Parameters<GraphRecorder["recordTransition"]>[2],
   ): void => {
     if (recorder === null) return;
-    enqueueGraph(() => recorder.recordTransition(beforeTree, afterTree, step));
+    enqueueGraph(() => {
+      if (Date.now() >= deadline) return Promise.resolve();
+      return recorder.recordTransition(beforeTree, afterTree, step);
+    });
   };
   const failureWarnings: string[] = [];
   /** A throwing beforeAct hook must reach the caller, not the retry ladder. */
@@ -2139,7 +2145,10 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       try {
         await Promise.race([
           graphQueue
-            .then(() => recorder.flush())
+            .then(() => {
+              if (Date.now() >= deadline) return true;
+              return recorder.flush();
+            })
             .then(
               () => undefined,
               (err) => {

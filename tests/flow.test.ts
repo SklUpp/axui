@@ -1510,7 +1510,13 @@ describe("flow graph edge accuracy and privacy", () => {
           new KeyGraphClient(),
           writeFlow({
             app: PKG,
-            steps: [{ launch: { app: PKG } }, { key: { name: "back" } }, { key: { name: "home" } }],
+            steps: [
+              { launch: { app: PKG } },
+              { key: { name: "back" } },
+              { waitFor: { sel: [{ id: "mid" }], timeoutMs: 1000 } },
+              { key: { name: "home" } },
+              { waitFor: { sel: [{ text: "End" }], timeoutMs: 1000 } },
+            ],
           }),
           { graphDir: backDir },
         ),
@@ -1710,15 +1716,14 @@ describe("graph capture isolation", () => {
       const result = await withStdout(() =>
         runFlow(
           new StalledCaptureClient(),
-          writeFlow({ steps: [{ click: { sel: [{ text: "Go" }] } }, { key: { name: "back" } }] }),
-          { graphDir: dir, timeoutMs: 3000 },
+          writeFlow({ steps: [{ click: { sel: [{ text: "Go" }] } }] }),
+          { graphDir: dir, timeoutMs: 1000 },
         ),
       );
       expect(result.result).toBe(0);
-      expect(Date.now() - started).toBeLessThan(3000);
-      const graph = JSON.parse(readFileSync(listGraphs(dir)[0]!.path, "utf8")) as GraphFile;
-      // The stalled capture cleared `last`, so `back` cannot claim a stale source screen.
-      expect(graph.edges.some((edge) => edge.action.kind === "key")).toBe(false);
+      expect(Date.now() - started).toBeLessThan(1000);
+      // The stalled closing capture was skipped/failed cleanly: no graph was written.
+      expect(listGraphs(dir)).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -1811,14 +1816,16 @@ describe("graph capture isolation", () => {
       }
     }
     try {
+      const captureStarted = Date.now();
       const capture = await withStdout(() =>
         runFlow(
           new StalledCaptureClient(),
-          writeFlow({ steps: [{ click: { sel: [{ text: "Go" }] } }, { sleep: 10 }] }),
-          { graphDir: captureDir, timeoutMs: 250 },
+          writeFlow({ steps: [{ click: { sel: [{ text: "Go" }] } }] }),
+          { graphDir: captureDir, timeoutMs: 500 },
         ),
       );
       expect(capture.result).toBe(0);
+      expect(Date.now() - captureStarted).toBeLessThan(500);
 
       const probe = await withStdout(() =>
         runFlow(
@@ -1839,6 +1846,38 @@ describe("graph capture isolation", () => {
       rmSync(captureDir, { recursive: true, force: true });
       rmSync(probeDir, { recursive: true, force: true });
       rmSync(doDir, { recursive: true, force: true });
+    }
+  }, 20000);
+
+  test("requests no tree after the last step under a tight deadline", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "axui-graph-noextra-"));
+    const screen = tree("n1", [node({ cls: "android.widget.TextView", text: "Ready", bounds: [0, 0, 100, 100] })]);
+    class CountingClient extends BridgeClient {
+      treeCalls = 0;
+      constructor() {
+        super({ url: "http://127.0.0.1:1", token: "0123456789abcdef" });
+      }
+      override async call<O extends OpName>(op: O): Promise<CommandResult> {
+        if (op === "tree") {
+          this.treeCalls += 1;
+          return { ok: true, value: screen, ms: 1 };
+        }
+        return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
+      }
+    }
+    try {
+      const client = new CountingClient();
+      const result = await withStdout(() =>
+        runFlow(client, writeFlow({ steps: [{ waitFor: { sel: [{ text: "Ready" }], timeoutMs: 100 } }] }), {
+          graphDir: dir,
+          timeoutMs: 250,
+        }),
+      );
+      expect(result.result).toBe(0);
+      // One recovery snapshot plus the step lookup; the graph must add none.
+      expect(client.treeCalls).toBe(2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   }, 20000);
 });
