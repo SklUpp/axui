@@ -1008,66 +1008,73 @@ final class Actions {
             }
         };
 
-        // AccessibilityService.takeScreenshot(int, Executor, TakeScreenshotCallback)
-        // is asynchronous and returns void on API 30+.
+        boolean hidBadge = service.setBadgeHiddenForScreenshot(true);
         try {
-            service.takeScreenshot(Display.DEFAULT_DISPLAY, direct,
-                    new AccessibilityService.TakeScreenshotCallback() {
-                        @Override
-                        public void onSuccess(AccessibilityService.ScreenshotResult result) {
-                            HardwareBuffer buffer = null;
-                            try {
-                                buffer = result.getHardwareBuffer();
-                                if (buffer == null) {
-                                    error[0] = "empty screenshot";
-                                    return;
-                                }
-                                Bitmap raw = Bitmap.wrapHardwareBuffer(
-                                        buffer, result.getColorSpace());
-                                if (raw == null) {
-                                    error[0] = "cannot read screenshot";
-                                    return;
-                                }
-                                Bitmap copy = raw.copy(Bitmap.Config.ARGB_8888, false);
-                                if (copy == null) {
-                                    error[0] = "cannot copy screenshot";
-                                    return;
-                                }
-                                shot[0] = copy;
-                            } catch (Exception e) {
-                                error[0] = message(e);
-                            } finally {
-                                if (buffer != null) {
-                                    try {
-                                        buffer.close();
-                                    } catch (Exception ignored) {
-                                        // Already invalidated.
+            // AccessibilityService.takeScreenshot(int, Executor, TakeScreenshotCallback)
+            // is asynchronous and returns void on API 30+.
+            try {
+                service.takeScreenshot(Display.DEFAULT_DISPLAY, direct,
+                        new AccessibilityService.TakeScreenshotCallback() {
+                            @Override
+                            public void onSuccess(AccessibilityService.ScreenshotResult result) {
+                                HardwareBuffer buffer = null;
+                                try {
+                                    buffer = result.getHardwareBuffer();
+                                    if (buffer == null) {
+                                        error[0] = "empty screenshot";
+                                        return;
                                     }
+                                    Bitmap raw = Bitmap.wrapHardwareBuffer(
+                                            buffer, result.getColorSpace());
+                                    if (raw == null) {
+                                        error[0] = "cannot read screenshot";
+                                        return;
+                                    }
+                                    Bitmap copy = raw.copy(Bitmap.Config.ARGB_8888, false);
+                                    if (copy == null) {
+                                        error[0] = "cannot copy screenshot";
+                                        return;
+                                    }
+                                    shot[0] = copy;
+                                } catch (Exception e) {
+                                    error[0] = message(e);
+                                } finally {
+                                    if (buffer != null) {
+                                        try {
+                                            buffer.close();
+                                        } catch (Exception ignored) {
+                                            // Already invalidated.
+                                        }
+                                    }
+                                    latch.countDown();
                                 }
+                            }
+
+                            @Override
+                            public void onFailure(int errorCode) {
+                                error[0] = "screenshot error " + errorCode;
                                 latch.countDown();
                             }
-                        }
-
-                        @Override
-                        public void onFailure(int errorCode) {
-                            error[0] = "screenshot error " + errorCode;
-                            latch.countDown();
-                        }
-                    });
-        } catch (SecurityException e) {
-            return Result.fail("permission", message(e));
-        } catch (IllegalStateException e) {
-            return Result.fail("unsupported", "screenshot unavailable: " + message(e));
-        } catch (RuntimeException e) {
-            return Result.fail("device_error", message(e));
-        }
-        try {
-            if (!latch.await(10L, TimeUnit.SECONDS)) {
-                return Result.fail("timeout", "screenshot timed out", 504);
+                        });
+            } catch (SecurityException e) {
+                return Result.fail("permission", message(e));
+            } catch (IllegalStateException e) {
+                return Result.fail("unsupported", "screenshot unavailable: " + message(e));
+            } catch (RuntimeException e) {
+                return Result.fail("device_error", message(e));
             }
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return Result.fail("device_error", "interrupted");
+            try {
+                if (!latch.await(10L, TimeUnit.SECONDS)) {
+                    return Result.fail("timeout", "screenshot timed out", 504);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return Result.fail("device_error", "interrupted");
+            }
+        } finally {
+            if (hidBadge) {
+                service.setBadgeHiddenForScreenshot(false);
+            }
         }
         Bitmap bitmap = shot[0];
         if (bitmap == null) {
@@ -1606,18 +1613,20 @@ final class Actions {
         boolean explicitContainer = nonEmpty(key) || nonEmpty(sid);
         boolean vertical = !"left".equals(direction) && !"right".equals(direction);
         int scrolls = 0;
+        AccessibilityNodeInfo root = windowRoot(windowId);
+        if (root == null) {
+            return Result.fail("device_error", "no active window");
+        }
+        AccessibilityNodeInfo explicitNode = null;
+        AccessibilityNodeInfo targetContainer = null;
+        if (explicitContainer) {
+            explicitNode = nonEmpty(sid) ? UiTree.findBySid(root, sid) : UiTree.resolve(root, key);
+            if (explicitNode == null) {
+                return Result.fail("stale_key", "target node no longer exists", 409);
+            }
+            targetContainer = scrollContainer(root, explicitNode, vertical);
+        }
         for (;;) {
-            AccessibilityNodeInfo root = windowRoot(windowId);
-            if (root == null) {
-                return Result.fail("device_error", "no active window");
-            }
-            AccessibilityNodeInfo explicitNode = null;
-            if (explicitContainer) {
-                explicitNode = nonEmpty(sid) ? UiTree.findBySid(root, sid) : UiTree.resolve(root, key);
-                if (explicitNode == null) {
-                    return Result.fail("stale_key", "target node no longer exists", 409);
-                }
-            }
             AccessibilityNodeInfo match = UiTree.findFirstMatch(root, text, textContains, desc,
                     descContains, id);
             if (match != null) {
@@ -1627,21 +1636,56 @@ final class Actions {
             if (scrolls >= maxScrolls) {
                 break;
             }
-            AccessibilityNodeInfo container = scrollContainer(root, explicitNode, vertical);
-            if (container == null) {
+            AccessibilityNodeInfo.AccessibilityAction action = scrollAction(direction);
+            if (action == null) {
                 break;
             }
-            AccessibilityNodeInfo.AccessibilityAction action = scrollAction(direction);
-            if (action == null || !container.performAction(action.getId())) {
-                break;
+            AccessibilityNodeInfo container = explicitContainer
+                    ? targetContainer
+                    : scrollContainer(root, null, vertical);
+            if (container == null || !performScroll(container, action)) {
+                // A recycled container is expected once the first scroll shifts
+                // the bounds: refresh the tree and re-resolve it exactly once.
+                AccessibilityNodeInfo freshRoot = windowRoot(windowId);
+                if (freshRoot == null) {
+                    return Result.fail("device_error", "no active window");
+                }
+                root = freshRoot;
+                AccessibilityNodeInfo refreshed = explicitContainer
+                        ? (nonEmpty(sid) ? UiTree.findBySid(root, sid) : UiTree.resolve(root, key))
+                        : null;
+                if (explicitContainer && refreshed == null) {
+                    return Result.fail("stale_key", "target node no longer exists", 409);
+                }
+                AccessibilityNodeInfo retry = scrollContainer(root, refreshed, vertical);
+                if (retry == null || !performScroll(retry, action)) {
+                    break;
+                }
+                if (explicitContainer) {
+                    targetContainer = retry;
+                }
             }
             scrolls++;
-            // Let layout settle before the next match check.
+            // Let layout settle before the next match check, then re-read the
+            // tree so findFirstMatch always runs against post-scroll bounds.
             if (idleWait(350L, 80L, windowId) == null) {
                 return Result.fail("timeout", "scrollUntil interrupted", 504);
             }
+            root = windowRoot(windowId);
+            if (root == null) {
+                return Result.fail("device_error", "no active window");
+            }
         }
         return Result.ok(scrollUntilValue(false, scrolls, null));
+    }
+
+    private static boolean performScroll(AccessibilityNodeInfo node,
+                                         AccessibilityNodeInfo.AccessibilityAction action) {
+        try {
+            return node.performAction(action.getId());
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     private static boolean nonEmpty(String value) {

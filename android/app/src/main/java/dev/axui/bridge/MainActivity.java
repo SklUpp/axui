@@ -10,6 +10,7 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -58,6 +59,7 @@ public final class MainActivity extends Activity {
     private TextView statusView;
     private TextView overlayView;
     private TextView lockView;
+    private Button badgeButton;
     private TextView tokenView;
     private LinearLayout fixtures;
     private TextView nestedResult;
@@ -87,7 +89,24 @@ public final class MainActivity extends Activity {
             requestPermissions(new String[] {Manifest.permission.POST_NOTIFICATIONS},
                     REQUEST_NOTIFICATIONS);
         } catch (RuntimeException e) {
-            // No activity result handler: a failure here only hides the notification.
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions,
+                                           int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQUEST_NOTIFICATIONS
+                || grantResults.length == 0
+                || grantResults[0] != PackageManager.PERMISSION_GRANTED
+                || AxService.get() == null) {
+            return;
+        }
+        try {
+            startService(new Intent(this, AxService.class)
+                    .setAction(AxService.ACTION_REPOST));
+        } catch (RuntimeException e) {
+            // Best effort: the ongoing notification returns on the next start.
         }
     }
 
@@ -190,6 +209,27 @@ public final class MainActivity extends Activity {
             }
         });
         add(unlockButton, 6);
+
+        badgeButton = new Button(this);
+        badgeButton.setAllCaps(false);
+        badgeButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View view) {
+                boolean next = !badgeEnabled();
+                prefs().edit().putBoolean(AxService.PREF_FLOATING_BADGE, next).apply();
+                setBadgeLabel();
+                AxService service = AxService.get();
+                if (service == null) {
+                    return;
+                }
+                Intent intent = new Intent(AxService.ACTION_SET_BADGE);
+                intent.putExtra(AxService.EXTRA_BADGE_ENABLED, next);
+                intent.setPackage(getPackageName());
+                sendBroadcast(intent, AxService.CONTROL_PERMISSION);
+            }
+        });
+        add(badgeButton, 6);
+        setBadgeLabel();
 
         Button settings = new Button(this);
         settings.setAllCaps(false);
@@ -579,6 +619,25 @@ public final class MainActivity extends Activity {
         setStatusText(lockView,
                 locked ? "Input: locked" : "Input: not locked",
                 locked ? LOCKED : MUTED);
+        setBadgeLabel();
+    }
+
+    private void setBadgeLabel() {
+        if (badgeButton == null) {
+            return;
+        }
+        String label = badgeEnabled() ? "Floating badge: On" : "Floating badge: Off";
+        if (!TextUtils.equals(badgeButton.getText(), label)) {
+            badgeButton.setText(label);
+        }
+    }
+
+    private boolean badgeEnabled() {
+        return prefs().getBoolean(AxService.PREF_FLOATING_BADGE, false);
+    }
+
+    private SharedPreferences prefs() {
+        return getSharedPreferences(AxService.PREFS_NAME, Context.MODE_PRIVATE);
     }
 
     private static void setStatusText(TextView view, CharSequence text, int color) {

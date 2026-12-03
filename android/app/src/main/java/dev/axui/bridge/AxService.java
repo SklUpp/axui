@@ -10,6 +10,7 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.SharedPreferences;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
@@ -39,7 +40,12 @@ public final class AxService extends AccessibilityService {
     private static final String TAG = "axbridge";
     private static final long UI_COALESCE_MS = 250L;
     private static final long INPUT_DEDUPE_MS = 150L;
-    private static final String CHANNEL_ID = "axbridge";
+    private static final String CHANNEL_ID = "axbridge_status";
+    /** Legacy channel id from older builds; removed on startup. */
+    private static final String LEGACY_CHANNEL_ID = "axbridge";
+    /** SharedPreferences shared with TokenStore, Hud and MainActivity. */
+    static final String PREFS_NAME = "axbridge";
+    static final String PREF_FLOATING_BADGE = "floating_badge";
     private static final int NOTIFICATION_ID = 1;
     /** Notification action: same shutdown as the `disable` op. */
     static final String ACTION_STOP = "dev.axui.bridge.STOP";
@@ -51,6 +57,11 @@ public final class AxService extends AccessibilityService {
     static final String ACTION_LOCK_INPUT = "dev.axui.bridge.LOCK_INPUT";
     /** App-scoped broadcast from MainActivity: remove the input lock. */
     static final String ACTION_UNLOCK_INPUT = "dev.axui.bridge.UNLOCK_INPUT";
+    /** App-scoped broadcast from MainActivity: toggle the floating badge. */
+    static final String ACTION_SET_BADGE = "dev.axui.bridge.SET_BADGE";
+    static final String EXTRA_BADGE_ENABLED = "enabled";
+    /** Notification deleteIntent: repost after a vendor ROM or swipe dismissal. */
+    static final String ACTION_REPOST = "dev.axui.bridge.REPOST";
     private static final long LOCK_ACTION_TIMEOUT_MS = 60000L;
     /** Signature permission guarding the in-app control broadcasts. */
     static final String CONTROL_PERMISSION = "dev.axui.bridge.permission.CONTROL";
@@ -156,6 +167,14 @@ public final class AxService extends AccessibilityService {
         eventInfo = null;
         overlayLock = new OverlayLock(this);
         hud = new Hud(this);
+        try {
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+            if (prefs.getBoolean(PREF_FLOATING_BADGE, false)) {
+                hud.setPersistent(true);
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot restore the floating badge", e);
+        }
         aborted = false;
         registerControlReceiver();
         startedAt = System.currentTimeMillis();
@@ -205,6 +224,10 @@ public final class AxService extends AccessibilityService {
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        Hud current = hud;
+        if (current != null) {
+            current.onConfigurationChanged();
+        }
         emitConfiguration();
     }
 
@@ -235,6 +258,10 @@ public final class AxService extends AccessibilityService {
             @Override
             public void onDisplayChanged(int displayId) {
                 if (displayId == Display.DEFAULT_DISPLAY) {
+                    Hud current = hud;
+                    if (current != null) {
+                        current.onConfigurationChanged();
+                    }
                     emitConfiguration();
                 }
             }
@@ -491,6 +518,8 @@ public final class AxService extends AccessibilityService {
                 applyLock(LOCK_ACTION_TIMEOUT_MS);
             } else if (ACTION_STOP.equals(action)) {
                 stopBridge();
+            } else if (ACTION_REPOST.equals(action)) {
+                repostForeground();
             }
         }
         return START_NOT_STICKY;
@@ -532,20 +561,38 @@ public final class AxService extends AccessibilityService {
         try {
             NotificationManager manager =
                     (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager != null && manager.getNotificationChannel(CHANNEL_ID) == null) {
-                NotificationChannel channel = new NotificationChannel(
-                        CHANNEL_ID, "axbridge", NotificationManager.IMPORTANCE_LOW);
-                channel.setDescription("Accessibility bridge connection status");
-                channel.setSound(null, null);
-                channel.enableVibration(false);
-                channel.setShowBadge(false);
-                manager.createNotificationChannel(channel);
+            if (manager != null) {
+                // Older builds used IMPORTANCE_LOW on "axbridge"; MIUI and
+                // Android 14+ hide that, so switch to a default-importance
+                // channel and drop the legacy one.
+                manager.deleteNotificationChannel(LEGACY_CHANNEL_ID);
+                if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                    NotificationChannel channel = new NotificationChannel(
+                            CHANNEL_ID, "axbridge", NotificationManager.IMPORTANCE_DEFAULT);
+                    channel.setDescription("Accessibility bridge connection status");
+                    channel.setSound(null, null);
+                    channel.enableVibration(false);
+                    channel.setShowBadge(false);
+                    manager.createNotificationChannel(channel);
+                }
             }
             startForeground(NOTIFICATION_ID, buildNotification());
             foreground = true;
             Log.i(TAG, "foreground notification posted");
         } catch (RuntimeException e) {
             Log.e(TAG, "cannot enter foreground", e);
+        }
+    }
+
+    /** Re-posts the ongoing notification after a vendor ROM or swipe dismissal. */
+    private void repostForeground() {
+        if (!accepting || !foreground) {
+            return;
+        }
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "cannot repost the foreground notification", e);
         }
     }
 
@@ -572,26 +619,35 @@ public final class AxService extends AccessibilityService {
         Intent lock = new Intent(this, AxService.class).setAction(ACTION_LOCK);
         PendingIntent lockIntent = PendingIntent.getService(this, 3, lock,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Intent repost = new Intent(this, AxService.class).setAction(ACTION_REPOST);
+        PendingIntent repostIntent = PendingIntent.getService(this, 4, repost,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_sync)
                 .setContentTitle("axbridge")
                 .setContentText(locked
                         ? "Input locked — automation running"
                         : "Accessibility bridge connected")
-                .setContentIntent(content);
-        builder.addAction(new Notification.Action.Builder(
-                android.R.drawable.ic_lock_lock,
-                locked ? "Unlock" : "Lock 1 min",
-                locked ? unlockIntent : lockIntent).build());
-        return builder
-                .addAction(new Notification.Action.Builder(
-                        android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent).build())
+                .setContentIntent(content)
+                .setDeleteIntent(repostIntent)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setCategory(Notification.CATEGORY_SERVICE)
-                .setPriority(Notification.PRIORITY_LOW)
+                .setPriority(Notification.PRIORITY_DEFAULT);
+        if (Build.VERSION.SDK_INT >= 31) {
+            builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+        }
+        builder.addAction(new Notification.Action.Builder(
+                android.R.drawable.ic_lock_lock,
+                locked ? "Unlock" : "Lock 1 min",
+                locked ? unlockIntent : lockIntent).build());
+        Notification notification = builder
+                .addAction(new Notification.Action.Builder(
+                        android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent).build())
                 .build();
+        notification.flags |= Notification.FLAG_NO_CLEAR | Notification.FLAG_ONGOING_EVENT;
+        return notification;
     }
 
     /**
@@ -612,12 +668,23 @@ public final class AxService extends AccessibilityService {
                     applyLock(LOCK_ACTION_TIMEOUT_MS);
                 } else if (ACTION_UNLOCK_INPUT.equals(action)) {
                     unlockInput();
+                } else if (ACTION_SET_BADGE.equals(action)) {
+                    Hud current = hud;
+                    if (current != null) {
+                        try {
+                            current.setPersistent(
+                                    intent.getBooleanExtra(EXTRA_BADGE_ENABLED, false));
+                        } catch (RuntimeException e) {
+                            Log.w(TAG, "cannot toggle the floating badge", e);
+                        }
+                    }
                 }
             }
         };
         IntentFilter filter = new IntentFilter();
         filter.addAction(ACTION_LOCK_INPUT);
         filter.addAction(ACTION_UNLOCK_INPUT);
+        filter.addAction(ACTION_SET_BADGE);
         try {
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(receiver, filter, CONTROL_PERMISSION, null,
@@ -885,6 +952,15 @@ public final class AxService extends AccessibilityService {
         return current.apply(on, text, timeoutMs);
     }
 
+    /**
+     * Hides the overlay for a screenshot; returns true only when a visible
+     * overlay was hidden and must be restored afterwards.
+     */
+    boolean setBadgeHiddenForScreenshot(boolean hidden) {
+        Hud current = hud;
+        return current != null && current.setHiddenForScreenshot(hidden);
+    }
+
     /** Reports the abort flag, or clears it with `clear:true`. */
     JSONObject abortOp(Boolean clear) {
         if (Boolean.TRUE.equals(clear)) {
@@ -920,7 +996,9 @@ public final class AxService extends AccessibilityService {
         Hud current = hud;
         if (current != null && current.isShown()) {
             aborted = true;
-            current.remove();
+            // Collapse to the persistent badge when enabled; removes the
+            // window only when the badge is off.
+            current.apply(Boolean.FALSE, null, 0L);
         }
     }
 
@@ -942,6 +1020,10 @@ public final class AxService extends AccessibilityService {
         lockShown = locked;
         lastActivityAt = System.currentTimeMillis();
         updateEventMode();
+        Hud current = hud;
+        if (current != null) {
+            current.onLockChanged(locked);
+        }
         if (!foreground) {
             return;
         }
