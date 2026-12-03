@@ -807,10 +807,16 @@ async function executeStep(
       gid: found.node.gid,
     });
     if (!verifyRequested) {
-      const clicked = await found.click(click.long === true);
-      graph.observe(found.tree);
-      graph.action(clickStep());
-      return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
+      let staged = false;
+      try {
+        const clicked = await found.click(click.long === true);
+        graph.observe(found.tree);
+        graph.action(clickStep());
+        staged = true;
+        return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord };
+      } finally {
+        if (!staged) graph.forget();
+      }
     }
     // The bridge caps verification near 55 s; clamp so callers can pass big numbers.
     const verifyTimeout = Math.min(Math.max(click.timeoutMs ?? 3000, 0), 55000);
@@ -826,70 +832,82 @@ async function executeStep(
     if (click.verifyText !== undefined && !scopedText) verify.appearText = click.verifyText;
     if (click.verifyPkg !== undefined) verify.pkg = click.verifyPkg;
     if (scopedText && click.verifyGone === undefined && click.verifyPkg === undefined) {
-      const clicked = await found.click(click.long === true);
+      let staged = false;
+      try {
+        const clicked = await found.click(click.long === true);
+        graph.observe(found.tree);
+        try {
+          const landed = await waitScoped(
+            client,
+            [
+              { textContains: click.verifyText },
+              { descContains: click.verifyText },
+              { idContains: click.verifyText },
+              { clsContains: click.verifyText },
+            ],
+            within,
+            verifyTimeout,
+            true,
+            abort,
+          );
+          // Stage the edge only after verification passes, then close it on the landed tree.
+          graph.action(clickStep());
+          if (landed) graph.observe(landed.tree);
+        } catch (err) {
+          if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
+          throw err;
+        }
+        staged = true;
+        return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord, verified: true };
+      } finally {
+        if (!staged) graph.forget();
+      }
+    }
+    let staged = false;
+    try {
       graph.observe(found.tree);
-      try {
-        const landed = await waitScoped(
-          client,
-          [
-            { textContains: click.verifyText },
-            { descContains: click.verifyText },
-            { idContains: click.verifyText },
-            { clsContains: click.verifyText },
-          ],
-          within,
-          verifyTimeout,
-          true,
-          abort,
-        );
-        // Stage the edge only after verification passes, then close it on the landed tree.
-        graph.action(clickStep());
-        if (landed) graph.observe(landed.tree);
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
-        throw err;
+      const result = await act(client, {
+        action: click.long === true ? "longClick" : "click",
+        key: found.key(),
+        expect: expectOf(found.node),
+        verify,
+      });
+      abort?.();
+      if (!result.verified) throw new AssertionError("verification failed");
+      let landed: NodeHandle | null = null;
+      if (scopedText) {
+        try {
+          landed = await waitScoped(
+            client,
+            [
+              { textContains: click.verifyText },
+              { descContains: click.verifyText },
+              { idContains: click.verifyText },
+              { clsContains: click.verifyText },
+            ],
+            within,
+            verifyTimeout,
+            true,
+            abort,
+          );
+        } catch (err) {
+          if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
+          throw err;
+        }
       }
-      return { key: clicked.key, text: clicked.text, byCoord: clicked.byCoord, verified: true };
+      // Stage only after every verification passed, then close on the verified tree.
+      graph.action(clickStep());
+      if (landed !== null) graph.observe(landed.tree);
+      staged = true;
+      return {
+        key: result.acted.key,
+        text: result.acted.text,
+        byCoord: result.acted.byCoord,
+        verified: true,
+      };
+    } finally {
+      if (!staged) graph.forget();
     }
-    graph.observe(found.tree);
-    const result = await act(client, {
-      action: click.long === true ? "longClick" : "click",
-      key: found.key(),
-      expect: expectOf(found.node),
-      verify,
-    });
-    abort?.();
-    if (!result.verified) throw new AssertionError("verification failed");
-    let landed: NodeHandle | null = null;
-    if (scopedText) {
-      try {
-        landed = await waitScoped(
-          client,
-          [
-            { textContains: click.verifyText },
-            { descContains: click.verifyText },
-            { idContains: click.verifyText },
-            { clsContains: click.verifyText },
-          ],
-          within,
-          verifyTimeout,
-          true,
-          abort,
-        );
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "timeout") throw new AssertionError("verification failed");
-        throw err;
-      }
-    }
-    // Stage only after every verification passed, then close on the verified tree.
-    graph.action(clickStep());
-    if (landed !== null) graph.observe(landed.tree);
-    return {
-      key: result.acted.key,
-      text: result.acted.text,
-      byCoord: result.acted.byCoord,
-      verified: true,
-    };
   }
   if (resolved.type) {
     const found = await locateTypingTarget(client, resolved.type, step.onAmbiguous, within);
@@ -902,32 +920,56 @@ async function executeStep(
       ...(gid === undefined || gid === "" ? {} : { gid }),
     });
     if (found) {
-      await found.setText(resolved.type.text, resolved.type.clear === true);
-      graph.observe(found.tree);
-      graph.action(typeStep(found.node.gid));
-      return { key: found.key(), text: resolved.type.text };
+      let staged = false;
+      try {
+        await found.setText(resolved.type.text, resolved.type.clear === true);
+        graph.observe(found.tree);
+        graph.action(typeStep(found.node.gid));
+        staged = true;
+        return { key: found.key(), text: resolved.type.text };
+      } finally {
+        if (!staged) graph.forget();
+      }
     }
-    const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
-    if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
-    graph.action(typeStep(focusedGid));
-    return { text: resolved.type.text };
+    let staged = false;
+    try {
+      const res = await client.call("setText", { text: resolved.type.text, clear: resolved.type.clear });
+      if (!res.ok) throw new ApiError(res.error ?? "setText failed", res.code ?? "device_error");
+      graph.action(typeStep(focusedGid));
+      staged = true;
+      return { text: resolved.type.text };
+    } finally {
+      if (!staged) graph.forget();
+    }
   }
   if (resolved.swipe) {
     const { x1, y1, x2, y2, ms } = resolved.swipe;
-    await api.swipe(x1, y1, x2, y2, ms);
     const direction =
       Math.abs(x2 - x1) > Math.abs(y2 - y1) ? (x2 < x1 ? "left" : "right") : y2 < y1 ? "forward" : "backward";
-    graph.action({ action: "swipe", target: direction });
-    return undefined;
+    let staged = false;
+    try {
+      await api.swipe(x1, y1, x2, y2, ms);
+      graph.action({ action: "swipe", target: direction });
+      staged = true;
+      return undefined;
+    } finally {
+      if (!staged) graph.forget();
+    }
   }
   if (resolved.key) {
-    await api.key(resolved.key.name);
-    if (resolved.key.name === "back" || resolved.key.name === "home") {
-      graph.action({ action: "key", target: resolved.key.name });
-    } else {
-      graph.forget();
+    let staged = false;
+    try {
+      await api.key(resolved.key.name);
+      if (resolved.key.name === "back" || resolved.key.name === "home") {
+        graph.action({ action: "key", target: resolved.key.name });
+      } else {
+        graph.forget();
+      }
+      staged = true;
+      return { name: resolved.key.name };
+    } finally {
+      if (!staged) graph.forget();
     }
-    return { name: resolved.key.name };
   }
   if (resolved.assertApp) {
     const current = await api.currentPackage();

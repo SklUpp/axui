@@ -1606,6 +1606,7 @@ describe("flow graph edge accuracy and privacy", () => {
         if (op === "idle") return { ok: true, value: { stable: true, hash: screen.hash, waitedMs: 0 }, ms: 1 };
         if (op === "tree") return { ok: true, value: screen, ms: 1 };
         if (op === "click") return { ok: true, value: { clicked: { key: "0.0", text: "Go", bounds: [0, 0, 100, 100], byCoord: false } }, ms: 1 };
+        if (op === "key") return { ok: true, value: { name: "back" }, ms: 1 };
         return { ok: false, code: "unsupported", error: `unexpected op ${op}`, ms: 0 };
       }
     }
@@ -1626,6 +1627,7 @@ describe("flow graph edge accuracy and privacy", () => {
                 onFail: "continue",
                 recover: false,
               },
+              { key: { name: "back" } },
               { waitFor: { sel: [{ text: "Go" }], timeoutMs: 200 } },
             ],
           }),
