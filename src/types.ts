@@ -519,6 +519,17 @@ export interface FlowStep {
     timeoutMs?: number;
   };
   type?: { sel?: Selector; key?: string; text: string; clear?: boolean };
+  scrollUntil?: {
+    direction?: 'up' | 'down' | 'left' | 'right' | ScrollDirection;
+    maxScrolls?: number;
+    sel?: Selector;
+    text?: string;
+    textContains?: string;
+    desc?: string;
+    descContains?: string;
+    id?: string;
+    container?: Selector;
+  };
   swipe?: { x1: number; y1: number; x2: number; y2: number; ms?: number };
   key?: { name: KeyName };
   assert?: { sel?: Selector; exists?: boolean; gone?: boolean; pkg?: string; timeoutMs?: number };
