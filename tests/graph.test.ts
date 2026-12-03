@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { BridgeClient } from "../src/client.ts";
@@ -866,6 +866,50 @@ describe("storage hardening", () => {
     chmodSync(group, 0o775);
     mkdirSync(leaf, { mode: 0o700 });
     expect(() => saveGraph(emptyGraph(), { dir: leaf })).toThrow(/group|unsafe/);
+  });
+
+  test("prune preserves labels saved with persistLabels", () => {
+    const dir = tempDir();
+    const graph = emptyGraph();
+    const first = screen("s1", Date.now(), ["Keep"]);
+    first.nodes = [
+      {
+        gid: "keep",
+        role: "button",
+        cls: "android.widget.Button",
+        id: "keep",
+        clickable: true,
+        longClickable: false,
+        scrollable: false,
+        editable: false,
+        depth: 0,
+        label: "Keep",
+      },
+    ];
+    graph.screens.push(first, screen("s2", Date.now()));
+    graph.edges.push({
+      from: "s1",
+      to: "s2",
+      action: { kind: "click", gid: "keep" },
+      seen: 1,
+      ok: 1,
+      lastSeen: Date.now(),
+    });
+    saveGraph(graph, { dir, persistLabels: true });
+    pruneGraphs({ dir, olderThanMs: 60_000 });
+    const loaded = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(loaded.screens.find((entry) => entry.id === "s1")?.labels).toEqual(["Keep"]);
+    expect(loaded.screens.find((entry) => entry.id === "s1")?.nodes[0]?.label).toBe("Keep");
+  });
+
+  test("rejects .. after a symlinked segment before creating directories", () => {
+    const base = tempDir();
+    const outside = join(base, "outside");
+    mkdirSync(outside, { mode: 0o700 });
+    symlinkSync(outside, join(base, "link"));
+    const escaped = `${join(base, "link")}/../created/leaf`;
+    expect(() => saveGraph(emptyGraph(), { dir: escaped })).toThrow(/unsafe/);
+    expect(existsSync(join(base, "created"))).toBe(false);
   });
 
   test("rejects group/world-accessible graph directories", () => {

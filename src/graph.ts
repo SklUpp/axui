@@ -94,15 +94,10 @@ function emptyGraph(device: string, pkg: string, appVersion?: string): GraphFile
   return graph;
 }
 
-/** Home/tmp are private sandbox roots; elsewhere walk all the way to `/`. */
-function trustedBoundary(dir: string): string {
-  const target = resolvePath(dir);
-  for (const root of [process.env.HOME, homedir(), tmpdir()]) {
-    if (root === undefined || root === "") continue;
-    const resolved = resolvePath(root);
-    if (target === resolved || target.startsWith(resolved + sep)) return resolved;
-  }
-  return sep;
+/** Android app-sandbox root; its group bits are managed by the OS. */
+function androidSandboxRoot(): string | undefined {
+  const match = /^(\/data\/(?:data|user\/\d+)\/[^/]+\/files)(?:\/|$)/.exec(resolvePath(homedir()));
+  return match?.[1];
 }
 
 /** The leaf graph directory must stay private to the current user. */
@@ -125,19 +120,29 @@ function assertSafeAncestor(entry: ReturnType<typeof lstatSync>, label: string):
   if ((mode & 0o022) !== 0) throw new Error(`graph ancestor is group/world-writable: ${label}`);
 }
 
-/** Verifies the leaf strictly, then every ancestor to its trusted boundary. */
-function assertSafeDirChain(dir: string): void {
-  const boundary = trustedBoundary(dir);
-  const leaf = resolvePath(dir);
-  assertLeafDir(lstatSync(leaf), leaf);
-  let cursor = dirname(leaf);
+/** Walks `start` and every parent to `/`, stopping at an OS-sticky or app-sandbox root. */
+function assertSafeAncestors(start: string): void {
+  const sandbox = androidSandboxRoot();
+  let cursor = start;
   for (;;) {
-    assertSafeAncestor(lstatSync(cursor), cursor);
-    if (cursor === boundary) return;
+    const entry = lstatSync(cursor);
+    if (sandbox !== undefined && cursor === sandbox) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) throw new Error(`unsafe graph directory ${cursor}`);
+      return;
+    }
+    assertSafeAncestor(entry, cursor);
+    if (cursor === sep) return;
     const parent = dirname(cursor);
     if (parent === cursor) return;
     cursor = parent;
   }
+}
+
+/** Verifies the leaf strictly, then every ancestor. */
+function assertSafeDirChain(dir: string): void {
+  const cleanDir = resolvePath(dir);
+  assertLeafDir(lstatSync(cleanDir), cleanDir);
+  assertSafeAncestors(dirname(cleanDir));
 }
 
 function dirIsSafe(dir: string): boolean {
@@ -149,10 +154,16 @@ function dirIsSafe(dir: string): boolean {
   }
 }
 
-/** Creates missing components 0700 and verifies the chain through the boundary. */
-function ensureSafeGraphDir(dir: string): void {
+function assertNoParentTraversal(dir: string): void {
+  if (dir.split(/[\\/]/).includes("..")) throw new Error(`unsafe graph directory ${dir}`);
+}
+
+/** Normalizes once, validates existing ancestors first, then creates missing 0700 segments. */
+function ensureSafeGraphDir(dir: string): string {
+  assertNoParentTraversal(dir);
+  const cleanDir = resolvePath(dir);
   const missing: string[] = [];
-  let cursor = dir;
+  let cursor = cleanDir;
   for (;;) {
     try {
       const entry = lstatSync(cursor);
@@ -166,12 +177,13 @@ function ensureSafeGraphDir(dir: string): void {
       cursor = parent;
     }
   }
-  for (const created of missing.reverse()) {
-    mkdirSync(created, { mode: 0o700 });
-    assertLeafDir(lstatSync(created), created);
-  }
-  assertSafeDirChain(dir);
-  chmodSync(dir, 0o700);
+  // Never create anything until every existing ancestor is trusted.
+  assertSafeAncestors(cursor);
+  for (const created of missing.reverse()) mkdirSync(created, { mode: 0o700 });
+  const leaf = lstatSync(cleanDir);
+  if ((leaf.mode & 0o077) !== 0) chmodSync(cleanDir, 0o700);
+  assertSafeDirChain(cleanDir);
+  return cleanDir;
 }
 
 function strings(raw: unknown): string[] {
@@ -483,8 +495,7 @@ export function saveGraph(graph: GraphFile, opts: GraphSaveOptions = {}): string
   if (opts.persistLabels !== true) stripUiText(graph);
   graph.updatedAt = Date.now();
   capGraph(graph);
-  const dir = opts.dir ?? graphDir();
-  ensureSafeGraphDir(dir);
+  const dir = ensureSafeGraphDir(opts.dir ?? graphDir());
   const path = graphFilePath(graph.device, graph.pkg, dir);
   try {
     const existing = lstatSync(path);
@@ -1241,7 +1252,7 @@ export function pruneGraphs(opts: GraphPruneOptions = {}): GraphPruneResult {
     result.files += 1;
     if (beforeScreens !== graph.screens.length || beforeEdges !== graph.edges.length) {
       try {
-        saveGraph(graph, { dir });
+        saveGraph(graph, { dir, persistLabels: true });
       } catch {
         // Best effort: keep the existing file when a rewrite fails.
       }
