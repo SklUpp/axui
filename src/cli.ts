@@ -64,7 +64,6 @@ import {
   loadGraphByKeys,
   pruneGraphs,
   resolveAppVersion,
-  resolveDeviceKey,
   shortestPath,
   showScreen,
 } from "./graph.ts";
@@ -307,16 +306,28 @@ async function loadGraphForRead(keys: GraphKeys): Promise<GraphFile> {
   return loadGraphByKeys(keys.device, keys.pkg, appVersion === undefined ? {} : { appVersion });
 }
 
-/** Device key from a live bridge; auth and timeouts propagate, offline defaults. */
-async function resolveLiveGraphDevice(client: BridgeClient): Promise<string> {
+/** Device key from a live bridge; auth/timeouts propagate, offline returns undefined. */
+async function resolveLiveGraphDevice(client: BridgeClient): Promise<string | undefined> {
+  let health;
   try {
-    await client.health(1500);
+    health = await client.health(600);
   } catch (err) {
-    const code = err instanceof BridgeError ? canonicalCode(err.code) : "";
-    if (code === "unreachable" || code === "no_bridge" || code === "unsupported") return "default";
+    if (err instanceof BridgeError) {
+      const code = canonicalCode(err.code);
+      if (code === "unauthorized") throw err;
+      if (code === "unreachable" || code === "no_bridge") {
+        if (exitCodeFor(err.code, err.message) !== 4 && !/timed?\s*out|timeout/i.test(err.message)) return undefined;
+      }
+    }
     throw err;
   }
-  return resolveDeviceKey(client);
+  const agent = health.agent;
+  const brand = typeof agent.brand === "string" && agent.brand !== "" ? agent.brand : agent.manufacturer;
+  const model = typeof agent.model === "string" ? agent.model : "";
+  const sdk = typeof agent.sdk === "number" && Number.isFinite(agent.sdk) ? `sdk${agent.sdk}` : "";
+  const key = [brand, model, sdk].filter((part) => typeof part === "string" && part !== "").join("-");
+  const cleaned = key.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "");
+  return cleaned === "" ? undefined : cleaned.slice(0, 80).replace(/[-.]+$/g, "") || undefined;
 }
 
 /**
@@ -330,13 +341,16 @@ async function resolveGraphKeys(parsed: ParsedArgv): Promise<GraphKeys> {
   if (app !== undefined && deviceFlag !== undefined) return { device: deviceFlag, pkg: app };
   const entries = listGraphs();
   if (app !== undefined) {
-    const latest = entries
+    const candidates = entries
       .filter((entry) => entry.pkg === app)
-      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const live = await resolveLiveGraphDevice(clientFromEnv());
+    const matched = live === undefined ? undefined : candidates.find((entry) => entry.device === live);
+    if (matched !== undefined) return { device: matched.device, pkg: app, liveDevice: live };
+    const latest = candidates[0];
     if (latest !== undefined) return { device: latest.device, pkg: app };
-    const client = clientFromEnv();
-    const device = await resolveLiveGraphDevice(client);
-    return { device, pkg: app, liveDevice: device };
+    const device = live ?? "default";
+    return live === undefined ? { device, pkg: app } : { device, pkg: app, liveDevice: live };
   }
   if (deviceFlag !== undefined) {
     const forDevice = entries.filter((entry) => entry.device === deviceFlag);
@@ -346,8 +360,9 @@ async function resolveGraphKeys(parsed: ParsedArgv): Promise<GraphKeys> {
   const client = clientFromEnv();
   const pkg = (await currentApp(client)).pkg;
   if (deviceFlag !== undefined) return { device: deviceFlag, pkg };
-  const device = await resolveLiveGraphDevice(client);
-  return { device, pkg, liveDevice: device };
+  const live = await resolveLiveGraphDevice(client);
+  const device = live ?? "default";
+  return live === undefined ? { device, pkg } : { device, pkg, liveDevice: live };
 }
 
 async function cmdGraph(rest: string[]): Promise<number> {
@@ -405,7 +420,8 @@ async function cmdGraph(rest: string[]): Promise<number> {
       for (const node of screen.nodes) {
         const id = node.id === "" ? "" : ` id=${sanitizeDeviceText(node.id)}`;
         const label = node.label === undefined ? "" : ` ${sanitizeDeviceText(node.label)}`;
-        log(`${"  ".repeat(node.depth)}${sanitizeDeviceText(node.role)} ${sanitizeDeviceText(node.gid)}${id}${label}`);
+        const depth = Math.max(0, Math.min(20, Math.trunc(node.depth)));
+        log(`${"  ".repeat(depth)}${sanitizeDeviceText(node.role)} ${sanitizeDeviceText(node.gid)}${id}${label}`);
       }
     }
     return 0;

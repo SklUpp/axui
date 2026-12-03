@@ -1921,6 +1921,19 @@ describe("ax graph", () => {
     expect(fake.state.opLog).not.toContain("apps");
   });
 
+  test("a matching live device invalidates the cached app version", async () => {
+    const fake = await bridge();
+    const device = "google-fake-2109119DG-sdk31";
+    const { env } = graphEnv({ ...fixture(), device, appVersion: "stale" });
+    const result = await runCli(
+      ["graph", "screens", "--app", PKG, "--json"],
+      { ...env, AX_URL: fake.url, AX_TOKEN: fake.token },
+    );
+    expect(result.code).toBe(0);
+    expect(list(obj(JSON.parse(result.stdout)).screens)).toHaveLength(0);
+    expect(fake.state.opLog).toContain("apps");
+  });
+
   test("a flag swallowed as a value is a usage error", async () => {
     const { env } = graphEnv(fixture());
     const result = await runCli(["graph", "screens", "--app", "--json"], env);
