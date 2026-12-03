@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { startFakeBridge, type FakeBridge } from "./fake-device.ts";
+import { writeApkIndex } from "../src/apk.ts";
+import { BridgeClient } from "../src/client.ts";
+import { runDo } from "../src/do.ts";
+import { findByKey } from "../src/recover.ts";
+import type { Bounds, TreeInfo, UiNode } from "../src/types.ts";
+import { PKG, startFakeBridge, type FakeBridge } from "./fake-device.ts";
 
 const CLI = join(import.meta.dir, "..", "src", "cli.ts");
 const BASE_ENV = process.env as Record<string, string | undefined>;
@@ -69,6 +74,115 @@ afterEach(() => {
   for (const fake of bridges.splice(0)) fake.stop();
 });
 
+interface StubDevice {
+  tree: TreeInfo;
+  clicks: string[];
+  scrolls: { key: string; direction: string }[];
+  swipes: number;
+  keys: string[];
+  onClick?: (key: string) => void;
+  /** Returns whether the scroll changed the screen; mutate `tree` when true. */
+  onScroll?: (key: string, direction: string) => boolean;
+}
+
+function uiNode(spec: Partial<UiNode> & { cls: string; bounds: Bounds }, children: UiNode[] = []): UiNode {
+  return {
+    key: "",
+    idx: 0,
+    depth: 0,
+    sid: "",
+    gid: "",
+    id: "",
+    text: "",
+    desc: "",
+    pkg: PKG,
+    clickable: false,
+    longClickable: false,
+    scrollable: false,
+    editable: false,
+    checkable: false,
+    checked: false,
+    selected: false,
+    enabled: true,
+    visible: true,
+    focused: false,
+    ...spec,
+    children,
+  };
+}
+
+function indexKeys(root: UiNode, prefix = "0"): void {
+  root.key = prefix;
+  root.children.forEach((child, index) => {
+    child.idx = index;
+    child.depth = root.depth + 1;
+    indexKeys(child, `${prefix}.${index}`);
+  });
+}
+
+function stubTree(root: UiNode, hash = "h1"): TreeInfo {
+  indexKeys(root);
+  return {
+    pkg: PKG,
+    activity: ".Main",
+    screen: { width: 1080, height: 2400 },
+    rotation: 0,
+    density: 1,
+    ts: 1,
+    hash,
+    root,
+  };
+}
+
+/** Minimal BridgeClient stand-in so trees, viewports, and scroll clips are controllable. */
+function stubClient(device: StubDevice): BridgeClient {
+  return {
+    call: async (op: string, args: Record<string, unknown> = {}) => {
+      const key = typeof args.key === "string" ? args.key : "";
+      const node = key === "" ? null : findByKey(device.tree.root, key);
+      switch (op) {
+        case "tree":
+          return { ok: true, value: structuredClone(device.tree) };
+        case "click": {
+          device.clicks.push(key);
+          if (node === null) return { ok: false, code: "stale_key", error: `no node ${key}` };
+          device.onClick?.(key);
+          return { ok: true, value: { clicked: { key, text: node.text, bounds: node.bounds } } };
+        }
+        case "act": {
+          const direction = typeof args.direction === "string" ? args.direction : "forward";
+          device.scrolls.push({ key, direction });
+          const changed = device.onScroll?.(key, direction) === true;
+          return {
+            ok: true,
+            value: {
+              verified: changed,
+              ms: 1,
+              acted: {
+                key,
+                sid: node?.sid ?? "",
+                action: "scroll",
+                text: node?.text ?? "",
+                byCoord: false,
+                bounds: node?.bounds ?? [0, 0, 1, 1],
+              },
+              observed: { pkg: device.tree.pkg, activity: device.tree.activity, hash: device.tree.hash },
+            },
+          };
+        }
+        case "swipe":
+          device.swipes++;
+          return { ok: true, value: {} };
+        case "key":
+          device.keys.push(String(args.name ?? ""));
+          return { ok: true, value: { name: args.name } };
+        default:
+          return { ok: false, code: "bad_request", error: `unknown op ${op}` };
+      }
+    },
+  } as unknown as BridgeClient;
+}
+
 describe("ax auto", () => {
   test("open, type, and click a goal string with Russian aliases", async () => {
     const fake = await bridge();
@@ -96,6 +210,25 @@ describe("ax auto", () => {
     expect(obj(list(doc.steps)[0]).warnings).toContain(
       'opened hidden container "More options" to find "Wi-Fi"',
     );
+  });
+
+  test("runDo explores a hidden drawer by default and explore:false disables it", async () => {
+    const fake = await bridge();
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    fake.state.screen = "drawer";
+    const byDefault = await runDo(client, { goal: "нажми Wi-Fi" });
+    expect(byDefault.ok).toBe(true);
+    expect<string>(fake.state.screen).toBe("welcome");
+    expect(byDefault.steps[0]?.warnings).toContain('opened hidden container "More options" to find "Wi-Fi"');
+    expect(byDefault.warnings.join(" ")).not.toContain("opened hidden container");
+
+    fake.state.screen = "drawer";
+    fake.state.toast = null;
+    fake.state.lastAction = null;
+    const disabled = await runDo(client, { goal: "нажми Wi-Fi", explore: false, maxScroll: 0, maxRecover: 0 });
+    expect(disabled.ok).toBe(false);
+    expect<string>(fake.state.screen).toBe("drawer");
+    expect(disabled.warnings.join(" ")).not.toContain("opened hidden container");
   });
 
   test("resolves app labels and rejects ambiguous labels", async () => {
@@ -384,4 +517,409 @@ describe("ax auto", () => {
     expect(result.stderr).toContain("lock: skipped during --dry-run");
     expect(fake.state.lock).toBeNull();
   });
+});
+
+describe("runDo task mode and viewport behavior", () => {
+  test("explore rolls back an opened drawer with BACK when the target is missing", async () => {
+    const fake = await bridge();
+    fake.state.screen = "drawer";
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDo(client, { goal: "click Missing", maxScroll: 0, maxRecover: 0 });
+    expect(result.ok).toBe(false);
+    expect(result.warnings.join(" ")).toContain('pressed back to close hidden container "More options"');
+    expect(fake.state.lastAction).toBe("key:back");
+  });
+
+  test("falls back to a cached APK uiMatch alias", async () => {
+    const cache = mkdtempSync(join(tmpdir(), "axui-apk-"));
+    const previous = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = cache;
+    try {
+      writeApkIndex({
+        schema: 1,
+        pkg: PKG,
+        versionCode: 1,
+        versionName: "1",
+        apkPath: join(cache, "base.apk"),
+        apkSize: 0,
+        apkMtimeMs: 0,
+        builtAt: 0,
+        resources: [{ id: "0x7f010001", name: "login", values: { "": "Login", de: "ZzzQ" } }],
+      });
+      const fake = await bridge();
+      fake.state.screen = "login";
+      const client = new BridgeClient({ url: fake.url, token: fake.token });
+      const result = await runDo(client, { goal: "type bob into username; click ZzzQ", maxScroll: 0 });
+      expect(result.ok).toBe(true);
+      expect<string>(fake.state.screen).toBe("welcome");
+      expect(result.steps.at(-1)?.warnings).toContain('apk alias "ZzzQ" -> "Login"');
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = previous;
+      rmSync(cache, { recursive: true, force: true });
+    }
+  });
+
+  test("until exits early, pre-satisfied runs do nothing, and unmet goals fail", async () => {
+    const fake = await bridge();
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    fake.state.screen = "welcome";
+    const early = await runDo(client, { goal: "click Logout", until: { text: "Login" } });
+    expect(early.ok).toBe(true);
+    expect(early.done).toBe(true);
+    expect<string>(fake.state.screen).toBe("login");
+
+    fake.state.screen = "welcome";
+    const pre = await runDo(client, { goal: "wait 10", until: { text: "Logout" } });
+    expect(pre.ok).toBe(true);
+    expect(pre.done).toBe(true);
+    expect(pre.steps).toHaveLength(0);
+    expect<string>(fake.state.screen).toBe("welcome");
+
+    const unmet = await runDo(client, { goal: "wait 10", until: { text: "Never" }, maxAttempts: 1 });
+    expect(unmet.ok).toBe(false);
+    expect(unmet.exitCode).toBe(1);
+    expect(unmet.done).toBe(false);
+    expect(unmet.code).toBe("until_not_met");
+  });
+
+  test("maxAttempts stops on a repeated screen with loop_detected", async () => {
+    const fake = await bridge();
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    fake.state.screen = "welcome";
+    const result = await runDo(client, { goal: "wait 10", until: { text: "Never" }, maxAttempts: 2 });
+    expect(result.ok).toBe(false);
+    expect(result.code).toBe("loop_detected");
+    expect(result.done).toBe(false);
+    expect(result.errors?.join(" ")).toContain("repeated screen state");
+  });
+
+  test("guards act once before a segment", async () => {
+    const fake = await bridge();
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    fake.state.screen = "welcome";
+    const result = await runDo(client, {
+      goal: "wait 10",
+      guards: [{ sel: [{ text: "Logout" }], action: "click" }],
+    });
+    expect(result.ok).toBe(true);
+    expect<string>(fake.state.screen).toBe("login");
+    expect(result.warnings).toContain('guard: click "Logout"');
+  });
+
+  test("beforeAct observes the live act and its failure propagates", async () => {
+    const fake = await bridge();
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    fake.state.screen = "welcome";
+    const seen: { action: string; target?: string; node?: string; selector?: unknown }[] = [];
+    const hooked = await runDo(client, {
+      goal: "click Logout",
+      beforeAct: (info) =>
+        seen.push({ action: info.action, target: info.target, node: info.node?.text, selector: info.selector }),
+    });
+    expect(hooked.ok).toBe(true);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.action).toBe("click");
+    expect(seen[0]?.target).toBe("Logout");
+    expect(seen[0]?.node).toBe("Logout");
+    expect(Array.isArray(seen[0]?.selector)).toBe(true);
+
+    fake.state.screen = "welcome";
+    const veto = new Error("veto");
+    await expect(
+      runDo(client, {
+        goal: "click Logout",
+        beforeAct: () => {
+          throw veto;
+        },
+      }),
+    ).rejects.toThrow("veto");
+    expect<string>(fake.state.screen).toBe("welcome");
+  });
+
+  test("pollForChange ignores clock and progress-bar churn but sees real text changes", async () => {
+    const clock = uiNode({ cls: "android.widget.TextView", id: "clock", text: "12:00", bounds: [0, 0, 300, 100] });
+    const progress = uiNode({ cls: "android.widget.ProgressBar", id: "progress", text: "0%", bounds: [0, 100, 300, 120] });
+    const noop = uiNode({ cls: "android.widget.Button", text: "Noop", clickable: true, bounds: [0, 200, 300, 280] });
+    const noisy: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [clock, progress, noop])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    noisy.onClick = () => {
+      clock.text = "12:01";
+      progress.text = "37%";
+      noisy.tree.hash = "h2";
+    };
+    const ignored = await runDo(stubClient(noisy), {
+      goal: "click Noop",
+      maxScroll: 0,
+      maxRecover: 0,
+      timeoutMs: 1700,
+    });
+    expect(ignored.ok).toBe(false);
+    expect(noisy.clicks.length).toBeGreaterThan(0);
+    expect(clock.text).toBe("12:01");
+
+    const status = uiNode({ cls: "android.widget.TextView", text: "Idle", bounds: [100, 0, 900, 100] });
+    const save = uiNode({ cls: "android.widget.Button", text: "Save", clickable: true, bounds: [100, 200, 900, 280] });
+    const real: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [status, save])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    real.onClick = () => {
+      status.text = "Done";
+      real.tree.hash = "h2";
+    };
+    const verified = await runDo(stubClient(real), { goal: "click Save", maxScroll: 0 });
+    expect(verified.ok).toBe(true);
+    expect(verified.steps[0]?.verified).toBe(true);
+  }, 15000);
+
+  test("scrolls an offscreen match into view before clicking", async () => {
+    const status = uiNode({ cls: "android.widget.TextView", text: "Idle", bounds: [100, 0, 900, 100] });
+    const target = uiNode({ cls: "android.widget.Button", text: "Target", clickable: true, bounds: [0, 1000, 1000, 1100] });
+    const list = uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1000, 900] }, [target]);
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [status, list])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onScroll = (_key, direction) => {
+      if (direction !== "forward") return false;
+      target.bounds = [0, 400, 1000, 500];
+      device.tree.hash = "h2";
+      return true;
+    };
+    device.onClick = () => {
+      status.text = "Done";
+      device.tree.hash = "h3";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Target", maxScroll: 2 });
+    expect(result.ok).toBe(true);
+    expect(device.scrolls[0]).toEqual({ key: list.key, direction: "forward" });
+    expect(device.clicks).toHaveLength(1);
+    expect(device.clicks[0]).toBe(target.key);
+  }, 15000);
+
+  test("flips forward to backward when a container does not move", async () => {
+    const status = uiNode({ cls: "android.widget.TextView", text: "Idle", bounds: [100, 0, 900, 100] });
+    const list = uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1000, 900] });
+    const target = uiNode({ cls: "android.widget.Button", text: "Target", clickable: true, bounds: [0, 400, 1000, 500] });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [status, list])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onScroll = (_key, direction) => {
+      if (direction !== "backward") return false;
+      list.children.push(target);
+      indexKeys(device.tree.root);
+      device.tree.hash = "h2";
+      return true;
+    };
+    device.onClick = () => {
+      status.text = "Done";
+      device.tree.hash = "h3";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Target", maxScroll: 4 });
+    expect(result.ok).toBe(true);
+    expect(device.scrolls.map((entry) => entry.direction)).toEqual(["forward", "backward"]);
+    expect(device.clicks).toHaveLength(1);
+  }, 15000);
+
+  test("advances to the next scrollable container after both directions fail", async () => {
+    const status = uiNode({ cls: "android.widget.TextView", text: "Idle", bounds: [100, 0, 900, 100] });
+    const first = uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1000, 700] });
+    const second = uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 800, 1000, 1200] });
+    const target = uiNode({ cls: "android.widget.Button", text: "Target", clickable: true, bounds: [0, 900, 1000, 1000] });
+    const device: StubDevice = {
+      tree: stubTree(
+        uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [status, first, second]),
+      ),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onScroll = (key, direction) => {
+      if (key !== second.key || direction !== "forward") return false;
+      second.children.push(target);
+      indexKeys(device.tree.root);
+      device.tree.hash = "h2";
+      return true;
+    };
+    device.onClick = () => {
+      status.text = "Done";
+      device.tree.hash = "h3";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Target", maxScroll: 6 });
+    expect(result.ok).toBe(true);
+    expect(device.scrolls.map((entry) => entry.key)).toEqual([first.key, first.key, second.key]);
+    expect(device.scrolls.map((entry) => entry.direction)).toEqual(["forward", "backward", "forward"]);
+    expect(device.clicks).toHaveLength(1);
+  }, 20000);
+
+  test("rejects unknown selector condition keys for until and guards", async () => {
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] })),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    const client = stubClient(device);
+    await expect(
+      runDo(client, { goal: "wait 10", until: { sel: [{ txet: "x" } as never] } }),
+    ).rejects.toThrow(/unknown key/);
+    await expect(
+      runDo(client, { goal: "wait 10", guards: [{ sel: [{ bogus: true } as never], action: "click" }] }),
+    ).rejects.toThrow(/unknown key/);
+  });
+
+  test("treats an interactive runtime_enabled switch as stable state", async () => {
+    const toggle = uiNode({
+      cls: "android.widget.Switch",
+      id: "runtime_enabled",
+      text: "Runtime",
+      checkable: true,
+      checked: false,
+      clickable: true,
+      bounds: [100, 200, 900, 300],
+    });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [toggle])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onClick = () => {
+      toggle.checked = true;
+      device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), { goal: "click runtime_enabled", maxScroll: 0 });
+    expect(result.ok).toBe(true);
+    expect(result.steps[0]?.verified).toBe(true);
+    expect(toggle.checked).toBe(true);
+  });
+
+  test("detects a desc change even while a clock node ticks", async () => {
+    const clock = uiNode({ cls: "android.widget.TextView", id: "clock", text: "12:00", bounds: [0, 0, 300, 100] });
+    const status = uiNode({ cls: "android.widget.ImageView", desc: "Idle", bounds: [100, 120, 300, 220] });
+    const refresh = uiNode({ cls: "android.widget.Button", text: "Refresh", clickable: true, bounds: [100, 300, 900, 400] });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [clock, status, refresh])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onClick = () => {
+      clock.text = "12:01";
+      status.desc = "Busy";
+      device.tree.hash = "h2";
+    };
+    const result = await runDo(stubClient(device), { goal: "click Refresh", maxScroll: 0 });
+    expect(result.ok).toBe(true);
+    expect(result.steps[0]?.verified).toBe(true);
+    expect(status.desc).toBe("Busy");
+  }, 10000);
+
+  test("checks until before launching options.app", async () => {
+    const fake = await bridge();
+    fake.state.screen = "welcome";
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDo(client, { goal: "wait 10", app: "Settings", until: { pkg: PKG } });
+    expect(result.ok).toBe(true);
+    expect(result.done).toBe(true);
+    expect(result.steps).toHaveLength(0);
+    expect<string>(fake.state.pkg).toBe(PKG);
+    expect<string>(fake.state.screen).toBe("welcome");
+  });
+
+  test("rechecks until after a guard acts", async () => {
+    const fake = await bridge();
+    fake.state.screen = "welcome";
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDo(client, {
+      goal: "click definitely-absent",
+      until: { text: "Login" },
+      guards: [{ sel: [{ text: "Logout" }], action: "click" }],
+    });
+    expect(result.ok).toBe(true);
+    expect(result.done).toBe(true);
+    expect(result.steps).toHaveLength(0);
+    expect<string>(fake.state.screen).toBe("login");
+  });
+
+  test("preserves the final step failure instead of until_not_met", async () => {
+    const fake = await bridge();
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    fake.state.screen = "welcome";
+    const result = await runDo(client, {
+      goal: "click definitely-absent",
+      until: { text: "Never" },
+      maxAttempts: 1,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.done).toBe(false);
+    expect(result.code).not.toBe("until_not_met");
+    expect(result.code).toBe("exhausted");
+    expect(result.errors?.join(" ")).toContain("not found");
+  });
+
+  test("APK alias retry shares the maxScroll budget", async () => {
+    const cache = mkdtempSync(join(tmpdir(), "axui-apk-"));
+    const previous = process.env.XDG_CACHE_HOME;
+    process.env.XDG_CACHE_HOME = cache;
+    try {
+      writeApkIndex({
+        schema: 1,
+        pkg: PKG,
+        versionCode: 1,
+        versionName: "1",
+        apkPath: join(cache, "base.apk"),
+        apkSize: 0,
+        apkMtimeMs: 0,
+        builtAt: 0,
+        resources: [{ id: "0x7f010001", name: "login", values: { "": "Login", de: "ZzzQ" } }],
+      });
+      const loginLabel = uiNode({ cls: "android.widget.TextView", text: "Login", bounds: [100, 300, 900, 400] });
+      const list = uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 600, 1000, 1000] });
+      const device: StubDevice = {
+        tree: stubTree(
+          uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [loginLabel, list]),
+        ),
+        clicks: [],
+        scrolls: [],
+        swipes: 0,
+        keys: [],
+      };
+      device.onScroll = () => false;
+      const result = await runDo(stubClient(device), {
+        goal: "click ZzzQ",
+        maxScroll: 1,
+        maxRecover: 0,
+      });
+      expect(result.ok).toBe(false);
+      expect(device.scrolls).toHaveLength(1);
+    } finally {
+      if (previous === undefined) delete process.env.XDG_CACHE_HOME;
+      else process.env.XDG_CACHE_HOME = previous;
+      rmSync(cache, { recursive: true, force: true });
+    }
+  }, 10000);
+
 });

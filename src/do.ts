@@ -14,12 +14,14 @@ import {
   inputLock,
   launchApp,
   resolveAppPackage,
+  pressKey,
   scroll,
   swipe,
   swipePoints,
   typeText,
   waitForSelector,
 } from "./ops.ts";
+import { readApkIndex, translatePhrase } from "./apk.ts";
 import { expectOf } from "./api.ts";
 import { AxSelect } from "./select.ts";
 import {
@@ -36,19 +38,38 @@ import {
   RecoveryTimeoutError,
   candidateViews,
   findByKey,
+  isOffscreenNode,
   nodeInScope,
   resolveCandidates,
   resolveTargetCached,
   runWithRecovery,
   scrollableWithin,
+  scrollablesWithin,
   type AttemptRecord,
   type CandidateView,
   type PermissionGrant,
 } from "./recover.ts";
-import type { Bounds, Condition, Flow, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
+import type { Bounds, Condition, Flow, FlowGuard, FlowStep, Observed, Selector, TreeInfo, UiNode } from "./types.ts";
 
 export type DoAction = "open" | "click" | "long" | "type" | "wait" | "swipe" | "sleep";
 export type SwipeDirection = "up" | "down" | "left" | "right";
+
+/** Structural constraints a task must satisfy; every present field must hold. */
+export interface UntilSpec {
+  sel?: Selector;
+  pkg?: string;
+  hash?: string;
+  text?: string;
+  textContains?: string;
+  desc?: string;
+  descContains?: string;
+  id?: string;
+  idContains?: string;
+  cls?: string;
+  clsContains?: string;
+}
+
+export type UntilCondition = Selector | UntilSpec;
 
 export interface DoSegment {
   action: DoAction;
@@ -86,12 +107,20 @@ export interface DoOptions {
   allowDismiss?: boolean;
   /** Opt-in: tap allow controls on recognized system permission dialogs. */
   allowPermissions?: boolean;
-  /** Opt-in: open a navigation drawer or overflow menu once when the target is not visible. */
+  /** Open a navigation drawer or overflow menu once when the target is not visible (default on; false disables). */
   explore?: boolean;
   journal?: string;
   shotOnFail?: boolean;
   sid?: string;
   node?: string;
+  /** Task goal: stop when this holds; otherwise retry up to `maxAttempts`. */
+  until?: UntilCondition;
+  /** Whole-run attempts in task mode (integer >= 1, default 1). */
+  maxAttempts?: number;
+  /** Trap handlers evaluated before segments; a matching guard acts once per cooldown. */
+  guards?: FlowGuard[];
+  /** Observes each act just before it executes; may throw to veto the action. */
+  beforeAct?: (info: { action: DoAction | "guard"; target?: string; node?: UiNode; selector?: Selector }) => void;
 }
 
 export interface DoStepResult {
@@ -120,6 +149,8 @@ export interface DoResult {
   candidates?: CandidateView[];
   observed?: Observed;
   attempts?: AttemptRecord[];
+  /** Task-mode only: true when `until` was satisfied. */
+  done?: boolean;
 }
 
 const DIRECTIONS: readonly SwipeDirection[] = ["up", "down", "left", "right"];
@@ -401,26 +432,196 @@ function sameSelector(a: Selector, b: Selector): boolean {
 interface TreeSnapshot {
   hash: string;
   pkg: string;
-  signatures: string;
-  count: number;
+  stableSignatures: string;
+  stableCount: number;
+  rawSignatures: string;
+  rawCount: number;
 }
 
-function collectSignatures(node: UiNode, out: string[]): void {
-  out.push(`${node.sid || node.key}|${node.text}|${node.checked ? "1" : "0"}|${node.bounds.join(",")}`);
-  for (const child of node.children) collectSignatures(child, out);
+/** Clock/timer/progress nodes change without the screen meaningfully changing. */
+const VOLATILE_ID = /(?:^|[/_.-])(clock|timer|spinner|progress)(?:$|[/_.-])/i;
+
+function isVolatileNode(node: UiNode): boolean {
+  // Interactive state is never cosmetic churn: a switch must not hide behind a clock.
+  if (node.clickable || node.longClickable || node.editable || node.checkable || node.checked) return false;
+  if (/ProgressBar$/.test(node.cls)) return true;
+  if (VOLATILE_ID.test(node.id)) return true;
+  if (/TextView$/.test(node.cls)) {
+    return /^(\d{1,2}:\d{2}(:\d{2})?(\s?[ap]m)?|\d+%)$/i.test((node.text ?? "").trim());
+  }
+  return false;
+}
+
+function collectSignatures(node: UiNode, stable: string[], raw: string[]): void {
+  const signature = `${node.sid || node.key}|${node.text}|${node.desc}|${node.checked ? "1" : "0"}|${node.enabled ? "1" : "0"}|${node.selected ? "1" : "0"}|${node.bounds.join(",")}`;
+  raw.push(signature);
+  if (!isVolatileNode(node)) stable.push(signature);
+  for (const child of node.children) collectSignatures(child, stable, raw);
 }
 
 function snapshot(tree: TreeInfo): TreeSnapshot {
-  const signatures: string[] = [];
-  collectSignatures(tree.root, signatures);
-  signatures.sort();
-  return { hash: tree.hash, pkg: tree.pkg, signatures: signatures.join(","), count: signatures.length };
+  const stable: string[] = [];
+  const raw: string[] = [];
+  collectSignatures(tree.root, stable, raw);
+  stable.sort();
+  raw.sort();
+  return {
+    hash: tree.hash,
+    pkg: tree.pkg,
+    stableSignatures: stable.join(","),
+    stableCount: stable.length,
+    rawSignatures: raw.join(","),
+    rawCount: raw.length,
+  };
 }
 
-/** Hash when both trees have one; otherwise compare package, node signatures, and count. */
+const UNTIL_FIELDS = ["pkg", "hash", "text", "textContains", "desc", "descContains", "id", "idContains", "cls", "clsContains"] as const;
+
+const CONDITION_KEYS: ReadonlySet<string> = new Set([
+  "text",
+  "textContains",
+  "textStartsWith",
+  "textMatches",
+  "desc",
+  "descContains",
+  "descMatches",
+  "id",
+  "idContains",
+  "cls",
+  "clsContains",
+  "pkg",
+  "role",
+  "rightOf",
+  "leftOf",
+  "above",
+  "below",
+  "within",
+  "clickable",
+  "longClickable",
+  "scrollable",
+  "editable",
+  "checkable",
+  "checked",
+  "selected",
+  "enabled",
+  "visible",
+  "depth",
+  "idx",
+  "boundsInside",
+  "boundsContains",
+  "areaMin",
+  "areaMax",
+  "point",
+  "hasChild",
+  "not",
+]);
+
+function validateConditionShape(condition: unknown, label: string): void {
+  if (!condition || typeof condition !== "object" || Array.isArray(condition)) {
+    throw new UsageError(`${label} must be an object`);
+  }
+  const record = condition as Record<string, unknown>;
+  if (Object.keys(record).length === 0) throw new UsageError(`${label} must not be empty`);
+  for (const [key, value] of Object.entries(record)) {
+    if (!CONDITION_KEYS.has(key)) throw new UsageError(`${label} has unknown key ${JSON.stringify(key)}`);
+    if (key === "within" || key === "hasChild" || key === "not") {
+      if (Array.isArray(value)) {
+        value.forEach((group, index) => validateConditionShape(group, `${label}.${key}[${index}]`));
+      } else {
+        validateConditionShape(value, `${label}.${key}`);
+      }
+    }
+  }
+}
+
+function assertSelectorShape(selector: Selector, label: string): void {
+  if (!Array.isArray(selector) || selector.length === 0) {
+    throw new UsageError(`${label} must be a non-empty selector`);
+  }
+  selector.forEach((group, index) => validateConditionShape(group, `${label}[${index}]`));
+}
+
+function validateUntil(until: UntilCondition): void {
+  if (Array.isArray(until)) {
+    assertSelectorShape(until, "until");
+    return;
+  }
+  if (!until || typeof until !== "object") throw new UsageError("until must be a selector or constraint object");
+  const record = until as Record<string, unknown>;
+  if (record.sel === undefined && UNTIL_FIELDS.every((field) => record[field] === undefined)) {
+    throw new UsageError("until needs at least one condition");
+  }
+  if (record.sel !== undefined) assertSelectorShape(record.sel as Selector, "until.sel");
+  for (const field of UNTIL_FIELDS) {
+    if (record[field] !== undefined && typeof record[field] !== "string") {
+      throw new UsageError(`until.${field} must be a string`);
+    }
+  }
+}
+
+function validateGuard(guard: FlowGuard, index: number): void {
+  if (!guard || typeof guard !== "object") throw new UsageError(`guards[${index}] must be an object`);
+  assertSelectorShape(guard.sel, `guards[${index}].sel`);
+  if (guard.action !== "click" && guard.action !== "back" && guard.action !== "home") {
+    throw new UsageError(`guards[${index}].action must be "click", "back" or "home"`);
+  }
+  if (guard.cooldownMs !== undefined && (!Number.isFinite(guard.cooldownMs) || guard.cooldownMs < 0)) {
+    throw new UsageError(`guards[${index}].cooldownMs must be a non-negative number`);
+  }
+}
+
+function collectNodes(node: UiNode, out: UiNode[]): void {
+  out.push(node);
+  for (const child of node.children) collectNodes(child, out);
+}
+
+function collectLabels(node: UiNode, out: Set<string>): void {
+  if (node.text !== undefined && node.text !== "") out.add(node.text);
+  if (node.desc !== undefined && node.desc !== "") out.add(node.desc);
+  for (const child of node.children) collectLabels(child, out);
+}
+
+function untilMatches(tree: TreeInfo, until: UntilCondition): boolean {
+  if (Array.isArray(until)) return until.length > 0 && AxSelect.first(tree.root, until) !== null;
+  if (until.pkg !== undefined && tree.pkg !== until.pkg) return false;
+  if (until.hash !== undefined && tree.hash !== until.hash) return false;
+  if (until.sel !== undefined && AxSelect.first(tree.root, until.sel) === null) return false;
+  const nodes: UiNode[] = [];
+  collectNodes(tree.root, nodes);
+  const has = (value: string, field: "text" | "desc" | "id" | "cls", contains: boolean): boolean =>
+    nodes.some((node) => {
+      const current = node[field] ?? "";
+      return contains ? current.includes(value) : current === value;
+    });
+  if (until.text !== undefined && !has(until.text, "text", false)) return false;
+  if (until.textContains !== undefined && !has(until.textContains, "text", true)) return false;
+  if (until.desc !== undefined && !has(until.desc, "desc", false)) return false;
+  if (until.descContains !== undefined && !has(until.descContains, "desc", true)) return false;
+  if (until.id !== undefined && !has(until.id, "id", false)) return false;
+  if (until.idContains !== undefined && !has(until.idContains, "id", true)) return false;
+  if (until.cls !== undefined && !has(until.cls, "cls", false)) return false;
+  if (until.clsContains !== undefined && !has(until.clsContains, "cls", true)) return false;
+  return true;
+}
+
+/** Whole-attempt retries only for failures another pass could plausibly fix. */
+function recoverableAttemptError(err: unknown): boolean {
+  if (err instanceof DoAbort) return err.code !== "aborted" && err.code !== "budget" && err.code !== "loop_detected";
+  if (err instanceof OpError) return err.code !== "confirmation_required" && err.code !== "aborted" && err.code !== "timeout";
+  return err instanceof ExhaustedError;
+}
+
+/**
+ * Stable signatures decide change first, so a ticking clock cannot fake a
+ * transition. A raw-only change means volatile nodes moved: not a change even
+ * when the tree hash differs. Hash remains the fallback when signatures match.
+ */
 function treeChanged(before: TreeSnapshot, after: TreeSnapshot): boolean {
+  if (before.pkg !== after.pkg) return true;
+  if (before.stableSignatures !== after.stableSignatures || before.stableCount !== after.stableCount) return true;
+  if (before.rawSignatures !== after.rawSignatures || before.rawCount !== after.rawCount) return false;
   if (before.hash !== "" && after.hash !== "") return before.hash !== after.hash;
-  return before.pkg !== after.pkg || before.signatures !== after.signatures || before.count !== after.count;
+  return false;
 }
 
 const VERIFY_TIMEOUT_MS = 1500;
@@ -606,135 +807,237 @@ async function locate(
     node?: string;
     explore?: boolean;
     aborted?: () => void;
+    /** Receives failure warnings that would otherwise die with the throw. */
+    warn?: (message: string) => void;
+    /** Internal: scrolls already spent by an earlier search for this query. */
+    scrolls?: number;
+    /** Internal: one cached-APK alias retry only. */
+    apkRetry?: boolean;
   },
 ): Promise<Located> {
   const warnings: string[] = [];
-  let scrolls = 0;
+  let scrolls = opts.scrolls ?? 0;
   let explored = false;
+  let openedLabel: string | null = null;
+  let containerIndex = 0;
+  let direction: "forward" | "backward" = "forward";
   let tree = await dumpTree(client);
-  for (;;) {
-    opts.aborted?.();
-    const analysis = analyzeTree(tree, { query, hints: false });
-    const targets = new Map<string, ResolvedTarget | null>();
-    const resolved = resolveCandidates(tree, {
-      query,
-      action,
-      ...(opts.within === undefined ? {} : { within: opts.within }),
-      strict: opts.strict !== false,
-      first: opts.first === true,
-      analysis,
-      targets,
-      ...(opts.sid === undefined ? {} : { sid: opts.sid }),
-      ...(opts.node === undefined ? {} : { node: opts.node }),
-    });
-    if (resolved.scopeMissing) {
-      throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(opts.within ?? [])}`, "scope_not_found");
+
+  const rollback = async (): Promise<void> => {
+    if (openedLabel === null) return;
+    const label = openedLabel;
+    openedLabel = null;
+    try {
+      await pressKey(client, "back");
+      const warning = `pressed back to close hidden container ${JSON.stringify(label)}`;
+      warnings.push(warning);
+      opts.warn?.(warning);
+    } catch {
+      const warning = `could not close hidden container ${JSON.stringify(label)}`;
+      warnings.push(warning);
+      opts.warn?.(warning);
     }
-    if (resolved.ambiguous && opts.first !== true) {
-      throw new AmbiguousError(candidateViews(resolved.candidates, 3, tree), resolved.observed);
+  };
+
+  /** Cached APK translations that are actually on screen; no adb/aapt2 here. */
+  const aliasFor = (current: TreeInfo): string | null => {
+    const index = readApkIndex(current.pkg);
+    if (index === null) return null;
+    const labels = new Set<string>();
+    collectLabels(current.root, labels);
+    const hit = translatePhrase(index, query, labels).find(
+      (entry) => entry.uiMatch && entry.text.trim() !== "" && entry.text !== query,
+    );
+    return hit === undefined ? null : hit.text;
+  };
+
+  const fail = async (exitCode: number, message: string, code?: string): Promise<Located> => {
+    if (opts.apkRetry !== true) {
+      const alias = aliasFor(tree);
+      if (alias !== null) {
+        try {
+          const retried = await locate(client, alias, action, { ...opts, apkRetry: true, scrolls });
+          retried.warnings.unshift(...warnings);
+          retried.warnings.unshift(`apk alias ${JSON.stringify(query)} -> ${JSON.stringify(alias)}`);
+          return retried;
+        } catch (err) {
+          await rollback();
+          throw err;
+        }
+      }
     }
-    const scopedMatches =
-      opts.within === undefined
-        ? analysis.matches
-        : analysis.matches.filter((match) => {
-            const node = findByKey(tree.root, match.key);
-            return node !== null && nodeInScope(tree, node, opts.within as Selector);
-          });
-    let attempts = buildAttempts(tree, scopedMatches, action, targets);
-    if (resolved.candidate) {
-      const chosen = resolved.candidate;
-      const primaryAttempt: Attempt = {
-        selector: chosen.selector,
-        unique: true,
-        matchKey: chosen.matchNode.key,
-        warnings: resolved.ambiguous ? ["ambiguous target; acted on the top candidate (--first)"] : [],
-        target: chosen.node,
-        direct: chosen.node.key === chosen.matchNode.key,
-        area: boundsArea(chosen.node.bounds),
+    await rollback();
+    throw new DoAbort(exitCode, message, code);
+  };
+
+  try {
+    for (;;) {
+      opts.aborted?.();
+      const analysis = analyzeTree(tree, { query, hints: false });
+      const targets = new Map<string, ResolvedTarget | null>();
+      const resolved = resolveCandidates(tree, {
+        query,
+        action,
+        ...(opts.within === undefined ? {} : { within: opts.within }),
+        strict: opts.strict !== false,
+        first: opts.first === true,
+        analysis,
+        targets,
+        ...(opts.sid === undefined ? {} : { sid: opts.sid }),
+        ...(opts.node === undefined ? {} : { node: opts.node }),
+      });
+      if (resolved.scopeMissing) {
+        throw new DoAbort(1, `within selector matched nothing: ${JSON.stringify(opts.within ?? [])}`, "scope_not_found");
+      }
+      if (resolved.ambiguous && opts.first !== true) {
+        throw new AmbiguousError(candidateViews(resolved.candidates, 3, tree), resolved.observed);
+      }
+      const scopedMatches =
+        opts.within === undefined
+          ? analysis.matches
+          : analysis.matches.filter((match) => {
+              const node = findByKey(tree.root, match.key);
+              return node !== null && nodeInScope(tree, node, opts.within as Selector);
+            });
+      let attempts = buildAttempts(tree, scopedMatches, action, targets);
+      if (resolved.candidate) {
+        const chosen = resolved.candidate;
+        const primaryAttempt: Attempt = {
+          selector: chosen.selector,
+          unique: true,
+          matchKey: chosen.matchNode.key,
+          warnings: resolved.ambiguous ? ["ambiguous target; acted on the top candidate (--first)"] : [],
+          target: chosen.node,
+          direct: chosen.node.key === chosen.matchNode.key,
+          area: boundsArea(chosen.node.bounds),
+        };
+        attempts = [primaryAttempt, ...attempts.filter((entry) => entry.matchKey !== chosen.matchNode.key)];
+      }
+      const record = (list: Attempt[]): Located => {
+        const primary = list[0];
+        if (analysis.matches.length > 1 && primary) {
+          const chosen = analysis.matches.find((match) => match.key === primary.matchKey);
+          const rejected = analysis.matches.filter((match) => match.key !== primary.matchKey);
+          warnings.push(
+            `${analysis.matches.length} matches; chose ${chosen ? describeMatch(chosen) : primary.matchKey}; others: ${rejected.map(describeMatch).join("; ")}`,
+          );
+        }
+        if (primary) {
+          warnings.push(...primary.warnings);
+          if (!primary.unique) warnings.push(`selector is not unique; alternatives recorded`);
+        }
+        if (list.length > 1) {
+          warnings.push(`alternatives: ${list.slice(1).map((attempt) => JSON.stringify(attempt.selector)).join(", ")}`);
+        }
+        return { tree, attempts: list, scrolls, warnings };
       };
-      attempts = [primaryAttempt, ...attempts.filter((entry) => entry.matchKey !== chosen.matchNode.key)];
-    }
-    if (attempts.length > 0) {
-      const primary = attempts[0];
-      if (analysis.matches.length > 1 && primary) {
-        const chosen = analysis.matches.find((match) => match.key === primary.matchKey);
-        const rejected = analysis.matches.filter((match) => match.key !== primary.matchKey);
-        warnings.push(
-          `${analysis.matches.length} matches; chose ${chosen ? describeMatch(chosen) : primary.matchKey}; others: ${rejected.map(describeMatch).join("; ")}`,
+      if (attempts.length > 0) {
+        // Viewport first: an offscreen match still exists, so scroll it into view
+        // while budget remains instead of clicking blind.
+        const visible = attempts.filter((attempt) => attempt.target === undefined || !isOffscreenNode(tree, attempt.target));
+        if (visible.length > 0 || action === "wait") {
+          // Never keep blind offscreen fallbacks: scrolling or failing is safer.
+          return record(visible.length === 0 ? attempts : visible);
+        }
+        if (scrolls >= opts.maxScroll) {
+          return await fail(
+            1,
+            `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s); match is offscreen`,
+          );
+        }
+      }
+      if (attempts.length === 0 && opts.explore === true && !explored) {
+        explored = true;
+        const opened = await openHiddenContainer(client, tree, opts.deadline, opts.aborted);
+        if (opened !== null) {
+          tree = opened.tree;
+          openedLabel = opened.label;
+          warnings.push(`opened hidden container ${JSON.stringify(opened.label)} to find ${JSON.stringify(query)}`);
+          continue;
+        }
+      }
+      if (scrolls >= opts.maxScroll) {
+        return await fail(
+          action === "wait" ? 4 : 1,
+          action === "wait"
+            ? `timeout: waiting for ${JSON.stringify(query)}`
+            : `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s)`,
         );
       }
-      if (primary) {
-        warnings.push(...primary.warnings);
-        if (!primary.unique) warnings.push(`selector is not unique; alternatives recorded`);
+      const containers = scrollablesWithin(tree, opts.within);
+      const scrollable = containers[Math.min(containerIndex, containers.length - 1)] ?? null;
+      if (!scrollable) {
+        return await fail(
+          action === "wait" ? 4 : 1,
+          action === "wait"
+            ? `timeout: waiting for ${JSON.stringify(query)}`
+            : `not found: ${JSON.stringify(query)} (no scrollable container)`,
+        );
       }
-      if (attempts.length > 1) {
-        warnings.push(`alternatives: ${attempts.slice(1).map((attempt) => JSON.stringify(attempt.selector)).join(", ")}`);
+      if (Date.now() >= opts.deadline) {
+        await rollback();
+        throw new DoAbort(4, `timeout while searching for ${JSON.stringify(query)}`);
       }
-      return { tree, attempts, scrolls, warnings };
-    }
-    if (opts.explore === true && !explored) {
-      explored = true;
-      const opened = await openHiddenContainer(client, tree, opts.deadline, opts.aborted);
-      if (opened !== null) {
-        tree = opened.tree;
-        warnings.push(`opened hidden container ${JSON.stringify(opened.label)} to find ${JSON.stringify(query)}`);
+      const before = snapshot(tree);
+      opts.scrollAction();
+      let nodeScrolled = false;
+      try {
+        await scroll(client, scrollable, direction);
+        nodeScrolled = true;
+      } catch (err) {
+        if (!(err instanceof OpError)) throw err;
+      }
+      if (nodeScrolled) {
+        scrolls++;
+        const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
+        tree = outcome.tree;
+        if (outcome.changed) {
+          warnings.push(`node-scrolled ${scrolls} time(s) to find ${JSON.stringify(query)}`);
+          continue;
+        }
+      }
+      // A gesture is a second action and must also fit the scroll budget.
+      if (!opts.locked && scrolls < opts.maxScroll) {
+        if (!nodeScrolled) opts.scrollAction();
+        const points = swipePoints(scrollable.bounds, direction === "forward" ? "up" : "down", 4, 1);
+        await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
+        scrolls++;
+        const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
+        tree = outcome.tree;
+        if (outcome.changed) {
+          warnings.push(
+            `scrolled ${direction === "forward" ? "up" : "down"} ${scrolls} time(s) to find ${JSON.stringify(query)}`,
+          );
+          continue;
+        }
+      }
+      // Forward is exhausted on this container: try backward, then the next one.
+      if (direction === "forward") {
+        direction = "backward";
         continue;
       }
-    }
-    if (scrolls >= opts.maxScroll) {
-      throw new DoAbort(
-        action === "wait" ? 4 : 1,
-        action === "wait"
-          ? `timeout: waiting for ${JSON.stringify(query)}`
-          : `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s)`,
-      );
-    }
-    const scrollable = scrollableWithin(tree, opts.within) ?? null;
-    if (!scrollable) {
-      throw new DoAbort(
-        action === "wait" ? 4 : 1,
-        action === "wait"
-          ? `timeout: waiting for ${JSON.stringify(query)}`
-          : `not found: ${JSON.stringify(query)} (no scrollable container)`,
-      );
-    }
-    if (Date.now() >= opts.deadline) throw new DoAbort(4, `timeout while searching for ${JSON.stringify(query)}`);
-    const before = snapshot(tree);
-    opts.scrollAction();
-    let nodeScrolled = false;
-    try {
-      await scroll(client, scrollable, "forward");
-      nodeScrolled = true;
-    } catch (err) {
-      if (!(err instanceof OpError)) throw err;
-      if (opts.locked) {
-        throw new DoAbort(1, `node scroll failed while input is locked: ${err.message}`);
+      direction = "forward";
+      containerIndex++;
+      if (containerIndex >= containers.length) {
+        if (opts.locked) {
+          return await fail(
+            1,
+            "gestures are unavailable while input is locked; no node scroll changed the screen (disable the lock with --no-lock)",
+            "locked",
+          );
+        }
+        return await fail(
+          action === "wait" ? 4 : 1,
+          action === "wait"
+            ? `timeout: waiting for ${JSON.stringify(query)}`
+            : `not found: ${JSON.stringify(query)} after ${scrolls} scroll(s)`,
+        );
       }
     }
-    if (nodeScrolled) {
-      scrolls++;
-      const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
-      tree = outcome.tree;
-      if (outcome.changed) {
-        warnings.push(`node-scrolled ${scrolls} time(s) to find ${JSON.stringify(query)}`);
-        continue;
-      }
-      if (opts.locked) {
-        throw new DoAbort(1, `node scroll did not change the screen while input is locked`);
-      }
-    }
-    if (opts.locked) {
-      throw new DoAbort(1, "gestures are unavailable while input is locked; no node scroll changed the screen (disable the lock with --no-lock)");
-    }
-    const points = swipePoints(scrollable.bounds, "up", 4, 1);
-    await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
-    scrolls++;
-    const outcome = await pollForChange(client, before, null, false, opts.deadline, opts.aborted);
-    tree = outcome.tree;
-    if (!outcome.changed) {
-      throw new DoAbort(1, `scroll did not change the screen while searching for ${JSON.stringify(query)}`);
-    }
-    warnings.push(`scrolled up ${scrolls} time(s) to find ${JSON.stringify(query)}`);
+  } catch (err) {
+    const code = err instanceof Error && "code" in err ? (err as { code?: unknown }).code : undefined;
+    if (code !== "aborted") await rollback();
+    throw err;
   }
 }
 
@@ -773,6 +1076,7 @@ function makeResult(
     flow,
     tempPath,
     kept: keep,
+    ...(options.until === undefined ? {} : { done: false }),
   };
 }
 
@@ -787,6 +1091,7 @@ export function doPublic(result: DoResult): {
   exitCode: number;
   candidates?: CandidateView[];
   observed?: Observed;
+  done?: boolean;
 } {
   return {
     ok: result.ok,
@@ -798,6 +1103,7 @@ export function doPublic(result: DoResult): {
     exitCode: result.exitCode,
     ...(result.candidates === undefined ? {} : { candidates: result.candidates }),
     ...(result.observed === undefined ? {} : { observed: result.observed }),
+    ...(result.done === undefined ? {} : { done: result.done }),
   };
 }
 
@@ -830,6 +1136,14 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
   if (!Number.isInteger(maxRecover) || maxRecover < 0) throw new UsageError("maxRecover must be a non-negative integer");
   const maxBack = options.maxBack ?? 2;
   if (!Number.isInteger(maxBack) || maxBack < 0) throw new UsageError("maxBack must be a non-negative integer");
+  const until = options.until;
+  if (until !== undefined) validateUntil(until);
+  const maxAttempts = options.maxAttempts ?? 1;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new UsageError("maxAttempts must be an integer >= 1");
+  const guards = options.guards ?? [];
+  if (!Array.isArray(guards)) throw new UsageError("guards must be an array");
+  if (guards.length > 8) throw new UsageError("guards allows at most 8 entries");
+  for (const [index, guard] of guards.entries()) validateGuard(guard, index);
   const deadline = Date.now() + timeoutMs;
   const dryRun = options.dryRun === true;
   const within = options.within && options.within.length > 0 ? options.within : undefined;
@@ -837,6 +1151,9 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
 
   const steps: DoStepResult[] = [];
   const warnings: string[] = [];
+  const failureWarnings: string[] = [];
+  /** A throwing beforeAct hook must reach the caller, not the retry ladder. */
+  let hookFailure: unknown = null;
   const aliases = options.aliases;
   if (aliases !== undefined) {
     for (const segment of segments) {
@@ -872,6 +1189,17 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
   };
   const scrollAction = (): void => {
     countAction();
+  };
+
+  const callBeforeAct = (info: Parameters<NonNullable<DoOptions["beforeAct"]>>[0]): void => {
+    if (options.beforeAct === undefined) return;
+    try {
+      options.beforeAct(info);
+    } catch (err) {
+      // Sentinel code "aborted": the recovery ladder rethrows it at once.
+      hookFailure = err;
+      throw new DoAbort(1, "beforeAct hook failed", "aborted");
+    }
   };
 
   const truncate = (mark: { steps: number; flow: number; warnings: number }): void => {
@@ -1002,6 +1330,16 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       return makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
     }
 
+    // A satisfied goal must not launch anything, so check before `options.app`.
+    if (until !== undefined) {
+      const tree = await dumpTree(client);
+      if (untilMatches(tree, until)) {
+        const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
+        result.done = true;
+        return result;
+      }
+    }
+
     // A lock read is only needed when the caller asked to run locked; an
     // explicit locked device still surfaces through gesture/coordinate errors.
     let locked = false;
@@ -1052,8 +1390,12 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         first: options.first === true,
         ...(options.sid === undefined ? {} : { sid: options.sid }),
         ...(options.node === undefined ? {} : { node: options.node }),
-        explore: options.explore === true,
+        explore: options.explore !== false,
         aborted: checkAborted,
+        warn: (message: string) => {
+          failureWarnings.push(message);
+          warnings.push(message);
+        },
       };
       switch (segment.action) {
         case "open": {
@@ -1108,6 +1450,18 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             const beforeTree = await dumpTree(client);
             const before = snapshot(beforeTree);
             const beforePresent = AxSelect.first(beforeTree.root, choice.selector) !== null;
+            if (options.beforeAct !== undefined) {
+              const liveNode =
+                (choice.target !== undefined ? findByKey(beforeTree.root, choice.target.key) : null) ??
+                (choice.selector.length === 0 ? null : AxSelect.first(beforeTree.root, choice.selector)?.node) ??
+                undefined;
+              callBeforeAct({
+                action: segment.action,
+                target: query,
+                ...(choice.selector.length === 0 ? {} : { selector: choice.selector }),
+                ...(liveNode === undefined ? {} : { node: liveNode }),
+              });
+            }
             try {
               if (choice.target) {
                 await clickNode(client, choice.target, segment.action === "long", deadline);
@@ -1350,13 +1704,78 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       }
     };
 
-    for (const [index, segment] of segments.entries()) {
-      const target = targetLabel(segment);
-      if (hud !== null) {
-        const label = target === undefined ? segment.action : `${segment.action} ${target}`;
-        await hud.update(`step ${index + 1}/${segments.length}: ${label}`);
+    const guardLastRun: (number | undefined)[] = guards.map(() => undefined);
+    /** Traps run before every segment; a matching guard acts once per cooldown. */
+    const runGuards = async (): Promise<boolean> => {
+      let acted = false;
+      for (let index = 0; index < guards.length; index++) {
+        const guard = guards[index];
+        if (guard === undefined) continue;
+        const cooldownMs = guard.cooldownMs ?? 5000;
+        const now = Date.now();
+        const last = guardLastRun[index];
+        if (last !== undefined && now - last < cooldownMs) continue;
+        const guardTree = await dumpTree(client);
+        const entry = AxSelect.first(guardTree.root, guard.sel);
+        if (entry === null) continue;
+        guardLastRun[index] = now;
+        countAction();
+        const node = entry.node;
+        const label = (node.text || node.desc || node.id || JSON.stringify(guard.sel)).trim();
+        if (guard.action === "click") callBeforeAct({ action: "guard", target: label, node, selector: guard.sel });
+        try {
+          if (guard.action === "click") await clickNode(client, node, false, deadline);
+          else await pressKey(client, guard.action);
+          warnings.push(`guard: ${guard.action} ${JSON.stringify(label)}`);
+        } catch (err) {
+          if (!(err instanceof OpError)) throw err;
+          warnings.push(`guard: ${guard.action} failed: ${err.message}`);
+        }
+        acted = true;
       }
-      const outcome = await runWithRecovery({
+      return acted;
+    };
+
+    const doneResult = (): DoResult => {
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
+      if (until !== undefined) result.done = true;
+      return result;
+    };
+    const checkUntil = async (): Promise<boolean> => {
+      if (until === undefined) return false;
+      return untilMatches(await dumpTree(client), until);
+    };
+    const taskMode = until !== undefined || maxAttempts > 1;
+    const seenStates = new Set<string>();
+    let attemptMark = mark();
+    let attemptCompleted = completedSegments.length;
+    let finalError: unknown = null;
+    for (let attemptNo = 1; ; attemptNo++) {
+      // A satisfied goal ends the run before any action or retry.
+      if (await checkUntil()) return doneResult();
+      if (attemptNo > 1) {
+        truncate(attemptMark);
+        completedSegments.length = attemptCompleted;
+        if (hud !== null) await hud.update(`attempt ${attemptNo}/${maxAttempts}`);
+      }
+      attemptMark = mark();
+      attemptCompleted = completedSegments.length;
+      const stateTree = await dumpTree(client);
+      const stateKey = `${stateTree.pkg}\u0000${snapshot(stateTree).stableSignatures}`;
+      if (attemptNo > 1 && seenStates.has(stateKey)) {
+        throw new DoAbort(1, `repeated screen state on attempt ${attemptNo}; aborting`, "loop_detected");
+      }
+      seenStates.add(stateKey);
+
+      try {
+        for (const [index, segment] of segments.entries()) {
+          const target = targetLabel(segment);
+          if (hud !== null) {
+            const label = target === undefined ? segment.action : `${segment.action} ${target}`;
+            await hud.update(`step ${index + 1}/${segments.length}: ${label}`);
+          }
+          if (await runGuards() && (await checkUntil())) return doneResult();
+          const outcome = await runWithRecovery({
             client,
             journal,
             step: index + 1,
@@ -1382,20 +1801,43 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             relaunch: replay,
             shotOnFail: options.shotOnFail === true,
           });
-      const step = steps[steps.length - 1];
-      recordGrants(step);
-      if (step && outcome.attempts > 1) {
-        step.attempts = outcome.attempts;
-        step.recovered = true;
+          const step = steps[steps.length - 1];
+          recordGrants(step);
+          if (step && outcome.attempts > 1) {
+            step.attempts = outcome.attempts;
+            step.recovered = true;
+          }
+          completedSegments.push(segment);
+          if (await checkUntil()) return doneResult();
+        }
+        finalError = null;
+      } catch (err) {
+        if (!taskMode || !recoverableAttemptError(err)) throw err;
+        finalError = err;
       }
-      completedSegments.push(segment);
+      if (until === undefined && finalError === null) break;
+      if (attemptNo >= maxAttempts) break;
+      if (Date.now() >= deadline) throw new DoAbort(4, "timeout before retrying the task", "timeout");
+    }
+    if (finalError !== null) throw finalError;
+    if (until !== undefined) {
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 1);
+      result.code = "until_not_met";
+      result.done = false;
+      return result;
     }
     await guardAbort();
     return makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
   } catch (err) {
+    if (hookFailure !== null) throw hookFailure;
     recordGrants();
+    for (const warning of failureWarnings) {
+      if (!warnings.includes(warning)) warnings.push(warning);
+    }
     if (err instanceof BridgeError) throw err;
     if (err instanceof UsageError) throw err;
+    // Confirmation and user abort must reach the caller; never become a result.
+    if (err instanceof OpError && (err.code === "confirmation_required" || err.code === "aborted")) throw err;
     if (err instanceof AmbiguousError) {
       errors.push(err.message);
       const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 1);
