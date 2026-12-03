@@ -820,9 +820,11 @@ export function hasAppContent(root: UiNode): boolean {
   return false;
 }
 
-async function pollLaunchTree(client: BridgeClient): Promise<TreeInfo | null> {
+async function pollLaunchTree(client: BridgeClient, readyBy: number): Promise<TreeInfo | null> {
   try {
-    return await dumpTree(client);
+    const res = await client.call("tree", {}, Math.max(1, readyBy - Date.now()));
+    checkResult(res);
+    return treeFromValue(res.value);
   } catch {
     // The tree is advisory; keep the launch result and retry within the budget.
     return null;
@@ -850,7 +852,7 @@ async function waitForAppReady(
   let settleHash = "";
   let settleTicks = 0;
   while (Date.now() < deadline) {
-    const tree = await pollLaunchTree(client);
+    const tree = await pollLaunchTree(client, deadline);
     if (tree === null) {
       await sleep(Math.min(READY_POLL_MS, Math.max(0, deadline - Date.now())));
       continue;

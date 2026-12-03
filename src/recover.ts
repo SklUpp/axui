@@ -995,8 +995,13 @@ export async function grantPermission(
 }
 
 /** Clicks the negative control of an allowlisted dialog; never a destructive one. */
-export async function dismissDialog(client: BridgeClient, tree: TreeInfo): Promise<boolean> {
+export async function dismissDialog(
+  client: BridgeClient,
+  tree: TreeInfo,
+  onMatch?: () => void,
+): Promise<boolean> {
   const roots: UiNode[] = [tree.root];
+  let notified = false;
   while (roots.length > 0) {
     const node = roots.shift();
     if (!node) continue;
@@ -1006,6 +1011,11 @@ export async function dismissDialog(client: BridgeClient, tree: TreeInfo): Promi
         if (!matchesAny([dialog.pkg], tree.pkg)) continue;
         if (!matchesAny(dialog.dismiss, label)) continue;
         if (matchesAny(dialog.destructive, label)) continue;
+        // Only a real allowlisted match spends the caller's budget.
+        if (!notified) {
+          notified = true;
+          onMatch?.();
+        }
         try {
           await clickMatch(client, selectorFor(node), { timeoutMs: 2000 });
           return true;

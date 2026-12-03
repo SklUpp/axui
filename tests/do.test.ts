@@ -82,6 +82,8 @@ interface StubDevice {
   keys: string[];
   /** Count of `tree` dumps requested by the engine. */
   treeDumps?: number;
+  /** Called after each tree dump, e.g. to advance a stubbed screen. */
+  onTree?: () => void;
   onClick?: (key: string) => void;
   onSwipe?: () => void;
   /** Returns whether the scroll changed the screen; mutate `tree` when true. */
@@ -146,6 +148,7 @@ function stubClient(device: StubDevice): BridgeClient {
       switch (op) {
         case "tree": {
           device.treeDumps = (device.treeDumps ?? 0) + 1;
+          device.onTree?.();
           return { ok: true, value: structuredClone(device.tree) };
         }
         case "setText": {
@@ -1064,6 +1067,49 @@ describe("runDo task mode and viewport behavior", () => {
 
     expect(device.clicks).toHaveLength(0);
     expect(result.ok).toBe(false);
+  });
+
+  test("non-dismissible foreign windows spend no launch budget", async () => {
+    const home = uiNode({
+      cls: "android.widget.TextView",
+      text: "Home",
+      bounds: [100, 100, 980, 220],
+    });
+    const foreign = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [home]),
+      "launcher",
+    );
+    foreign.pkg = "com.android.launcher3";
+    const ready = uiNode({
+      cls: "android.widget.Button",
+      text: "Ready",
+      clickable: true,
+      bounds: [100, 600, 980, 720],
+    });
+    const app = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [ready]),
+      "app",
+    );
+    const device: StubDevice = { tree: foreign, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onTree = () => {
+      if ((device.treeDumps ?? 0) >= 2) device.tree = app;
+    };
+    device.onClick = () => {
+      app.hash = "app-ready";
+      ready.text = "Done";
+    };
+
+    const result = await runDo(stubClient(device), {
+      app: "Example",
+      goal: "click Ready",
+      maxActions: 2,
+      maxRecover: 1,
+      maxScroll: 0,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.steps.map((step) => step.action)).toEqual(["open", "click"]);
+    expect(device.clicks).toHaveLength(1);
   });
 
   test("rechecks until after a guard acts", async () => {

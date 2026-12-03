@@ -288,6 +288,30 @@ describe("launch readiness", () => {
     expect(result.tree).toBeUndefined();
   });
 
+  test("bounds each readiness tree poll to the remaining budget", async () => {
+    const content = tree(
+      node({ cls: "android.widget.FrameLayout" }, [node({ cls: "android.widget.TextView", text: "Ready" })]),
+    );
+    content.hash = "content";
+    const pollTimeouts: number[] = [];
+    const client = {
+      async call(op: string, _args?: unknown, timeoutMs?: number) {
+        if (op === "launch") return { ok: true, value: { pkg: target }, ms: 1 };
+        if (op === "tree") {
+          pollTimeouts.push(timeoutMs ?? 0);
+          return { ok: true, value: content, ms: 1 };
+        }
+        return { ok: true, value: {}, ms: 1 };
+      },
+    } as unknown as BridgeClient;
+
+    const result = await launchApp(client, target, { timeoutMs: 500, readyTimeoutMs: 200, settleMs: 10 });
+
+    expect(result.tree?.hash).toBe("content");
+    expect(pollTimeouts.length).toBeGreaterThan(0);
+    expect(pollTimeouts.every((ms) => ms > 0 && ms <= 200)).toBe(true);
+  });
+
   test("onWait sees each foreign window once and retries after it acts", async () => {
     const foreign = tree(node({ cls: "android.widget.FrameLayout" }));
     foreign.pkg = "com.android.permissioncontroller";

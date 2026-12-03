@@ -1260,10 +1260,13 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           ) {
             return false;
           }
-          countAction();
-          launchDismissals++;
           try {
-            return await dismissDialog(client, tree);
+            // Budget is spent only when an allowlisted dialog actually matches,
+            // so ordinary foreground transitions cost nothing.
+            return await dismissDialog(client, tree, () => {
+              countAction();
+              launchDismissals++;
+            });
           } catch (err) {
             if (!(err instanceof OpError)) throw err;
             return false;
