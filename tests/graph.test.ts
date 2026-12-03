@@ -422,7 +422,7 @@ describe("graph recorder", () => {
 describe("graph recorder client cache", () => {
   const pkg = "com.example.app";
 
-  test("two recorders on one client reuse device, version, and the in-memory graph", async () => {
+  test("two recorders share the device and RAM graph while each checks the version", async () => {
     const dir = tempDir();
     const client = countingClient([pkg]);
     const first = createGraphRecorder(client, { dir });
@@ -435,14 +435,15 @@ describe("graph recorder client cache", () => {
     expect(client.stats.apps).toBe(1);
 
     const second = createGraphRecorder(client, { dir });
+    // RAM graph identity is shared; the version check is fresh for this run.
     expect(await second.peekGraph(pkg)).toBe(firstGraph);
     expect(client.stats.health).toBe(1);
-    expect(client.stats.apps).toBe(1);
+    expect(client.stats.apps).toBe(2);
 
     await second.recordScreen(
       tree([node({ key: "0.0", gid: "beta", id: "beta-btn", cls: "android.widget.Button", clickable: true })], "hash-b"),
     );
-    expect(client.stats.apps).toBe(1);
+    expect(client.stats.apps).toBe(2);
     expect((await first.peekGraph(pkg))?.screens).toHaveLength(2);
   });
 
@@ -468,11 +469,11 @@ describe("graph recorder client cache", () => {
     // Force a distinct mtime without guessing a wall-clock duration.
     utimesSync(path, 2_000_000_000, 2_000_000_000);
     expect((await second.peekGraph(pkg))?.screens).toHaveLength(2);
-    expect(client.stats.apps).toBe(1);
+    expect(client.stats.apps).toBe(2);
 
     unlinkSync(path);
     expect(await second.peekGraph(pkg)).toBeUndefined();
-    expect(client.stats.apps).toBe(1);
+    expect(client.stats.apps).toBe(2);
 
     await second.recordScreen(
       tree([node({ key: "0.0", gid: "gamma", id: "gamma-btn", cls: "android.widget.Button", clickable: true })], "hash-c"),
@@ -509,6 +510,32 @@ describe("graph recorder client cache", () => {
     expect(healthCalls).toBe(2);
   });
 
+  test("malformed health payload clears the cached device key", async () => {
+    const dir = tempDir();
+    let malformed = true;
+    let healthCalls = 0;
+    const client = {
+      async health() {
+        healthCalls += 1;
+        return malformed ? {} : { agent: { brand: "Test", model: "Phone", sdk: 34 } };
+      },
+      async call(op: string) {
+        if (op !== "apps") return { ok: false, code: "unknown_op", error: op, ms: 0 };
+        return { ok: true, value: { apps: [{ pkg, label: pkg, versionCode: 1, versionName: "1.0" }] }, ms: 0 };
+      },
+    } as unknown as BridgeClient;
+    const first = createGraphRecorder(client, { dir });
+    await first.recordScreen(
+      tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
+    );
+    expect(healthCalls).toBe(1);
+
+    malformed = false;
+    const second = createGraphRecorder(client, { dir });
+    await second.peekGraph(pkg);
+    expect(healthCalls).toBe(2);
+  });
+
   test("failed apps lookup retries instead of caching undefined", async () => {
     const dir = tempDir();
     let appsOk = false;
@@ -541,12 +568,14 @@ describe("graph recorder client cache", () => {
     expect(recovered.screens).toHaveLength(1);
   });
 
-  test("app version cache expires after its TTL", async () => {
+  test("a new recorder detects an app upgrade immediately and reuses the RAM graph", async () => {
     const dir = tempDir();
     let versionName = "1.0";
     let appsCalls = 0;
+    let healthCalls = 0;
     const client = {
       async health() {
+        healthCalls += 1;
         return { agent: { brand: "Test", model: "Phone", sdk: 34 } };
       },
       async call(op: string) {
@@ -555,23 +584,33 @@ describe("graph recorder client cache", () => {
         return { ok: true, value: { apps: [{ pkg, label: pkg, versionCode: 1, versionName }] }, ms: 0 };
       },
     } as unknown as BridgeClient;
-    const rec = createGraphRecorder(client, { dir, versionTtlMs: 0 });
-    await rec.recordScreen(
+    const first = createGraphRecorder(client, { dir });
+    await first.recordScreen(
       tree([node({ key: "0.0", gid: "alpha", id: "alpha-btn", cls: "android.widget.Button", clickable: true })], "hash-a"),
     );
     expect(appsCalls).toBe(1);
+    expect(healthCalls).toBe(1);
     expect(loadGraphByKeys("Test-Phone-sdk34", pkg, { dir }).appVersion).toBe("1:1.0");
 
     versionName = "2.0";
-    expect(await rec.peekGraph(pkg)).toBeUndefined();
+    const second = createGraphRecorder(client, { dir });
+    expect(await second.peekGraph(pkg)).toBeUndefined();
+    expect(healthCalls).toBe(1);
     expect(appsCalls).toBe(2);
 
-    await rec.recordScreen(
+    await second.recordScreen(
       tree([node({ key: "0.0", gid: "beta", id: "beta-btn", cls: "android.widget.Button", clickable: true })], "hash-b"),
     );
-    const upgraded = loadGraphByKeys("Test-Phone-sdk34", pkg, { dir });
-    expect(upgraded.appVersion).toBe("1:2.0");
-    expect(upgraded.screens).toHaveLength(1);
+    expect(appsCalls).toBe(2);
+    const upgraded = await second.peekGraph(pkg);
+    expect(upgraded?.appVersion).toBe("1:2.0");
+    expect(upgraded?.screens).toHaveLength(1);
+
+    // A matching-version run still gets the same RAM GraphFile, not a disk read.
+    const third = createGraphRecorder(client, { dir });
+    expect(await third.peekGraph(pkg)).toBe(upgraded);
+    expect(healthCalls).toBe(1);
+    expect(appsCalls).toBe(3);
   });
 
   test("external disk update wins over a stale in-memory app version", async () => {

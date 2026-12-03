@@ -972,8 +972,6 @@ export interface GraphRecorderOptions {
   persistLabels?: boolean;
   /** Share the device/version/loaded-graph cache across recorders for the same client; default true. */
   sharedCache?: boolean;
-  /** App-version cache TTL in ms; default 30000. */
-  versionTtlMs?: number;
 }
 
 export interface GraphRecorder {
@@ -996,19 +994,11 @@ interface CachedClientGraph {
   mtimeMs: number | null;
 }
 
-interface CachedAppVersion {
-  promise: Promise<string | undefined>;
-  at: number;
-}
-
 interface ClientGraphCache {
   /** Cleared on failed discovery so the next call retries instead of pinning a fallback. */
   deviceKey?: Promise<string>;
-  versions: Map<string, CachedAppVersion>;
   graphs: Map<string, CachedClientGraph>;
 }
-
-const VERSION_TTL_MS = 30_000;
 
 /** Warm per-client cache so MCP/REPL calls reuse one discovery and one file read. */
 const clientGraphCaches = new WeakMap<BridgeClient, ClientGraphCache>();
@@ -1030,7 +1020,6 @@ function graphMtimeMs(device: string, pkg: string, dir: string): number | null {
 function newClientGraphCache(deviceKey?: string): ClientGraphCache {
   return {
     ...(deviceKey === undefined ? {} : { deviceKey: Promise.resolve(deviceKey) }),
-    versions: new Map(),
     graphs: new Map(),
   };
 }
@@ -1058,18 +1047,19 @@ function clientDeviceKey(
 ): Promise<string> {
   if (cache.deviceKey !== undefined) return cache.deviceKey;
   const ms = deadline === undefined ? 500 : Math.max(1, Math.min(500, deadline - Date.now()));
-  const probe = client.health(ms).then(
-    (health) => {
+  const probe = client
+    .health(ms)
+    .then((health) => {
       const key = deviceKeyFromHealth(health);
       // "default" is the failure label; never keep it across calls.
       if (key === "default") cache.deviceKey = undefined;
       return key;
-    },
-    () => {
+    })
+    .catch(() => {
+      // Includes malformed health payloads that make derivation throw.
       cache.deviceKey = undefined;
       return "default";
-    },
-  );
+    });
   cache.deviceKey = probe;
   return probe;
 }
@@ -1086,25 +1076,24 @@ async function fetchAppVersion(
   return `${app.versionCode ?? ""}:${app.versionName ?? ""}`;
 }
 
+/** Per-recorder version cache: one `apps()` per run, fresh on every new run. */
 function clientAppVersion(
   client: BridgeClient,
-  cache: ClientGraphCache,
+  versions: Map<string, Promise<string | undefined>>,
   pkg: string,
   deadline?: number,
-  ttlMs = VERSION_TTL_MS,
 ): Promise<string | undefined> {
-  const now = Date.now();
-  const cached = cache.versions.get(pkg);
-  if (cached !== undefined && now - cached.at < ttlMs) return cached.promise;
-  const ms = deadline === undefined ? 800 : Math.max(1, Math.min(800, deadline - Date.now()));
-  let promise: Promise<string | undefined>;
-  promise = fetchAppVersion(client, pkg, ms).catch(() => {
-    // Transport failures must not poison the TTL cache; retry on the next call.
-    if (cache.versions.get(pkg)?.promise === promise) cache.versions.delete(pkg);
-    return undefined;
-  });
-  cache.versions.set(pkg, { promise, at: now });
-  return promise;
+  let version = versions.get(pkg);
+  if (version === undefined) {
+    const ms = deadline === undefined ? 800 : Math.max(1, Math.min(800, deadline - Date.now()));
+    version = fetchAppVersion(client, pkg, ms).catch(() => {
+      // Transport failures must not poison the run cache; retry on the next call.
+      versions.delete(pkg);
+      return undefined;
+    });
+    versions.set(pkg, version);
+  }
+  return version;
 }
 
 function loadCachedGraph(
@@ -1150,12 +1139,13 @@ export async function peekClientGraph(
   if (opts.deadline !== undefined && Date.now() >= opts.deadline) return undefined;
   const dir = opts.dir ?? graphDir();
   const cache = clientGraphCache(client, opts);
+  const versions = new Map<string, Promise<string | undefined>>();
   try {
     const device = await clientDeviceKey(client, cache, opts.deadline);
     const appVersion =
       opts.appVersion !== undefined
         ? opts.appVersion
-        : await clientAppVersion(client, cache, pkg, opts.deadline, opts.versionTtlMs);
+        : await clientAppVersion(client, versions, pkg, opts.deadline);
     const graph = loadCachedGraph(cache, dir, device, pkg, appVersion, opts.onWarn);
     return graph.screens.length > 0 ? graph : undefined;
   } catch {
@@ -1179,9 +1169,11 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
   const cache = clientGraphCache(client, opts);
   /** Graphs this recorder loaded, so flush never rewrites peek-only entries. */
   const touched = new Set<string>();
+  /** App version is per run: a new recorder always re-checks for upgrades. */
+  const versions = new Map<string, Promise<string | undefined>>();
 
   const versionOf = (pkg: string): Promise<string | undefined> =>
-    clientAppVersion(client, cache, pkg, opts.deadline, opts.versionTtlMs);
+    clientAppVersion(client, versions, pkg, opts.deadline);
 
   const graphFor = async (pkg: string): Promise<GraphFile> => {
     const device = await clientDeviceKey(client, cache, opts.deadline);

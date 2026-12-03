@@ -1702,7 +1702,7 @@ describe("ax_graph_path", () => {
     expect(await session.end()).toBe(0);
   }, 20000);
 
-  test("ax_auto emitFlow returns flow and ax_graph_path reuses the warm cache", async () => {
+  test("ax_auto emitFlow returns flow and ax_graph_path reuses the warm graph", async () => {
     const fake = await bridge();
     const dir = mkdtempSync(join(tmpdir(), "axui-graph-"));
     const session = await initialized(fake, { AX_GRAPH_DIR: dir });
@@ -1725,7 +1725,8 @@ describe("ax_graph_path", () => {
     const pathValue = obj(path.structuredContent);
     expect(pathValue.ok).toBe(true);
     expect(pathValue.found).toBe(true);
-    expect(fake.state.opLog.filter((op) => op === "apps").length).toBe(appsBefore);
+    // Each graph path re-checks the live version; the shared graph itself stays in RAM.
+    expect(fake.state.opLog.filter((op) => op === "apps").length).toBe(appsBefore + 1);
 
     const failed = await session.callTool(3, "ax_auto", {
       goal: "click NoSuchControl",
