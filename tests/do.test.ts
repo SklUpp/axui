@@ -922,4 +922,63 @@ describe("runDo task mode and viewport behavior", () => {
     }
   }, 10000);
 
+
+  test("maxActions stops before a fallback swipe after a no-op node scroll", async () => {
+    const status = uiNode({ cls: "android.widget.TextView", text: "Idle", bounds: [100, 0, 900, 100] });
+    const list = uiNode({ cls: "android.widget.ListView", scrollable: true, bounds: [0, 300, 1000, 900] });
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [status, list])),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onScroll = () => false;
+    const result = await runDo(stubClient(device), {
+      goal: "click Target",
+      maxScroll: 5,
+      maxActions: 1,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(false);
+    expect(device.scrolls).toHaveLength(1);
+    expect(device.swipes).toBe(0);
+    expect(result.errors?.join(" ")).toContain("max-actions 1");
+  }, 10000);
+
+  test("rejects unknown keys inside relation selectors", async () => {
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] })),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    await expect(
+      runDo(stubClient(device), {
+        goal: "wait 10",
+        until: { sel: [{ rightOf: { bogus: true } as never }] },
+      }),
+    ).rejects.toThrow(/unknown key/);
+  });
+
+  test("stops after the first guard once until is met", async () => {
+    const fake = await bridge();
+    fake.state.screen = "welcome";
+    const client = new BridgeClient({ url: fake.url, token: fake.token });
+    const result = await runDo(client, {
+      goal: "wait 10",
+      until: { text: "Login" },
+      guards: [
+        { sel: [{ text: "Logout" }], action: "click" },
+        { sel: [{ text: "Login" }], action: "click" },
+      ],
+    });
+    expect(result.ok).toBe(true);
+    expect(result.done).toBe(true);
+    expect<string>(fake.state.screen).toBe("login");
+    expect(fake.state.toast).toBeNull();
+    expect(result.warnings.filter((warning) => warning.startsWith("guard: "))).toHaveLength(1);
+  });
+
 });

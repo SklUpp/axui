@@ -516,20 +516,50 @@ const CONDITION_KEYS: ReadonlySet<string> = new Set([
   "not",
 ]);
 
-function validateConditionShape(condition: unknown, label: string): void {
+const RELATION_ONLY_KEYS: ReadonlySet<string> = new Set(["margin", "anchor"]);
+
+function validateNestedCondition(value: unknown, label: string): void {
+  if (Array.isArray(value)) {
+    if (value.length === 0) throw new UsageError(`${label} must be a non-empty selector`);
+    value.forEach((group, index) => validateConditionShape(group, `${label}[${index}]`));
+    return;
+  }
+  validateConditionShape(value, label);
+}
+
+function validateConditionShape(
+  condition: unknown,
+  label: string,
+  extraKeys?: ReadonlySet<string>,
+): void {
   if (!condition || typeof condition !== "object" || Array.isArray(condition)) {
     throw new UsageError(`${label} must be an object`);
   }
   const record = condition as Record<string, unknown>;
   if (Object.keys(record).length === 0) throw new UsageError(`${label} must not be empty`);
   for (const [key, value] of Object.entries(record)) {
+    if (extraKeys?.has(key) === true) {
+      if (key === "margin") {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new UsageError(`${label}.margin must be a number`);
+        }
+      } else {
+        validateNestedCondition(value, `${label}.anchor`);
+      }
+      continue;
+    }
     if (!CONDITION_KEYS.has(key)) throw new UsageError(`${label} has unknown key ${JSON.stringify(key)}`);
-    if (key === "within" || key === "hasChild" || key === "not") {
+    if (key === "rightOf" || key === "leftOf" || key === "above" || key === "below") {
       if (Array.isArray(value)) {
+        if (value.length === 0) throw new UsageError(`${label}.${key} must be a non-empty selector`);
         value.forEach((group, index) => validateConditionShape(group, `${label}.${key}[${index}]`));
       } else {
-        validateConditionShape(value, `${label}.${key}`);
+        validateConditionShape(value, `${label}.${key}`, RELATION_ONLY_KEYS);
       }
+      continue;
+    }
+    if (key === "within" || key === "hasChild" || key === "not") {
+      validateNestedCondition(value, `${label}.${key}`);
     }
   }
 }
@@ -780,6 +810,7 @@ async function openHiddenContainer(
   tree: TreeInfo,
   deadline: number,
   aborted?: () => void,
+  onOpened?: (label: string) => void,
 ): Promise<{ tree: TreeInfo; label: string } | null> {
   const opener = findOpenAffordance(tree.root);
   if (opener === null) return null;
@@ -787,6 +818,8 @@ async function openHiddenContainer(
   const selector: Selector = opener.text ? [{ text: opener.text }] : [{ desc: opener.desc ?? label }];
   const before = snapshot(tree);
   await clickMatch(client, selector, { timeoutMs: Math.min(VERIFY_TIMEOUT_MS, Math.max(1, deadline - Date.now())) });
+  // Record before polling: an abort or timeout here still needs a rollback.
+  onOpened?.(label);
   const outcome = await pollForChange(client, before, null, false, deadline, aborted);
   return outcome.changed ? { tree: outcome.tree, label } : null;
 }
@@ -948,13 +981,15 @@ async function locate(
       }
       if (attempts.length === 0 && opts.explore === true && !explored) {
         explored = true;
-        const opened = await openHiddenContainer(client, tree, opts.deadline, opts.aborted);
+        const opened = await openHiddenContainer(client, tree, opts.deadline, opts.aborted, (label) => {
+          openedLabel = label;
+        });
         if (opened !== null) {
           tree = opened.tree;
-          openedLabel = opened.label;
           warnings.push(`opened hidden container ${JSON.stringify(opened.label)} to find ${JSON.stringify(query)}`);
           continue;
         }
+        openedLabel = null;
       }
       if (scrolls >= opts.maxScroll) {
         return await fail(
@@ -998,7 +1033,8 @@ async function locate(
       }
       // A gesture is a second action and must also fit the scroll budget.
       if (!opts.locked && scrolls < opts.maxScroll) {
-        if (!nodeScrolled) opts.scrollAction();
+        // The gesture is its own action even when the node scroll already ran.
+        opts.scrollAction();
         const points = swipePoints(scrollable.bounds, direction === "forward" ? "up" : "down", 4, 1);
         await swipe(client, points.x1, points.y1, points.x2, points.y2, 300);
         scrolls++;
@@ -1035,8 +1071,7 @@ async function locate(
       }
     }
   } catch (err) {
-    const code = err instanceof Error && "code" in err ? (err as { code?: unknown }).code : undefined;
-    if (code !== "aborted") await rollback();
+    await rollback();
     throw err;
   }
 }
@@ -1704,10 +1739,22 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       }
     };
 
+    const doneResult = (): DoResult => {
+      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
+      if (until !== undefined) result.done = true;
+      return result;
+    };
+    const checkUntil = async (): Promise<boolean> => {
+      if (until === undefined) return false;
+      return untilMatches(await dumpTree(client), until);
+    };
+
     const guardLastRun: (number | undefined)[] = guards.map(() => undefined);
-    /** Traps run before every segment; a matching guard acts once per cooldown. */
+    /**
+     * Traps run before every segment; a matching guard acts once per cooldown.
+     * Returns true as soon as `until` holds, so later guards never run.
+     */
     const runGuards = async (): Promise<boolean> => {
-      let acted = false;
       for (let index = 0; index < guards.length; index++) {
         const guard = guards[index];
         if (guard === undefined) continue;
@@ -1731,19 +1778,9 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
           if (!(err instanceof OpError)) throw err;
           warnings.push(`guard: ${guard.action} failed: ${err.message}`);
         }
-        acted = true;
+        if (await checkUntil()) return true;
       }
-      return acted;
-    };
-
-    const doneResult = (): DoResult => {
-      const result = makeResult({ steps, warnings, errors, flowSteps, goal }, options, 0);
-      if (until !== undefined) result.done = true;
-      return result;
-    };
-    const checkUntil = async (): Promise<boolean> => {
-      if (until === undefined) return false;
-      return untilMatches(await dumpTree(client), until);
+      return false;
     };
     const taskMode = until !== undefined || maxAttempts > 1;
     const seenStates = new Set<string>();
@@ -1774,7 +1811,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             const label = target === undefined ? segment.action : `${segment.action} ${target}`;
             await hud.update(`step ${index + 1}/${segments.length}: ${label}`);
           }
-          if (await runGuards() && (await checkUntil())) return doneResult();
+          if (await runGuards()) return doneResult();
           const outcome = await runWithRecovery({
             client,
             journal,
