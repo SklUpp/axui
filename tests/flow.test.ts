@@ -357,13 +357,8 @@ describe("ax flow", () => {
           retry: {
             attempts: 2,
             steps: [
-              {
-                click: {
-                  sel: [{ text: "Login" }, { text: "Logout" }],
-                  verifyText: "Sign in",
-                  timeoutMs: 100,
-                },
-              },
+              { click: { sel: [{ text: "Login" }, { text: "Logout" }] } },
+              { waitFor: { sel: [{ text: "Sign in" }], timeoutMs: 100 } },
             ],
           },
         },

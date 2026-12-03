@@ -16,6 +16,7 @@ import {
   type Api,
 } from "./api.ts";
 import { HudSession, OpError, act } from "./ops.ts";
+import { GuardRunner, isRecoverableAttemptError, scopedEntries, substitute, validateGuards } from "./guards.ts";
 import { exitCodeFor } from "./schema.ts";
 import { AxSelect } from "./select.ts";
 import {
@@ -25,7 +26,6 @@ import {
   RecoveryTimeoutError,
   candidateViews,
   captureFailureShot,
-  nodeInScope,
   observedOf,
   safeTree,
   resolveCandidates,
@@ -37,7 +37,6 @@ import type {
   ActVerify,
   Condition,
   Flow,
-  FlowGuard,
   FlowStep,
   FlowVarField,
   KeyName,
@@ -87,8 +86,6 @@ const STEP_KEYS = [
   "log",
 ] as const;
 
-const GUARD_TIMEOUT_MS = 5000;
-const GUARD_COOLDOWN_MS = 1000;
 const VAR_FIELDS: readonly FlowVarField[] = ["text", "desc", "id", "cls"];
 
 type StepKey = (typeof STEP_KEYS)[number];
@@ -174,21 +171,6 @@ function optionalBoolean(value: unknown, what: string): boolean | undefined {
 function requireSelector(value: unknown, what: string): Selector {
   if (!Array.isArray(value)) throw new FlowError(`${what} must be an array of conditions`);
   return value.map((item, i) => parseObject(item, `${what}[${i}]`) as unknown as Condition);
-}
-
-function substitute(value: unknown, vars: Record<string, string>): unknown {
-  if (typeof value === "string") {
-    return value.replace(/\$\{([^}]+)\}/g, (whole, name: string) =>
-      Object.prototype.hasOwnProperty.call(vars, name) ? vars[name] : whole,
-    );
-  }
-  if (Array.isArray(value)) return value.map((item) => substitute(item, vars));
-  if (typeof value === "object" && value !== null) {
-    const out: Record<string, unknown> = {};
-    for (const [key, item] of Object.entries(value)) out[key] = substitute(item, vars);
-    return out;
-  }
-  return value;
 }
 
 function collectVars(raw: Record<string, unknown>, overrides: Record<string, string>): Record<string, string> {
@@ -430,28 +412,6 @@ function validateStep(value: unknown, index: number, flowApp: string | undefined
   return step;
 }
 
-function validateGuards(value: unknown): FlowGuard[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) throw new FlowError(`guards must be an array`);
-  if (value.length > 8) throw new FlowError(`guards allows at most 8 entries`);
-  return value.map((raw, i) => {
-    const body = parseObject(raw, `guards[${i}]`);
-    const action = requireString(body.action, `guards[${i}].action`);
-    if (action !== "click" && action !== "back" && action !== "home") {
-      throw new FlowError(`guards[${i}].action must be "click", "back" or "home"`);
-    }
-    const cooldownMs = optionalNumber(body.cooldownMs, `guards[${i}].cooldownMs`);
-    if (cooldownMs !== undefined && cooldownMs < 0) {
-      throw new FlowError(`guards[${i}].cooldownMs must be non-negative`);
-    }
-    return {
-      sel: requireSelector(body.sel, `guards[${i}].sel`),
-      action,
-      ...(cooldownMs === undefined ? {} : { cooldownMs }),
-    };
-  });
-}
-
 function validateFlow(substituted: unknown, file: string): Flow {
   const root = parseObject(substituted, `${file}: flow`);
   const name = root.name === undefined ? "flow" : requireString(root.name, "name");
@@ -459,7 +419,9 @@ function validateFlow(substituted: unknown, file: string): Flow {
   if (!Array.isArray(root.steps)) throw new FlowError(`${file}: steps must be an array`);
   const steps = root.steps.map((raw, i) => validateStep(raw, i + 1, app));
   if (steps.length === 0) throw new FlowError(`${file}: flow has no steps`);
-  const guards = validateGuards(root.guards);
+  const guards = validateGuards(root.guards, (message) => new FlowError(message), (sel, label) => {
+    requireSelector(sel, label);
+  });
   const restart = optionalBoolean(root.restart, "restart");
   return { name, app, ...(restart === undefined ? {} : { restart }), steps, guards };
 }
@@ -469,20 +431,6 @@ function actionKey(step: FlowStep): StepKey {
     if (step[key] !== undefined) return key;
   }
   throw new FlowError("empty step");
-}
-
-async function scopedEntries(
-  client: BridgeClient,
-  sel: Selector,
-  within: Selector,
-): Promise<NodeHandle[]> {
-  const tree = await dumpTree(client);
-  if (AxSelect.first(tree.root, within) === null) {
-    throw new ApiError(`within selector matched nothing: ${JSON.stringify(within)}`, "scope_not_found");
-  }
-  return AxSelect.find(tree.root, sel, { limit: 200 })
-    .filter((entry) => nodeInScope(tree, entry.node, within))
-    .map((entry) => new NodeHandle(client, tree, entry.node));
 }
 
 async function waitPresent(
@@ -547,83 +495,6 @@ async function waitAbsent(
   }
 }
 
-/**
- * Flow-level traps evaluated before every step. A guard that matches performs
- * its action once, then goes quiet for its cooldown. Guard failures are logged
- * and never fail the flow.
- */
-class GuardRunner {
-  private readonly lastRun: (number | undefined)[];
-
-  constructor(
-    private readonly client: BridgeClient,
-    private readonly guards: FlowGuard[],
-    private readonly within: Selector | undefined,
-    private readonly deadline: number,
-  ) {
-    this.lastRun = guards.map(() => undefined);
-  }
-
-  private checkDeadline(): void {
-    if (Date.now() >= this.deadline) throw new RecoveryTimeoutError("flow timed out during guard");
-  }
-
-  private callTimeout(): number {
-    this.checkDeadline();
-    return Math.max(1, Math.min(GUARD_TIMEOUT_MS, this.deadline - Date.now()));
-  }
-
-  private report(message: string): void {
-    process.stderr.write(`${message}\n`);
-  }
-
-  async maybeRun(vars: Record<string, string>): Promise<void> {
-    for (let i = 0; i < this.guards.length; i++) {
-      this.checkDeadline();
-      const guard = substitute(this.guards[i], vars) as FlowGuard;
-      const cooldownMs = guard.cooldownMs ?? GUARD_COOLDOWN_MS;
-      const now = Date.now();
-      const last = this.lastRun[i];
-      if (last !== undefined && now - last < cooldownMs) continue;
-
-      let found: NodeHandle | null;
-      try {
-        if (this.within !== undefined) {
-          const entries = await scopedEntries(this.client, guard.sel, this.within);
-          found = entries[0] ?? null;
-        } else {
-          found = await selectorBuilder(this.client, guard.sel).findOne();
-        }
-      } catch (err) {
-        if (err instanceof ApiError && err.code === "scope_not_found") throw err;
-        this.report(`guard: ${guard.action} lookup failed: ${errorText(err)}`);
-        continue;
-      }
-      this.checkDeadline();
-      if (!found) continue;
-
-      this.lastRun[i] = now;
-      const label = found.text() || found.desc() || found.id() || JSON.stringify(guard.sel);
-      try {
-        if (guard.action === "click") {
-          const res = await this.client.call(
-            "click",
-            { key: found.key(), expect: expectOf(found.node) },
-            this.callTimeout(),
-          );
-          if (!res.ok) throw new ApiError(res.error ?? "click failed", res.code ?? "device_error");
-        } else {
-          const res = await this.client.call("key", { name: guard.action }, this.callTimeout());
-          if (!res.ok) throw new ApiError(res.error ?? "key failed", res.code ?? "device_error");
-        }
-        this.report(`guard: ${guard.action} ${label}`);
-      } catch (err) {
-        this.report(`guard: ${guard.action} ${label} failed: ${errorText(err)}`);
-      }
-    }
-  }
-}
-
 async function resolveNode(
   client: BridgeClient,
   sel: Selector,
@@ -677,7 +548,7 @@ async function executeStep(
 ): Promise<unknown> {
   abort?.();
   if (guards) {
-    await guards.maybeRun(vars);
+    await guards.run();
     abort?.();
   }
 
@@ -694,6 +565,7 @@ async function executeStep(
         return { attempts: attempt };
       } catch (err) {
         lastError = err;
+        if (!isRecoverableAttemptError(err)) throw err;
         if (attempt < attempts && delayMs > 0) await pause(delayMs, abort);
       }
     }
@@ -983,10 +855,21 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
   }
   const deadline = timeoutMs === undefined ? Number.POSITIVE_INFINITY : Date.now() + timeoutMs;
 
+  const guardWarnings: string[] = [];
   const api = createApi(client, opts.log === undefined ? {} : { log: opts.log });
   const guards =
     flow.guards && flow.guards.length > 0
-      ? new GuardRunner(client, flow.guards, opts.within, deadline)
+      ? new GuardRunner({
+          client,
+          guards: flow.guards,
+          lookup: "server",
+          vars,
+          deadline,
+          ...(opts.within === undefined ? {} : { within: opts.within }),
+          label: (label) => label,
+          log: (message) => process.stderr.write(`${message}\n`),
+          warn: (message) => guardWarnings.push(message),
+        })
       : null;
   const journal = new Journal(opts.journal);
   const within = opts.within;
@@ -1002,6 +885,8 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
     }
     return lines;
   };
+  /** Guard failures surface once, alongside permission grants. */
+  const takeWarnings = (): string[] => [...guardWarnings.splice(0), ...recordGrants()];
   const completed: FlowStep[] = [];
   let exitCode = 0;
   const hud = opts.hud === true
@@ -1075,7 +960,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
       const index = i + 1;
       const label = step.id ?? actionKey(step);
       if (hud !== null) {
-        if (hud.isAborted() || (await hud.check())) return abortedResult(recordGrants());
+        if (hud.isAborted() || (await hud.check())) return abortedResult(takeWarnings());
         await hud.update(`step ${index}/${flow.steps.length}: ${label}`);
       }
       const started = Date.now();
@@ -1129,12 +1014,12 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
           attempts = outcome.attempts;
           recovered = outcome.recovered;
         }
-        const grantWarnings = recordGrants();
+        const stepWarnings = takeWarnings();
         const ms = Date.now() - started;
         if (opts.json) {
           const record: Record<string, unknown> = { index, step: label, ok: true, ms };
           if (value !== undefined) record.value = value;
-          if (grantWarnings.length > 0) record.warnings = grantWarnings;
+          if (stepWarnings.length > 0) record.warnings = stepWarnings;
           if (attempts > 1) {
             record.attempts = attempts;
             record.recovered = recovered;
@@ -1143,18 +1028,18 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
         } else {
           const extra = attempts > 1 ? `, recovered after ${attempts} attempts` : "";
           process.stderr.write(`step ${index} ${label}: ok (${ms}ms${extra})\n`);
-          for (const warning of grantWarnings) process.stderr.write(`  warning: ${warning}\n`);
+          for (const warning of stepWarnings) process.stderr.write(`  warning: ${warning}\n`);
         }
         completed.push(step);
       } catch (err) {
-        const grantWarnings = recordGrants();
-        if (err instanceof FlowAbort) return abortedResult(grantWarnings);
-        if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(grantWarnings);
+        const stepWarnings = takeWarnings();
+        if (err instanceof FlowAbort) return abortedResult(stepWarnings);
+        if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(stepWarnings);
         const ms = Date.now() - started;
         const message = errorText(err);
         if (opts.json) {
           const record: Record<string, unknown> = { index, step: label, ok: false, ms, error: message };
-          if (grantWarnings.length > 0) record.warnings = grantWarnings;
+          if (stepWarnings.length > 0) record.warnings = stepWarnings;
           if (err instanceof AmbiguousError) {
             record.code = "ambiguous";
             record.candidates = err.candidates;
@@ -1170,7 +1055,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
           process.stdout.write(`${JSON.stringify(record)}\n`);
         } else {
           process.stderr.write(`step ${index} ${label}: fail (${ms}ms): ${message}\n`);
-          for (const warning of grantWarnings) process.stderr.write(`  warning: ${warning}\n`);
+          for (const warning of stepWarnings) process.stderr.write(`  warning: ${warning}\n`);
         }
         if (opts.journal !== undefined && step.recover === false) {
           const tree = await safeTree(client);
@@ -1199,7 +1084,7 @@ export async function runFlow(client: BridgeClient, file: string, opts: FlowOpti
         if (step.onFail !== "continue") return exitCode;
       }
     }
-    if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(recordGrants());
+    if (hud !== null && (hud.isAborted() || (await hud.check()))) return abortedResult(takeWarnings());
     if (Date.now() >= deadline && exitCode === 0) return timeoutResult();
     return exitCode;
   } finally {

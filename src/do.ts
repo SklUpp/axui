@@ -22,6 +22,7 @@ import {
   waitForSelector,
 } from "./ops.ts";
 import { readApkIndex, translatePhrase } from "./apk.ts";
+import { GuardRunner, isRecoverableAttemptError, validateGuards } from "./guards.ts";
 import { expectOf } from "./api.ts";
 import { AxSelect } from "./select.ts";
 import {
@@ -593,17 +594,6 @@ function validateUntil(until: UntilCondition): void {
   }
 }
 
-function validateGuard(guard: FlowGuard, index: number): void {
-  if (!guard || typeof guard !== "object") throw new UsageError(`guards[${index}] must be an object`);
-  assertSelectorShape(guard.sel, `guards[${index}].sel`);
-  if (guard.action !== "click" && guard.action !== "back" && guard.action !== "home") {
-    throw new UsageError(`guards[${index}].action must be "click", "back" or "home"`);
-  }
-  if (guard.cooldownMs !== undefined && (!Number.isFinite(guard.cooldownMs) || guard.cooldownMs < 0)) {
-    throw new UsageError(`guards[${index}].cooldownMs must be a non-negative number`);
-  }
-}
-
 function collectNodes(node: UiNode, out: UiNode[]): void {
   out.push(node);
   for (const child of node.children) collectNodes(child, out);
@@ -636,13 +626,6 @@ function untilMatches(tree: TreeInfo, until: UntilCondition): boolean {
   if (until.cls !== undefined && !has(until.cls, "cls", false)) return false;
   if (until.clsContains !== undefined && !has(until.clsContains, "cls", true)) return false;
   return true;
-}
-
-/** Whole-attempt retries only for failures another pass could plausibly fix. */
-function recoverableAttemptError(err: unknown): boolean {
-  if (err instanceof DoAbort) return err.code !== "aborted" && err.code !== "budget" && err.code !== "loop_detected";
-  if (err instanceof OpError) return err.code !== "confirmation_required" && err.code !== "aborted" && err.code !== "timeout";
-  return err instanceof ExhaustedError;
 }
 
 /**
@@ -1181,10 +1164,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
   if (until !== undefined) validateUntil(until);
   const maxAttempts = options.maxAttempts ?? 1;
   if (!Number.isInteger(maxAttempts) || maxAttempts < 1) throw new UsageError("maxAttempts must be an integer >= 1");
-  const guards = options.guards ?? [];
-  if (!Array.isArray(guards)) throw new UsageError("guards must be an array");
-  if (guards.length > 8) throw new UsageError("guards allows at most 8 entries");
-  for (const [index, guard] of guards.entries()) validateGuard(guard, index);
+  const guards = validateGuards(options.guards, (message) => new UsageError(message), assertSelectorShape);
   const deadline = Date.now() + timeoutMs;
   const dryRun = options.dryRun === true;
   const within = options.within && options.within.length > 0 ? options.within : undefined;
@@ -1816,39 +1796,24 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
       return untilMatches(await dumpTree(client), until);
     };
 
-    const guardLastRun: (number | undefined)[] = guards.map(() => undefined);
-    /**
-     * Traps run before every segment; a matching guard acts once per cooldown.
-     * Returns true as soon as `until` holds, so later guards never run.
-     */
-    const runGuards = async (): Promise<boolean> => {
-      for (let index = 0; index < guards.length; index++) {
-        const guard = guards[index];
-        if (guard === undefined) continue;
-        const cooldownMs = guard.cooldownMs ?? 5000;
-        const now = Date.now();
-        const last = guardLastRun[index];
-        if (last !== undefined && now - last < cooldownMs) continue;
-        const guardTree = await dumpTree(client);
-        const entry = AxSelect.first(guardTree.root, guard.sel);
-        if (entry === null) continue;
-        guardLastRun[index] = now;
-        countAction();
-        const node = entry.node;
-        const label = (node.text || node.desc || node.id || JSON.stringify(guard.sel)).trim();
-        if (guard.action === "click") callBeforeAct({ action: "guard", target: label, node, selector: guard.sel });
-        try {
-          if (guard.action === "click") await clickNode(client, node, false, deadline);
-          else await pressKey(client, guard.action);
-          warnings.push(`guard: ${guard.action} ${JSON.stringify(label)}`);
-        } catch (err) {
-          if (!(err instanceof OpError)) throw err;
-          warnings.push(`guard: ${guard.action} failed: ${err.message}`);
-        }
-        if (await checkUntil()) return true;
-      }
-      return false;
-    };
+    /** Traps run before every segment; one tree dump per pass unless one fires. */
+    const guardRunner = new GuardRunner({
+      client,
+      guards,
+      within,
+      deadline,
+      cooldownMs: 5000,
+      countAction,
+      beforeAct: callBeforeAct,
+      until: checkUntil,
+      click: (node) => clickNode(client, node.node, false, deadline),
+      key: async (name) => {
+        await pressKey(client, name);
+      },
+      log: (message) => warnings.push(message),
+      warn: (message) => warnings.push(message),
+      fatal: (err) => !(err instanceof OpError),
+    });
     const taskMode = until !== undefined || maxAttempts > 1;
     const seenStates = new Set<string>();
     let attemptMark = mark();
@@ -1878,7 +1843,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
             const label = target === undefined ? segment.action : `${segment.action} ${target}`;
             await hud.update(`step ${index + 1}/${segments.length}: ${label}`);
           }
-          if (await runGuards()) return doneResult();
+          if (await guardRunner.run()) return doneResult();
           const outcome = await runWithRecovery({
             client,
             journal,
@@ -1916,7 +1881,7 @@ export async function runDo(client: BridgeClient, options: DoOptions): Promise<D
         }
         finalError = null;
       } catch (err) {
-        if (!taskMode || !recoverableAttemptError(err)) throw err;
+        if (!taskMode || !isRecoverableAttemptError(err)) throw err;
         finalError = err;
       }
       if (until === undefined && finalError === null) break;
