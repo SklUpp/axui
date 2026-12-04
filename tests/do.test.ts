@@ -1908,6 +1908,49 @@ describe("transition settle and vertical scroll bounds", () => {
     expect(swipes[0]!.y1).toBeGreaterThan(300);
     expect(swipes[0]!.y2).toBeGreaterThan(300);
   }, 15000);
+  test("scroll fallback prefers nested RecyclerView over a taller parent ViewPager", async () => {
+    const list = uiNode({
+      cls: "androidx.recyclerview.widget.RecyclerView",
+      scrollable: true,
+      bounds: [0, 320, 1080, 2100],
+    });
+    const pager = uiNode(
+      {
+        cls: "androidx.viewpager.widget.OriginalViewPager",
+        scrollable: true,
+        bounds: [0, 200, 1080, 2200],
+      },
+      [list],
+    );
+    const device: StubDevice = {
+      tree: stubTree(uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [pager]), "h1"),
+      clicks: [],
+      scrolls: [],
+      swipes: 0,
+      keys: [],
+    };
+    device.onScroll = (key) => {
+      if (key !== list.key) return false;
+      list.children.push(
+        uiNode({ cls: "android.widget.Button", text: "Target", clickable: true, bounds: [0, 600, 400, 700] }),
+      );
+      indexKeys(device.tree.root);
+      device.tree.hash = "h2";
+      return true;
+    };
+    device.onClick = () => {
+      device.tree.hash = "h3";
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Target",
+      maxScroll: 1,
+      maxRecover: 0,
+      timeoutMs: 3000,
+    });
+    expect(result.ok).toBe(true);
+    expect(device.scrolls[0]?.key).toBe(list.key);
+    expect(device.swipes).toBe(0);
+  }, 10000);
 });
 describe("visual diff and graph detour navigation", () => {
   test("--visual verifies a Canvas-style click when cropped PNG changes with no tree change", async () => {
@@ -2181,6 +2224,51 @@ describe("visual diff and graph detour navigation", () => {
     });
     expect(result.ok).toBe(false);
     expect(device.keys).toContain("back");
+  }, 15000);
+  test("--explore follows a tab into another non-blocked package when target lives there", async () => {
+    const homeTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Home",
+      clickable: true,
+      selected: true,
+      bounds: [0, 100, 540, 180],
+    });
+    const batteryTab = uiNode({
+      cls: "android.widget.Button",
+      text: "Battery",
+      clickable: true,
+      selected: false,
+      bounds: [540, 100, 1080, 180],
+    });
+    const saveBtn = uiNode({
+      cls: "android.widget.Button",
+      text: "Power saver",
+      clickable: true,
+      bounds: [100, 400, 600, 500],
+      pkg: "com.miui.securitycenter",
+    });
+    const homeTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400] }, [homeTab, batteryTab]),
+      "h-home",
+    );
+    const securityTree = stubTree(
+      uiNode({ cls: "android.widget.FrameLayout", bounds: [0, 0, 1080, 2400], pkg: "com.miui.securitycenter" }, [saveBtn]),
+      "h-security",
+    );
+    securityTree.pkg = "com.miui.securitycenter";
+    const device: StubDevice = { tree: homeTree, clicks: [], scrolls: [], swipes: 0, keys: [] };
+    device.onClick = (key) => {
+      if (key === batteryTab.key) device.tree = securityTree;
+      else if (key === saveBtn.key) device.tree = { ...securityTree, hash: "h-saved" };
+    };
+    const result = await runDo(stubClient(device), {
+      goal: "click Power saver",
+      timeoutMs: 6000,
+      maxScroll: 0,
+      maxRecover: 0,
+    });
+    expect(result.ok).toBe(true);
+    expect(device.clicks).toEqual([batteryTab.key, saveBtn.key]);
   }, 15000);
 
   test("--explore restores the original tab after a fruitless switch", async () => {

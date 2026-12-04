@@ -452,13 +452,16 @@ never locks. A refused lock fails the run.
   `TYPE_ACCESSIBILITY_OVERLAY` (falling back to `TYPE_APPLICATION_OVERLAY` when
   `Display over other apps` is granted), `FLAG_NOT_FOCUSABLE | FLAG_LAYOUT_IN_SCREEN`.
   It shows one line, `ax: <text>`, plus an **Abort** button and is touchable only inside
-  its own bounds. Returns `{shown:true, expiresAt}`.
+  its own bounds. Returns `{shown:true, expiresAt, persistent}`.
 - `timeoutMs` defaults to and is capped at 600000; every refresh re-arms the timer. On
-  expiry the window removes itself. The HUD is also removed on service unbind/destroy,
-  `disable`, and when the input lock is turned off. It is not focusable and never becomes
-  the active accessibility root (`UiTree` ignores accessibility-overlay windows).
-- `on:false` removes the window and returns `{shown:false}`. Refreshes are idempotent and
-  cheap: a visible HUD only updates its text and timer.
+  expiry the active HUD ends (removing the window, or collapsing back to the compact
+  draggable `ax ●` badge when **Floating badge** is enabled). The HUD is also removed on
+  service unbind/destroy, `disable`, and collapsed/removed when the input lock is turned
+  off. It is not focusable and never becomes the active accessibility root (`UiTree` ignores
+  accessibility-overlay windows and `screenshot` hides the overlay temporarily).
+- `on:false` clears the active HUD (removing the window or collapsing to the compact badge
+  when `persistent:true`) and returns `{shown:false, persistent}`. Refreshes are idempotent
+  and cheap: a visible HUD only updates its text and timer.
 - Window mutations serialize on the main thread like `lock`; the response is written after
   the window manager accepted the change (5 s main-thread bound, `device_error` on expiry).
   While the service is tearing down, a new `on:true` answers `device_error`

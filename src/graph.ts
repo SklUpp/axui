@@ -35,7 +35,7 @@ import {
   resolveAppPackage,
   sleep,
 } from "./ops.ts";
-import { isPermissionPackage } from "./recover.ts";
+import { isPermissionPackage, permissionTarget } from "./recover.ts";
 import { isCrawlerUnsafeLabel, sanitizeDeviceText } from "./safety.ts";
 import { AxSelect } from "./select.ts";
 import { roleOf } from "./screen.ts";
@@ -667,9 +667,18 @@ export async function resolveAppVersion(
   }
 }
 
-function isBlockedPkg(pkg: string | undefined): boolean {
+export function isBlockedPkg(pkg: string | undefined): boolean {
   if (pkg === undefined || pkg === "") return true;
-  return pkg === "com.android.systemui" || /systemui/i.test(pkg) || isPermissionPackage(pkg);
+  if (pkg === "com.android.systemui" || /systemui/i.test(pkg)) return true;
+  return pkg !== "com.miui.securitycenter" && isPermissionPackage(pkg);
+}
+
+export function isBlockedTree(tree: TreeInfo): boolean {
+  if (isBlockedPkg(tree.pkg)) return true;
+  if (tree.pkg === "com.miui.securitycenter") {
+    return permissionTarget(tree) !== null || /permission/i.test(tree.activity);
+  }
+  return false;
 }
 
 const MAX_STORED_LABEL = 32;
@@ -818,6 +827,8 @@ export interface RecordScreenOptions {
   persistLabels?: boolean;
   /** In-memory SHA-1 hashes of recently typed inputs to avoid persisting echoed secrets. */
   suppressHashes?: ReadonlySet<string>;
+  /** Allow storing a destination screen from another non-blocked package in this graph. */
+  allowCrossPkg?: boolean;
 }
 
 export function recordScreen(
@@ -825,7 +836,8 @@ export function recordScreen(
   tree: TreeInfo,
   opts: RecordScreenOptions = {},
 ): GraphScreen | undefined {
-  if (tree.pkg === "" || tree.pkg !== graph.pkg || isBlockedPkg(tree.pkg)) return undefined;
+  if (tree.pkg === "" || isBlockedTree(tree)) return undefined;
+  if (opts.allowCrossPkg !== true && tree.pkg !== graph.pkg) return undefined;
   const persistLabels = opts.persistLabels === true;
   const identity = screenIdentity(tree, persistLabels, opts.suppressHashes);
   const nodes = summarizeTree(tree, persistLabels, opts.suppressHashes);
@@ -1202,7 +1214,7 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
 
   return {
     async recordScreen(tree) {
-      if (!enabled || expired() || isBlockedPkg(tree.pkg)) return undefined;
+      if (!enabled || expired() || isBlockedTree(tree)) return undefined;
       try {
         const graph = await graphFor(tree.pkg);
         if (expired()) return undefined;
@@ -1218,14 +1230,21 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
     async recordTransition(beforeTree, afterTree, step) {
       if (!enabled || expired()) return;
       try {
-        if (beforeTree.pkg === "" || afterTree.pkg === "" || beforeTree.pkg !== afterTree.pkg) return;
-        if (isBlockedPkg(beforeTree.pkg) || isBlockedPkg(afterTree.pkg)) return;
-        const graph = await graphFor(afterTree.pkg);
+        if (beforeTree.pkg === "" || afterTree.pkg === "") return;
+        if (isBlockedTree(beforeTree) || isBlockedTree(afterTree)) return;
+        const crossPkg = beforeTree.pkg !== afterTree.pkg;
+        if (crossPkg && step.action.trim().toLowerCase() === "launch") return;
+        const graph = await graphFor(beforeTree.pkg);
         if (expired()) return;
         const beforeScreen = recordScreen(graph, beforeTree, { persistLabels, suppressHashes: suppressedHashes });
-        const afterScreen = recordScreen(graph, afterTree, { persistLabels, suppressHashes: suppressedHashes });
+        const afterScreen = recordScreen(graph, afterTree, {
+          persistLabels,
+          suppressHashes: suppressedHashes,
+          allowCrossPkg: crossPkg,
+        });
         if (beforeScreen === undefined || afterScreen === undefined) return;
         const meaningful =
+          crossPkg ||
           beforeScreen.id !== afterScreen.id ||
           (beforeTree.hash !== afterTree.hash && transitionIsMeaningful(step));
         if (!meaningful) return;
@@ -1259,6 +1278,13 @@ export function createGraphRecorder(client: BridgeClient, opts: GraphRecorderOpt
           graph.edges.push(edge);
         }
         persist(graph);
+        if (crossPkg) {
+          const destGraph = await graphFor(afterTree.pkg);
+          if (expired()) return;
+          if (recordScreen(destGraph, afterTree, { persistLabels, suppressHashes: suppressedHashes }) !== undefined) {
+            persist(destGraph);
+          }
+        }
       } catch (err) {
         warn(err);
       }
@@ -1554,18 +1580,17 @@ function uniqueSelector(tree: TreeInfo, node: UiNode): Selector | undefined {
   return undefined;
 }
 
-function isCrawlEligible(node: UiNode, allowToggles: boolean, targetPkg: string): boolean {
+function isCrawlEligible(node: UiNode, allowToggles: boolean): boolean {
   const role = roleOf(node);
   if (node.visible === false || !node.enabled || node.editable || role === "edit") return false;
   if (isToggleNode(node) && !allowToggles) return false;
-  if (node.pkg !== "" && node.pkg !== targetPkg) return false;
+  if (node.pkg !== "" && isBlockedPkg(node.pkg)) return false;
   return !isCrawlerUnsafeSubtree(node);
 }
-
 function crawlCandidates(tree: TreeInfo, allowToggles: boolean, skip: () => void): CrawlCandidate[] {
   const candidates: CrawlCandidate[] = [];
   const walk = (node: UiNode): void => {
-    if (node.clickable && isCrawlEligible(node, allowToggles, tree.pkg)) {
+    if (node.clickable && isCrawlEligible(node, allowToggles)) {
       const selector = uniqueSelector(tree, node);
       const gidUnique = node.gid !== "" && findByGid(tree, node.gid).length === 1;
       if (selector === undefined && !gidUnique) skip();
@@ -1680,7 +1705,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       if (dumped === undefined) throw new Error("initial tree dump timed out");
       tree = dumped;
     }
-    if (tree.pkg === "" || isBlockedPkg(tree.pkg)) {
+    if (tree.pkg === "" || isBlockedTree(tree)) {
       result.failures.push({ reason: `refusing to crawl system window ${tree.pkg}` });
       return result;
     }
@@ -1740,12 +1765,13 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           onWarn(err instanceof Error ? err.message : String(err));
           return undefined;
         }
-        if (current.pkg === "" || isBlockedPkg(current.pkg) || current.pkg !== targetPkg) {
-          // One BACK from a foreign app; never repeat it in the same app.
+        if (current.pkg === "" || isBlockedTree(current)) {
+          // One BACK from a blocked/system window; never repeat it there.
           return undefined;
         }
-        const screen = await recorder.recordScreen(current);
-        if (screen?.id === screenId && screenFingerprint(current, persistLabels) === expectedFingerprint) {
+        await recorder.recordScreen(current);
+        const currentId = screenIdentity(current, persistLabels).id;
+        if (currentId === screenId && screenFingerprint(current, persistLabels) === expectedFingerprint) {
           return current;
         }
       }
@@ -1756,27 +1782,28 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
       if (stopped) throw new Error("crawl stopped");
       if (remaining() <= 0) throw new Error("crawl budget exhausted");
       const fresh = await dump();
-      if (fresh.pkg === "" || isBlockedPkg(fresh.pkg) || fresh.pkg !== targetPkg) {
-        throw new Error("target app is no longer foreground");
+      if (fresh.pkg === "" || isBlockedTree(fresh)) {
+        throw new Error("foreground window is blocked");
       }
       const matches =
         candidate.selector !== undefined
           ? AxSelect.find(fresh.root, candidate.selector).map((entry) => entry.node)
           : findByGid(fresh, candidate.node.gid);
-      const liveMatches = matches.filter((entry) => entry.pkg === "" || entry.pkg === targetPkg);
+      const liveMatches = matches.filter((entry) => entry.pkg === "" || !isBlockedPkg(entry.pkg));
       const live = liveMatches.length === 1 ? liveMatches[0] : undefined;
       if (live === undefined) throw new Error("control is no longer uniquely addressable");
       if (candidate.node.gid !== "" && live.gid !== candidate.node.gid) {
         throw new Error("control changed before the tap");
       }
-      if (!live.clickable || !isCrawlEligible(live, opts.allowToggles === true, targetPkg)) {
+      if (!live.clickable || !isCrawlEligible(live, opts.allowToggles === true)) {
         throw new Error("control is no longer eligible");
       }
       const callMs = Math.max(1, Math.min(15_000, remaining()));
+      const expectPkg = live.pkg !== "" ? live.pkg : fresh.pkg;
       const res = await withDeadline(
         client.call(
           "click",
-          { key: live.key, expect: { ...expectOf(live), pkg: targetPkg } },
+          { key: live.key, expect: { ...expectOf(live), pkg: expectPkg } },
           callMs,
           { signal: AbortSignal.timeout(callMs) },
         ),
@@ -1819,7 +1846,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           await tap(candidate);
           await settle();
           const after = await dump();
-          if (after.pkg === "" || isBlockedPkg(after.pkg) || after.pkg !== targetPkg) {
+          if (after.pkg === "" || isBlockedTree(after)) {
             result.failures.push({
               screenId,
               gid: candidate.node.gid,
@@ -1882,7 +1909,7 @@ export async function buildGraph(client: BridgeClient, opts: GraphBuildRunOption
           if (stopped) break;
           try {
             const now = await dump();
-            if (now.pkg === "" || isBlockedPkg(now.pkg) || now.pkg !== targetPkg) {
+            if (now.pkg === "" || isBlockedTree(now)) {
               const returned = await backTo(screenId, originFingerprint);
               if (returned === undefined) {
                 stopped = true;

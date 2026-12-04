@@ -412,10 +412,21 @@ describe("graph recorder", () => {
 
     const foreign = tree([], "foreign", "com.other/.Main", "com.other");
     await recorder.recordTransition(a1, foreign, { action: "click", gid: "a1" });
-    expect(client.stats.apps).toBe(2);
+    expect(client.stats.apps).toBe(3);
+    expect(loadGraphByKeys("Test-Phone-sdk34", pkgA, { dir }).edges).toHaveLength(2);
     expect(await recorder.recordScreen(tree([], "perm", "x", "com.android.permissioncontroller"))).toBeUndefined();
     expect(await recorder.recordScreen(tree([], "sys", "x", "com.android.systemui"))).toBeUndefined();
-    expect(listGraphs(dir)).toHaveLength(2);
+    const miuiPerm = tree(
+      [
+        node({ key: "0.0", gid: "allow", cls: "android.widget.Button", text: "Allow", clickable: true }),
+        node({ key: "0.1", gid: "deny", cls: "android.widget.Button", text: "Don't allow", clickable: true }),
+      ],
+      "miui-perm",
+      "com.miui.securitycenter/.Perm",
+      "com.miui.securitycenter",
+    );
+    expect(await recorder.recordScreen(miuiPerm)).toBeUndefined();
+    expect(listGraphs(dir)).toHaveLength(3);
   });
 });
 
@@ -768,16 +779,81 @@ describe("graph crawler", () => {
     expect(result.failures.some((failure) => failure.reason.includes("budget"))).toBe(true);
   });
 
-  test("presses BACK after leaving targetPkg and continues when it returns", async () => {
+  test("presses BACK after entering a blocked system window and continues when it returns", async () => {
     const dir = tempDir();
     const home = tree(
       [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
       "home",
     );
+    const blocked = tree(
+      [node({ key: "0.0", gid: "elsewhere", cls: "android.widget.TextView", text: "SystemUI", pkg: "com.android.systemui" })],
+      "blocked",
+      "com.android.systemui/.Main",
+      "com.android.systemui",
+    );
+    const client = machineClient({
+      pkg: "com.example.app",
+      states: { home, blocked },
+      initial: "home",
+      click: (state, key) => (state === "home" && key === "0.0" ? "blocked" : undefined),
+      back: (state) => (state === "blocked" ? "home" : undefined),
+    });
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxScreens: 5,
+      maxActions: 5,
+      timeoutMs: 5000,
+    });
+    expect(result.screens).toBe(1);
+    expect(result.edges).toBe(0);
+    expect(result.failures.some((failure) => failure.reason.includes("left the target app"))).toBe(true);
+    expect(client.stats.backs).toBe(1);
+    expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(1);
+  });
+
+  test("stops when BACK cannot return from a blocked system window", async () => {
+    const dir = tempDir();
+    const home = tree(
+      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
+      "home",
+    );
+    const blocked = tree(
+      [node({ key: "0.0", gid: "elsewhere", cls: "android.widget.TextView", text: "SystemUI", pkg: "com.android.systemui" })],
+      "blocked",
+      "com.android.systemui/.Main",
+      "com.android.systemui",
+    );
+    const client = machineClient({
+      pkg: "com.example.app",
+      states: { home, blocked },
+      initial: "home",
+      click: (state, key) => (state === "home" && key === "0.0" ? "blocked" : undefined),
+      back: (state) => (state === "blocked" ? "blocked" : undefined),
+    });
+    const result = await buildGraph(client, {
+      dir,
+      deviceKey: "test-device",
+      maxScreens: 5,
+      maxActions: 5,
+      timeoutMs: 5000,
+    });
+    expect(result.screens).toBe(1);
+    expect(result.failures.some((failure) => failure.reason.includes("left the target app"))).toBe(true);
+    expect(client.stats.backs).toBe(1);
+    expect(result.saved).toBe(true);
+  });
+
+  test("crawls and records non-blocked cross-package transitions", async () => {
+    const dir = tempDir();
+    const home = tree(
+      [node({ key: "0.0", gid: "battery", cls: "android.widget.Button", id: "battery", text: "Battery", clickable: true })],
+      "home",
+    );
     const foreign = tree(
-      [node({ key: "0.0", gid: "elsewhere", cls: "android.widget.TextView", text: "Elsewhere", pkg: "com.other.app" })],
+      [node({ key: "0.0", gid: "usage", cls: "android.widget.TextView", text: "Usage", pkg: "com.other.app" })],
       "foreign",
-      "com.other.app/.Main",
+      "com.other.app/.Battery",
       "com.other.app",
     );
     const client = machineClient({
@@ -794,43 +870,15 @@ describe("graph crawler", () => {
       maxActions: 5,
       timeoutMs: 5000,
     });
-    expect(result.screens).toBe(1);
-    expect(result.edges).toBe(0);
-    expect(result.failures.some((failure) => failure.reason.includes("left the target app"))).toBe(true);
-    expect(client.stats.backs).toBe(1);
-    expect(loadGraphByKeys("test-device", "com.example.app", { dir }).screens).toHaveLength(1);
-  });
-
-  test("stops when BACK cannot restore targetPkg", async () => {
-    const dir = tempDir();
-    const home = tree(
-      [node({ key: "0.0", gid: "open", cls: "android.widget.Button", id: "open", text: "Open", clickable: true })],
-      "home",
-    );
-    const foreign = tree(
-      [node({ key: "0.0", gid: "elsewhere", cls: "android.widget.TextView", text: "Elsewhere", pkg: "com.other.app" })],
-      "foreign",
-      "com.other.app/.Main",
-      "com.other.app",
-    );
-    const client = machineClient({
-      pkg: "com.example.app",
-      states: { home, foreign },
-      initial: "home",
-      click: (state, key) => (state === "home" && key === "0.0" ? "foreign" : undefined),
-      back: (state) => (state === "foreign" ? "foreign" : undefined),
-    });
-    const result = await buildGraph(client, {
-      dir,
-      deviceKey: "test-device",
-      maxScreens: 5,
-      maxActions: 5,
-      timeoutMs: 5000,
-    });
-    expect(result.screens).toBe(1);
-    expect(result.failures.some((failure) => failure.reason.includes("left the target app"))).toBe(true);
-    expect(client.stats.backs).toBe(1);
-    expect(result.saved).toBe(true);
+    expect(result.screens).toBe(2);
+    expect(result.edges).toBe(1);
+    expect(result.failures).toHaveLength(0);
+    const originGraph = loadGraphByKeys("test-device", "com.example.app", { dir });
+    expect(originGraph.screens).toHaveLength(2);
+    expect(originGraph.edges).toHaveLength(1);
+    expect(originGraph.screens.some((s) => s.pkg === "com.other.app")).toBe(true);
+    const otherGraph = loadGraphByKeys("test-device", "com.other.app", { dir });
+    expect(otherGraph.screens).toHaveLength(1);
   });
 });
 

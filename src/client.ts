@@ -270,27 +270,37 @@ export class BridgeClient {
     if (init.body !== undefined) headers.set("content-type", "application/json");
 
     if (signal?.aborted) throw new BridgeError("cancelled", "cancelled", 0);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
-    const onAbort = (): void => controller.abort();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      return await fetch(this.cfg.url + path, {
-        ...init,
-        headers,
-        signal: controller.signal,
-      });
-    } catch (err) {
-      if (signal?.aborted) throw new BridgeError("cancelled", "cancelled", 0);
-      const message = err instanceof Error ? err.message : String(err);
-      throw new BridgeError(
-        `cannot reach axbridge at ${this.cfg.url} (${message}). Is the app running and the accessibility service enabled?`,
-        "unreachable",
-        0,
-      );
-    } finally {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
+    const delays = [35, 75];
+    for (let attempt = 0; ; attempt++) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onAbort = (): void => controller.abort();
+      signal?.addEventListener("abort", onAbort, { once: true });
+      try {
+        return await fetch(this.cfg.url + path, {
+          ...init,
+          headers,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (signal?.aborted) throw new BridgeError("cancelled", "cancelled", 0);
+        const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code ?? "") : "";
+        const message = err instanceof Error ? err.message : String(err);
+        const isTransientEacces =
+          code === "EACCES" || /\bEACCES\b/i.test(message);
+        if (isTransientEacces && attempt < delays.length) {
+          await this.backoff(delays[attempt]!, signal);
+          continue;
+        }
+        throw new BridgeError(
+          `cannot reach axbridge at ${this.cfg.url} (${message}). Is the app running and the accessibility service enabled?`,
+          "unreachable",
+          0,
+        );
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+      }
     }
   }
 

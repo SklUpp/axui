@@ -26,7 +26,7 @@ import {
   waitForSelector,
 } from "./ops.ts";
 import { readApkIndex, translatePhrase } from "./apk.ts";
-import { createGraphRecorder, findInGraph, graphScreenIdOf, shortestPath, type GraphRecorder } from "./graph.ts";
+import { createGraphRecorder, findInGraph, graphScreenIdOf, isBlockedPkg, isBlockedTree, shortestPath, type GraphRecorder } from "./graph.ts";
 import { GuardRunner, isRecoverableAttemptError, validateGuards } from "./guards.ts";
 import { DESTRUCTIVE_WORDS, isCrawlerUnsafeLabel } from "./safety.ts";
 import { roleOf } from "./screen.ts";
@@ -475,8 +475,13 @@ function clickableTarget(
 /** Vertical, larger scrollables first: horizontal strips are a last resort. */
 function preferredScrollables(tree: TreeInfo, within?: Selector): UiNode[] {
   const vertical = (node: UiNode): number => (node.bounds[3] - node.bounds[1] > node.bounds[2] - node.bounds[0] ? 1 : 0);
+  // Pagers (ViewPager / OriginalViewPager / ViewPager2) often wrap vertical lists at full height;
+  // try real vertical list/scroll containers first before falling back to a pager.
   return scrollablesWithin(tree, within).sort(
-    (a, b) => vertical(b) - vertical(a) || boundsArea(b.bounds) - boundsArea(a.bounds),
+    (a, b) =>
+      vertical(b) - vertical(a) ||
+      (/ViewPager/i.test(a.cls) ? 1 : 0) - (/ViewPager/i.test(b.cls) ? 1 : 0) ||
+      boundsArea(b.bounds) - boundsArea(a.bounds),
   );
 }
 
@@ -1053,7 +1058,7 @@ async function exploreTabs(
       node.clickable &&
       !node.selected &&
       (roleOf(node) === "tab" || segment) &&
-      node.pkg === tree.pkg &&
+      (node.pkg === "" || !isBlockedPkg(node.pkg)) &&
       !isCrawlerUnsafeLabel(node.text, node.desc, node.id)
     ) {
       const id = node.sid !== "" ? node.sid : node.key;
@@ -1097,7 +1102,7 @@ async function exploreTabs(
           opts.aborted?.();
           opts.scrollAction();
           await clickMatch(client, originalSelector, {
-            expectedPkg: tree.pkg,
+            expectedPkg: current.pkg,
             requireUnique: true,
             rejectUnsafe: true,
             expectedIdentity: {
@@ -1144,7 +1149,7 @@ async function exploreTabs(
       const before = snapshot(beforeTabTree);
       try {
         await clickMatch(client, selector, {
-          expectedPkg: tree.pkg,
+          expectedPkg: beforeTabTree.pkg,
           requireUnique: true,
           rejectUnsafe: true,
           expectedIdentity: {
@@ -1161,9 +1166,9 @@ async function exploreTabs(
         continue;
       }
       const outcome = await pollForChange(client, before, selector, true, opts.deadline, opts.aborted);
-      if (outcome.tree.pkg !== beforeTabTree.pkg) {
+      if (outcome.tree.pkg === "" || isBlockedTree(outcome.tree)) {
         warnings.push(
-          `explore: tab ${JSON.stringify(label)} left package ${JSON.stringify(beforeTabTree.pkg)} for ${JSON.stringify(outcome.tree.pkg)}`,
+          `explore: tab ${JSON.stringify(label)} entered blocked package ${JSON.stringify(outcome.tree.pkg)}`,
         );
         try {
           opts.aborted?.();

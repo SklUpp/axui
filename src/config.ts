@@ -11,12 +11,12 @@ export interface Config {
 
 export const DEFAULT_URL = "http://127.0.0.1:9318";
 
-export function configDir(): string {
-  return process.env.AX_CONFIG_DIR ?? join(homedir(), ".config", "axui");
+export function configDir(env: NodeJS.ProcessEnv = process.env): string {
+  return env.AX_CONFIG_DIR ?? join(homedir(), ".config", "axui");
 }
 
-export function configPath(): string {
-  return join(configDir(), "config.json");
+export function configPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(configDir(env), "config.json");
 }
 
 function parse(raw: string): Partial<Config> {
@@ -34,20 +34,20 @@ function parse(raw: string): Partial<Config> {
 }
 
 /** Config file contents only; env overrides are applied by `readConfig`. */
-export function readSavedConfig(): Partial<Config> {
+export function readSavedConfig(env: NodeJS.ProcessEnv = process.env): Partial<Config> {
   try {
-    return parse(readFileSync(configPath(), "utf8"));
+    return parse(readFileSync(configPath(env), "utf8"));
   } catch {
     return {};
   }
 }
 
 /** Raw env+file resolution without the loopback guard (`ax connect` may override the URL). */
-export function readConfig(): Config {
-  const file = readSavedConfig();
+export function readConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const file = readSavedConfig(env);
   return {
-    url: process.env.AX_URL ?? file.url ?? DEFAULT_URL,
-    token: process.env.AX_TOKEN ?? file.token ?? "",
+    url: env.AX_URL ?? file.url ?? DEFAULT_URL,
+    token: env.AX_TOKEN ?? file.token ?? "",
   };
 }
 
@@ -65,7 +65,7 @@ function isLoopbackHost(hostname: string): boolean {
  * The token is a bearer secret, so refuse to hand it to a non-loopback URL
  * unless the operator explicitly opted in.
  */
-export function assertLoopbackUrl(url: string): void {
+export function assertLoopbackUrl(url: string, env: NodeJS.ProcessEnv = process.env): void {
   let parsed: URL;
   try {
     parsed = new URL(url);
@@ -75,26 +75,26 @@ export function assertLoopbackUrl(url: string): void {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new UsageError(`AX_URL must use http or https: ${url}`);
   }
-  if (process.env.AX_ALLOW_REMOTE === "1") return;
+  if (env.AX_ALLOW_REMOTE === "1") return;
   if (isLoopbackHost(parsed.hostname)) return;
   throw new UsageError(
     `refusing to send the bridge token to ${url}: AX_URL must be loopback (127.0.0.1, ::1, localhost); set AX_ALLOW_REMOTE=1 to override`,
   );
 }
 
-export function loadConfig(): Config {
-  const cfg = readConfig();
-  assertLoopbackUrl(cfg.url);
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const cfg = readConfig(env);
+  assertLoopbackUrl(cfg.url, env);
   return cfg;
 }
 
 /** Writes only the given fields; keeps the file mode at 0600. */
-export function saveConfig(patch: Partial<Config>): Config {
+export function saveConfig(patch: Partial<Config>, env: NodeJS.ProcessEnv = process.env): Config {
   // Recovery path: do not reject an existing remote AX_URL when re-pairing.
-  const current = readConfig();
+  const current = readConfig(env);
   const next: Config = { url: patch.url ?? current.url, token: patch.token ?? current.token };
-  mkdirSync(configDir(), { recursive: true });
-  const path = configPath();
+  mkdirSync(configDir(env), { recursive: true });
+  const path = configPath(env);
   writeFileSync(path, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   chmodSync(path, 0o600);
   return next;

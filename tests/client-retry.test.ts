@@ -97,3 +97,38 @@ test("does not retry a 504 op timeout", async () => {
   expect(result.code).toBe("timeout");
   expect(requests()).toBe(1);
 });
+test("retries transient EACCES on connect, then succeeds", async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    if (calls <= 2) {
+      throw Object.assign(new Error("connect EACCES 127.0.0.1:9318"), { code: "EACCES" });
+    }
+    return Response.json({ ok: true, value: { pong: true }, ms: 1 });
+  }) as unknown as typeof fetch;
+  try {
+    const client = new BridgeClient({ url: "http://127.0.0.1:9318", token: "0123456789abcdef" });
+    const result = await client.call("ping");
+    expect(result.ok).toBe(true);
+    expect(calls).toBe(3);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("throws unreachable after exhausting EACCES retries", async () => {
+  const realFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async () => {
+    calls++;
+    throw Object.assign(new Error("connect EACCES 127.0.0.1:9318"), { code: "EACCES" });
+  }) as unknown as typeof fetch;
+  try {
+    const client = new BridgeClient({ url: "http://127.0.0.1:9318", token: "0123456789abcdef" });
+    await expect(client.call("ping")).rejects.toThrow(/EACCES/);
+    expect(calls).toBe(3);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
